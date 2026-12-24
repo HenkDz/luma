@@ -60,11 +60,14 @@ int main(void) {
     db.stale = 0;
     // The path must still lead to the disk and folder that were scanned.
     db.key = identify(db.root);
-    assert(db.key && samePlace());
+    assert(db.key && samePlace(db.root, db.key));
     db.key ^= 1;
     U one = real + 1;
-    Selection other = {&one, 1, 0, ERASE_ITEMS, S_OK};
-    assert(!samePlace() && FAILED(deleteBatch(&other)) && other.skipped == 1);
+    Selection other = {.ids = &one, .count = 1, .command = ERASE_ITEMS};
+    assert(FAILED(deleteBatch(&other)) && other.skipped == 1); // Nobody was asked about it.
+    other.skipped = 0;
+    assert(freeze(&other) && !samePlace(db.root, db.key) && FAILED(deleteBatch(&other)) && other.skipped == 1);
+    thaw(&other);
     assert(full(real + 1, path) && PathFileExistsW(path));
     db.key = 0;
     puts("outdated items and other disks refused");
@@ -80,13 +83,25 @@ int main(void) {
         U selection[] = {start + 3, start, start + 1, start + 4, start + 5};
         U count = reduceSelection(selection, len(selection));
         assert(count == 2 && selection[0] == start && selection[1] == start + 4);
-        Selection s = {selection, count, 0, which ? ERASE_ITEMS : RECYCLE_ITEMS, S_OK};
+        Selection s = {.ids = selection, .count = count, .command = which ? ERASE_ITEMS : RECYCLE_ITEMS};
+        assert(freeze(&s));
+        // Were the index replaced now, the same numbers would lead to the folder that must stay.
+        Index real_ = db;
+        ZeroMemory(&db, sizeof db);
+        wcscpy(db.root, real_.root);
+        add(&db, "root", 4, DIR, 0);
+        for (U i = 1; i < real_.n; i++)
+            add(&db, which ? "keepB" : "keepA", 5, DIR, 0);
         HRESULT hr = deleteBatch(&s);
+        thaw(&s);
+        reset(&db);
+        db = real_;
         printf("operation=%d hr=%08lx remaining=%u\n", s.command, hr, s.skipped);
         assert(SUCCEEDED(hr) && !s.skipped);
         assert(full(start + 6, path) && PathIsDirectoryW(path));
         assert(RemoveDirectoryW(path));
     }
+    puts("only what was confirmed is deleted, whatever the index says by then");
     assert(full(real + 2, path) && RemoveDirectoryW(path)); // Removes the link only.
     assert(full(real + 1, path) && DeleteFileW(path));
     assert(full(real, path) && RemoveDirectoryW(path));

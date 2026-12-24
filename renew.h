@@ -183,8 +183,21 @@ static int adopt(void) {
     release(keys);
     return ok;
 }
-// Take over a finished refresh, but never under an open dialog, a drag or a running action.
+// Entry numbers mean nothing in another index. A deletion and its question hold on to theirs.
+static int indexHeld(void) { return acting || batch.ids; }
+static int unsettled(void) { return busy || indexHeld() || modal() || pressed || menuWaits; }
+// Take over a finished refresh or start a waiting scan, but never under an open dialog, a drag or a running action.
 static void tryAdopt(void) {
+    if (rescan && !refreshing) {
+        if (unsettled())
+            SetTimer(app, 8, 100, NULL);
+        else {
+            KillTimer(app, 8);
+            dropFresh();
+            request(0);
+        }
+        return;
+    }
     if (!waiting) {
         if (again && !refreshing && !busy && !page)
             startRefresh();
@@ -192,7 +205,7 @@ static void tryAdopt(void) {
             KillTimer(app, 8);
         return;
     }
-    if (busy || acting || batch.ids || modal() || pressed || menuWaits) {
+    if (unsettled()) {
         SetTimer(app, 8, 100, NULL);
         return;
     }
@@ -230,7 +243,7 @@ static void renewed(int result) {
     KillTimer(app, 9);
     if (rescan) { // A new scan was asked for in the meantime.
         dropFresh();
-        request(0);
+        tryAdopt();
         return;
     }
     if (again) { // Something was deleted while this ran, so it may list what is gone.
@@ -357,19 +370,24 @@ static void askToDeleteSaved(void) {
     announce(KEY(K_ITEM, 0));
 }
 static void chooseKeeping(int on_) {
-    if (!setKeeping(on_)) {
-        say(L"The setting could not be saved, so Luma will not save scans.");
-        return;
-    }
-    if (on_)
-        startSaver();
-    else
+    if (!on_) { // First of all in memory, so it holds even if the file cannot be written.
+        InterlockedExchange(&keptOff, 1);
         stopSaver();
+    }
+    int stored = setKeeping(on_);
+    if (stored) // From here on the file says it, for every Luma window.
+        InterlockedExchange(&keptOff, 0);
+    if (on_ && stored)
+        startSaver();
     findSaves();
     int files;
     Q sum;
     storedNow(&files, &sum);
-    if (!on_ && files)
+    if (!stored)
+        notice(L"This choice could not be stored", on_ ? L"The settings file cannot be written, so saving stays as it was."
+               : L"This window saves no more scans. But the settings file cannot be written, so Luma may save scans again after a restart, "
+                 L"and other Luma windows may still save now. Try again later.");
+    else if (!on_ && files)
         openSavedInfo(); // Turning it off keeps what is there. Say so and offer to delete it.
     else
         say(on_ ? L"Scans are saved on this PC from now on." : L"Luma will not save scans.");

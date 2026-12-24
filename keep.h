@@ -95,11 +95,12 @@ static void unlockHome(HANDLE m) {
 // The answer is the only thing kept when saving is off. It holds no names.
 enum { NOT_ASKED = -1, KEEP_OFF, KEEP_ON };
 static int neverKeep; // Self-tests stay away from the real folder.
+static volatile LONG keptOff; // Turned off in this window, whatever the file says.
 static int keeping(void) {
     WCHAR path[700];
     char s[16] = {0};
     DWORD n;
-    if (neverKeep || !homeOf(path, len(path), L"\\settings.txt"))
+    if (neverKeep || keptOff || !homeOf(path, len(path), L"\\settings.txt"))
         return KEEP_OFF;
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE)
@@ -114,12 +115,14 @@ static int setKeeping(int on) {
     if (!homeOf(path, len(path), L"") || !makeFolder(path) || !homeOf(path, len(path), L"\\settings.txt"))
         return 0;
     // With the lock, no window can still be putting a scan in place when this returns.
-    HANDLE lock = lockHome(NULL), h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE lock = lockHome(NULL);
+    if (!lock)
+        return 0;
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
     int ok = h != INVALID_HANDLE_VALUE && WriteFile(h, on ? "save=1\r\n" : "save=0\r\n", 8, &n, NULL) && n == 8;
     if (h != INVALID_HANDLE_VALUE)
         CloseHandle(h);
-    if (lock)
-        unlockHome(lock);
+    unlockHome(lock);
     return ok;
 }
 
