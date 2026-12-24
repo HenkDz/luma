@@ -274,10 +274,15 @@ static void pathThen(U step, WCHAR *out, int cap) {
         chain[n++] = i;
     while (n--) {
         U i = chain[n];
+        // With no room, Windows returns the length it needs instead of writing.
+        if (cap - used - 2 <= 0)
+            break;
         int m = MultiByteToWideChar(CP_UTF8, 0, change.past.pool + change.past.off[i], change.past.off[i + 1] - change.past.off[i],
                                     out + used, cap - used - 2);
-        if (!m)
+        if (!m) { // It may have written part of a name that does not fit.
+            out[used] = 0;
             break;
+        }
         used += m;
         if (n)
             out[used++] = '\\';

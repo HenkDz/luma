@@ -443,6 +443,24 @@ static void checkChanges(void) {
     MUST(howIs(L"brand new", &d) == ADDED && howIs(L"brand new\\x.bin", &d) == ADDED && d >= 500000);
     MUST(howIs(L"other\\one.bin", &d) == SAME);
     MUST(lineOf(L"old") && change.step[lineOf(L"old")->step].state == GONE && lineOf(L"brand new"));
+    // The path of something gone is cut to any buffer and never written past its end.
+    U inner = ALL;
+    for (U i = 0; i < change.n; i++)
+        if (change.step[i].state == GONE && !change.step[i].folder)
+            inner = i;
+    MUST(inner != ALL);
+    WCHAR all[64];
+    pathThen(inner, all, len(all));
+    MUST(wcschr(all, L'\\') && wcslen(all) < 20);
+    for (int cap = 1; cap < 24; cap++) {
+        WCHAR small_[64];
+        wmemset(small_, L'#', len(small_));
+        pathThen(inner, small_, cap);
+        MUST((int)wcsnlen(small_, len(small_)) < cap);
+        for (int i = cap; i < len(small_); i++)
+            MUST(small_[i] == L'#');
+        MUST(!wcsncmp(small_, all, wcslen(small_)) && (cap < (int)wcslen(all) + 2 || !wcscmp(small_, all)));
+    }
     MUST(change.net == (long long)db.disk[0] - (long long)change.past.h.disk);
     MUST(change.line[0].amount > 700000);
     // A folder that could not be read this time is left out, not reported as deleted.
