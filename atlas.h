@@ -288,9 +288,12 @@ static void drawMap(Box b) {
         return;
     }
     if (still && !busy) {
-        // The first tiles are the largest at their level, which is what a screen reader needs first.
-        for (int i = 0; i < tileCount && zoneCount < 900; i++)
-            zone(KEY(K_TILE, i), onScreen(tiles[i].box), NULL, AS_ITEM);
+        // Name the two top levels for screen readers. The pointer finds deeper tiles with tileAt().
+        for (int i = 0, n = 0; i < tileCount && n < 150; i++)
+            if (tiles[i].depth < 2) {
+                zone(KEY(K_TILE, i), onScreen(tiles[i].box), NULL, AS_ITEM);
+                n++;
+            }
         if (KIND(hot) == K_TILE && (int)ARG(hot) < tileCount) {
             Box o = onScreen(tiles[ARG(hot)].box);
             if (!contrast && tiles[ARG(hot)].kind != FRAME)

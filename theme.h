@@ -39,12 +39,15 @@ static Ink blend(Ink a, Ink b, float t) {
     }
     return out;
 }
+static int forcedContrast, still; // Test switches, so nobody has to change Windows settings.
 static void readSettings(void) {
     HIGHCONTRASTW hc = {.cbSize = sizeof hc};
     BOOL on = TRUE;
     contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) &&
                (hc.dwFlags & HCF_HIGHCONTRASTON);
     motion = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0) || on;
+    contrast |= forcedContrast;
+    motion &= !still;
     ink = dusk;
     memcpy(familyInk, familyDusk, sizeof familyInk);
     if (contrast) {

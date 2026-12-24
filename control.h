@@ -109,9 +109,9 @@ static void openHealth(Box anchor) {
     int n = swprintf(s, len(s), L"%ls files in %ls folders\n%ls to scan,  %.1f ms for the last search\n%.0f MiB of memory in use",
                      countText(db.files[0], a), countText(folderCount, b), took, queryMs, m.PrivateUsage / 1048576.);
     if (db.links)
-        n += swprintf(s + n, len(s) - n, L"\n\n%ls links and cloud placeholders were skipped, so nothing is counted twice.", countText(db.links, c));
+        n += swprintf(s + n, len(s) - n, L"\n\nLinks and cloud placeholders skipped: %ls. Their size is not counted here.", countText(db.links, c));
     if (db.errors)
-        n += swprintf(s + n, len(s) - n, L"\n\n%ls locations could not be read. Windows usually blocks these without admin rights. Their size is missing from the totals.", countText(db.errors, c));
+        n += swprintf(s + n, len(s) - n, L"\n\nLocations that could not be read: %ls. Windows usually blocks these without admin rights. Their size is missing from the totals.", countText(db.errors, c));
     if (stop)
         n += swprintf(s + n, len(s) - n, L"\n\nYou stopped this scan early. Press F5 to scan everything.");
     if (db.limited)
@@ -676,7 +676,7 @@ static U under(POINT p) {
         U part = ringAt(p);
         if (part)
             return part;
-        if (key == KEY(K_MAP, 0) && !busy && tileAt(p) >= 0)
+        if ((key == KEY(K_MAP, 0) || KIND(key) == K_TILE) && !busy && tileAt(p) >= 0)
             return KEY(K_TILE, tileAt(p));
     }
     return key;

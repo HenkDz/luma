@@ -562,6 +562,10 @@ unsigned lens_run(void) {
             inTree = 1;
         if (!wcscmp(argv[i], L"--driven"))
             driven = 1;
+        if (!wcscmp(argv[i], L"--contrast"))
+            forcedContrast = 1;
+        if (!wcscmp(argv[i], L"--still"))
+            still = 1;
         if (!wcscmp(argv[i], L"--scale") && i + 1 < argc) {
             int percent = _wtoi(argv[++i]);
             forcedScale = max(100, min(400, percent));

@@ -381,6 +381,8 @@ static void drawResults(Box win) {
     drawSearch();
     drawBar();
     lightTypes();
+    if (view != V_MAP)
+        drawList(at.list); // Before the map, so a screen reader meets the results first.
     if (view != V_LIST) {
         drawCrumbs();
         drawMap(at.map);
@@ -389,8 +391,6 @@ static void drawResults(Box win) {
         drawTypes(at.types, view == V_LIST);
     else
         ringR = 0;
-    if (view != V_MAP)
-        drawList(at.list);
     if (view == V_TREE) {
         U key = KEY(K_SPLIT, 0);
         zone(key, at.grip, NULL, AS_GRAPHIC);

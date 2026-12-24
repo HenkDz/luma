@@ -454,6 +454,7 @@ static void drawList(Box b) {
             shift = h * max(-most, min(most, fold.delta)) * (1 - ease(t));
         }
     }
+    int firstZone = zoneCount;
     for (int i = seenCount; i--;) {
         RowView *v = seen + i;
         float y = listBody.t + F(3) + (float)(v->row * (double)h - seenScroll);
@@ -469,6 +470,12 @@ static void drawList(Box b) {
             gfxPopClip();
         } else
             drawRow(v, (Box){b.l, y, b.r, y + h}, v->row & 1);
+    }
+    // Rows are painted from the bottom so opened ones slide out from below. Read them from the top.
+    for (int i = firstZone, j = zoneCount - 1; i < j; i++, j--) {
+        Zone z = zones[i];
+        zones[i] = zones[j];
+        zones[j] = z;
     }
     gfxPopClip();
     drawScrollbar(listBody);

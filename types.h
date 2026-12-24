@@ -6,7 +6,7 @@ static const struct {
     const char *endings;  // Space separated and space terminated.
 } families[FAMILIES] = {
     {"video", L"Video",
-     " mp4 mkv mov avi wmv webm m4v mpg mpeg flv ts m2ts mts vob 3gp ogv braw r3d mxf "},
+     " mp4 mkv mov avi wmv webm m4v mpg mpeg flv m2ts mts vob 3gp ogv braw r3d mxf "},
     {"image", L"Images",
      " jpg jpeg png gif heic heif webp bmp tif tiff svg raw cr2 cr3 nef arw dng orf rw2 raf psd psb "
      "ai xcf ico avif jxl exr hdr tga dds kra afphoto "},
