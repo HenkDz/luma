@@ -339,11 +339,13 @@ static int take(Reader *r, void *out, size_t bytes) {
 static void *room(size_t n) { return VirtualAlloc(NULL, n ? n : 1, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
 
 // Full scans ------------------------------------------------------------------------------
-static Q pathKey(const Index *x, U id) {
-    U chain[512], par[512], off[513], n = 0;
+// The path numbers of an item and of every folder above it, from the root down. Returns how many, or 0 for
+// a path that is too long. It works on an index and on a summary.
+#define DEEPEST 512
+static U pathKeys(const U *parents, const U *offs, const char *names, U id, Q *keys) {
+    U chain[DEEPEST], par[DEEPEST], off[DEEPEST + 1], n = 0;
     char pool[8192];
-    Q keys[512];
-    for (;; id = x->par[id] & ~DIR) {
+    for (;; id = parents[id] & ~DIR) {
         if (n == len(chain))
             return 0;
         chain[n++] = id;
@@ -352,15 +354,20 @@ static Q pathKey(const Index *x, U id) {
     }
     off[0] = 0;
     for (U i = 0; i < n; i++) {
-        U j = chain[n - 1 - i], bytes = x->off[j + 1] - x->off[j];
+        U j = chain[n - 1 - i], bytes = offs[j + 1] - offs[j];
         if (off[i] + bytes > sizeof pool)
             return 0;
-        memcpy(pool + off[i], x->pool + x->off[j], bytes);
+        memcpy(pool + off[i], names + offs[j], bytes);
         off[i + 1] = off[i] + bytes;
         par[i] = DIR | (i ? i - 1 : 0);
     }
     lens_paths(par, n, off, n + 1, pool, off[n], keys, n);
-    return keys[n - 1];
+    return n;
+}
+static Q pathKey(const Index *x, U id) {
+    Q keys[DEEPEST];
+    U n = pathKeys(x->par, x->off, x->pool, id, keys);
+    return n ? keys[n - 1] : 0;
 }
 static U live(const Index *x, const BYTE *gone) {
     U n = x->n;
@@ -613,7 +620,9 @@ static int readPast(const WCHAR *path, Q key, Past *a) {
         ok = a->par && a->off && a->files && a->pool && a->disk && a->bad && lengths && take(&r, a->par, n * 4) && take(&r, lengths, n * 2) &&
              lens_offsets(lengths, n, a->off, n + 1, h->used) && take(&r, a->pool, h->used) && take(&r, a->disk, n * 8) &&
              take(&r, a->files, n * 4) && take(&r, a->bad, h->bads * 8ull) && r.at == r.bytes &&
-             !lens_check(a->par, n, a->off, n + 1, a->pool, h->used, a->disk, n, a->disk, n, 0, lengths, n) && a->disk[0] == h->disk;
+             !lens_check(a->par, n, a->off, n + 1, a->pool, h->used, a->disk, n, a->disk, n, 0, lengths, n) && a->disk[0] == h->disk && h->least;
+        for (size_t i = 1; ok && i < n; i++)
+            ok = a->disk[i] >= h->least; // What is said about missing items rests on this.
     }
     CloseHandle(f);
     closeReader(&r);

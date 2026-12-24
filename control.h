@@ -1,5 +1,6 @@
 // What controls do, however they were reached: mouse, keyboard, palette or screen reader.
 static void openTo(U id) {
+    lost.depth = 0;
     focusId = id;
     U p = id ? parentId(id) : 0;
     if (matched) {
@@ -58,7 +59,7 @@ static void setView(int to) {
     // Focus stays on something that still exists.
     if (KIND(focusKey) == K_LIST || KIND(focusKey) == K_MAP)
         focusKey = resultsKey();
-    trendGone = 0;
+    trendGone = lost.depth = 0;
     if (view == V_DIFF)
         listPasts();
     if (view == V_LIST) { // No map here, so give its pictures back.
@@ -69,7 +70,7 @@ static void setView(int to) {
     }
     if (view == V_CLEAN)
         cleanMarks = 1; // The tree and the map keep the marks until they are turned off.
-    int due = planChange() | needsClean() | (treeLate && view != V_CLEAN);
+    int due = planChange() | needsTrail() | needsClean() | (treeLate && view != V_CLEAN);
     if (was != tree)
         scrollPos = 0;
     if (was != tree || due)
@@ -77,7 +78,7 @@ static void setView(int to) {
     else if (view == V_DIFF)
         listTrend();
     else if (view == V_CLEAN)
-        listTidy(), showTidyRow();
+        listTidy(), showTidyRow(), offerSafe();
     redraw();
 }
 static void goUp(void) {
@@ -224,7 +225,17 @@ static void run(U cmd, U arg) {
     case CMD_REVIEW:
         openReview();
         break;
+    case CMD_TICK_SAFE:
+        if (idle && view != V_CLEAN) {
+            tidyOwn = 0;
+            setView(V_CLEAN); // Opening it selects them.
+        } else if (idle && clean.ready) {
+            tickSafe();
+            sayTicks(L"Selected what can be recreated");
+        }
+        break;
     case CMD_UNTICK:
+        tidyOwn |= idle;
         for (U i = 0; idle && i < clean.n; i++)
             clean.find[i].ticked = 0;
         tallyTicks();
@@ -296,6 +307,13 @@ static void run(U cmd, U arg) {
                 wantChange();
             else
                 setView(V_DIFF);
+        }
+        break;
+    case CMD_WHOLE:
+        if (idle) {
+            trendGone = 0;
+            focusKey = resultsKey(); // The button goes away.
+            jumpTo(0);
         }
         break;
     case CMD_SAVED:
@@ -536,6 +554,9 @@ static void activate(U key) {
         else if (!trendGone && arg < trendCount && trendId(arg) != ALL)
             oneAction(EXPLORE_TREE, trendId(arg));
         break;
+    case K_BAR:
+        pickBar((int)arg);
+        break;
     case K_CLEAN:
         if (arg != tidyAt || (arg < tidyCount && tidy[arg].kind != AT_ITEM))
             pickTidy(arg);
@@ -628,7 +649,7 @@ static void tabTo(int back) {
         if (zones[i].tab && !zones[i].off && i >= popupZone) {
             SetFocus(app);
             focusKey = zones[i].key;
-            announce(focusKey == KEY(K_LIST, 0) ? KEY(K_ROW, cursor) : focusKey == KEY(K_LIST, 3) ? KEY(K_CHANGE, trendAt) : focusKey == KEY(K_LIST, 4) ? KEY(K_CLEAN, tidyAt) : focusKey);
+            announce(focusKey == KEY(K_LIST, 0) ? KEY(K_ROW, cursor) : focusKey == KEY(K_LIST, 3) ? KEY(K_CHANGE, trendAt) : focusKey == KEY(K_LIST, 4) ? KEY(K_CLEAN, tidyAt) : focusKey == KEY(K_LIST, 5) ? KEY(K_BAR, max(0, historyBase)) : focusKey);
             redraw();
             return;
         }
@@ -860,6 +881,19 @@ static int pressKey(int vk, int mods, int repeat) {
             return 1;
         }
     }
+    if (focusKey == KEY(K_LIST, 5) && view == V_DIFF && past_.trace.n > 1) { // Like a row of radio buttons.
+        int to = historyBase, last = past_.trace.n - 2;
+        if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END) {
+            to = vk == VK_HOME ? 0 : vk == VK_END ? last : max(0, min(to + (vk == VK_LEFT ? -1 : 1), last));
+            if (to != historyBase)
+                pickBar(to);
+            return 1;
+        }
+        if (vk == VK_DOWN) {
+            focusResults();
+            return 1;
+        }
+    }
     if (focusKey == KEY(K_LIST, 4) && tidyCount && !ctrl) {
         TidyRow *r = tidy + tidyAt;
         int to = tidyAt, step = max(1, (int)(tidyPage() / 66) - 1);
@@ -935,8 +969,8 @@ static void setHot(U key) {
     hot = key;
     hotGlide = (Glide){.from = 0, .to = 1, .start = now(), .ms = 110};
     tipAt = now();
-    if (KIND(key) == K_CMD || KIND(key) == K_TILE)
-        SetTimer(app, 5, KIND(key) == K_CMD ? 500 : 260, NULL);
+    if (KIND(key) == K_CMD || KIND(key) == K_TILE || KIND(key) == K_BAR)
+        SetTimer(app, 5, KIND(key) == K_TILE ? 260 : 500, NULL);
     if (KIND(key) == K_ITEM && pop.kind && usable((int)ARG(key)))
         pop.cur = (int)ARG(key);
     redraw();
@@ -1031,6 +1065,9 @@ static void mouseDown(POINT p, int mods, int twice) {
         else
             pickTrend(ARG(key));
         break;
+    case K_BAR:
+        focusKey = KEY(K_LIST, 5);
+        break;
     case K_CLEAN:
         focusKey = KEY(K_LIST, 4);
         if (busy || ARG(key) >= tidyCount)
@@ -1077,7 +1114,7 @@ static void mouseUp(POINT p) {
     if (GetCapture() == app)
         ReleaseCapture();
     int kind = KIND(key);
-    int waits = kind == K_CMD || kind == K_PAGE || kind == K_ITEM || kind == K_CRUMB || kind == K_HEAD || kind == K_FAMILY || kind == K_TYPE;
+    int waits = kind == K_CMD || kind == K_BAR || kind == K_PAGE || kind == K_ITEM || kind == K_CRUMB || kind == K_HEAD || kind == K_FAMILY || kind == K_TYPE;
     if (key && waits && under(p) == key)
         activate(key);
     redraw();

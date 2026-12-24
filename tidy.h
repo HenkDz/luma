@@ -18,6 +18,7 @@ static struct {
     U count;
     Q frees, stays;
 } ticks;
+static int tidyOwn;   // The user has ticked or cleared something, so Luma no longer selects by itself.
 static Q *heldTicks; // Paths of ticked items while the index is replaced.
 static U heldTickCount;
 static Q cleanedSpace; // Moved to the bin since this scan.
@@ -56,6 +57,23 @@ static void tallyTicks(void) {
     if (showsClean())
         mapStale = 1;
     redraw();
+}
+static U safeLeft(void) { // What can be recreated and is not ticked.
+    U n = 0;
+    for (U i = 0; i < clean.n; i++)
+        n += clean.find[i].safe && removable(clean.find + i) && !clean.find[i].ticked;
+    return n;
+}
+// Selects what can be recreated, and never anything that needs a closer look. Nothing is removed before the review.
+static void tickSafe(void) {
+    for (U i = 0; i < clean.n; i++)
+        if (clean.find[i].safe && removable(clean.find + i))
+            clean.find[i].ticked = 1;
+    tallyTicks();
+}
+static void offerSafe(void) { // When Cleanup opens, and again after a refresh, until the user chooses.
+    if (view == V_CLEAN && clean.ready && !tidyOwn)
+        tickSafe();
 }
 static int tidyFits(const Find *f) { return !matched || bit(matched, f->id); }
 static void listTidy(void) {
@@ -156,6 +174,8 @@ static void tickRow(U row) {
     if (r->kind == AT_MORE)
         return;
     int on_ = 0;
+    if (r->kind == AT_HEAD || removable(clean.find + r->find))
+        tidyOwn = 1;
     if (r->kind == AT_HEAD) {
         U can, had;
         groupTicks(r->group, &can, &had);
@@ -180,7 +200,7 @@ static void openSettings(U i) {
 // Remembers the ticks by path and drops the list, because entries move to other numbers or go away.
 static void loseClean(void) {
     U n = 0;
-    if (clean.ready) {
+    if (clean.ready && tidyOwn) {
         free(heldTicks);
         heldTicks = malloc((clean.n + 1ull) * 8);
         for (U i = 0; heldTicks && i < clean.n; i++)
@@ -201,6 +221,7 @@ static void resetClean(void) {
     free(heldTicks);
     heldTicks = NULL;
     heldTickCount = cleanedItems = tidyAt = 0;
+    tidyOwn = 0;
     cleanedSpace = 0;
     tidyScroll = 0;
     ZeroMemory(tidyOpen, sizeof tidyOpen);
@@ -232,6 +253,7 @@ static void takeClean(Clean *c) {
     mapDirty = 1;
     listTidy();
     tallyTicks();
+    offerSafe();
 }
 // For the right-click menu, which needs the answer at once. Takes about 20 ms per million entries.
 static int cleanNow(void) {
@@ -258,6 +280,7 @@ static void tickPicked(int on_) {
             clean.find[i].ticked = (BYTE)on_, n++;
     if (!n)
         return;
+    tidyOwn = 1;
     tallyTicks();
     sayTicks(on_ ? L"Added to cleanup" : L"Removed from cleanup");
 }
@@ -377,11 +400,15 @@ static void drawTray(Box b) {
     const WCHAR *stop_ = sweepBlocked();
     WCHAR s[200], size[40];
     float right = b.r - F(14), y = b.t + F(11), h = F(36);
-    button(KEY(K_CMD, CMD_REVIEW), (Box){right - F(104), y, right, y + h}, NULL, L"Review...", PRIMARY, -1, !ticks.count || stop_ || busy);
+    button(KEY(K_CMD, CMD_REVIEW), (Box){right - F(104), y, right, y + h}, NULL, L"Clean up...", PRIMARY, -1, !ticks.count || stop_ || busy);
     right -= F(112);
     if (ticks.count) {
         button(KEY(K_CMD, CMD_UNTICK), (Box){right - F(72), y, right, y + h}, NULL, L"Clear", GHOST, -1, 0);
         right -= F(80);
+    }
+    if (safeLeft() && right - b.l > F(ticks.count ? 330 : 230)) {
+        button(KEY(K_CMD, CMD_TICK_SAFE), (Box){right - F(100), y, right, y + h}, NULL, L"Select safe", GHOST, -1, busy);
+        right -= F(108);
     }
     bytes(ticks.frees, size);
     if (ticks.count)
@@ -391,8 +418,10 @@ static void drawTray(Box b) {
     int slim = gfxWidth(s, -1, type.strong) > right - b.l - F(20);
     if (slim && ticks.count)
         swprintf(s, len(s), L"%ls ticked", size);
-    const WCHAR *line = stop_ ? stop_ : !ticks.count ? L"Tick items or a whole category. You review them first."
-                        : ticks.stays && !ticks.frees ? L"Their space is shared with files that stay." : slim ? L"To the Recycle Bin" : L"Everything goes to the Recycle Bin.";
+    const WCHAR *line = stop_ ? stop_ : !ticks.count ? L"Tick items or a category. You review them first."
+                        : ticks.stays && !ticks.frees ? L"Their space is shared with files that stay." : slim ? L"To the Recycle Bin" : !tidyOwn ? L"What can be recreated is selected. You review it first." : L"Everything goes to the Recycle Bin.";
+    if (gfxWidth(line, -1, type.fine) > right - b.l - F(20) && !stop_ && ticks.count)
+        line = L"You review it first.";
     text((Box){b.l + F(20), b.t + F(9), right, b.t + F(31)}, s, type.strong, ticks.count ? ink.ember : ink.text, TEXT_LEFT);
     text((Box){b.l + F(20), b.t + F(29), right, b.t + F(49)}, line, type.fine, stop_ ? ink.sun : ink.soft, TEXT_LEFT);
     WCHAR both[420];

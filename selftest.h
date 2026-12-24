@@ -51,6 +51,19 @@ static void checkZones(void) {
         check(*name != 0, 89);
     }
 }
+// The widest piece of the title row that moves the window, without scaling.
+static float grip(void) {
+    RECT c;
+    GetClientRect(app, &c);
+    float run_ = 0, most = 0, step = F(4);
+    for (float x = F(12); x < c.right; x += step) {
+        POINT p = {(int)x, (int)F(24)};
+        ClientToScreen(app, &p);
+        run_ = SendMessageW(app, WM_NCHITTEST, 0, MAKELPARAM(p.x, p.y)) == HTCAPTION ? run_ + 4 : 0;
+        most = max(most, run_);
+    }
+    return most;
+}
 static void resizeSmoke(void) {
     RECT initial;
     GetWindowRect(app, &initial);
@@ -70,6 +83,7 @@ static void resizeSmoke(void) {
                 layout();
                 drawNow();
                 checkZones();
+                check(grip() >= 80, 98);
                 n++;
             }
         }
@@ -80,6 +94,7 @@ static void resizeSmoke(void) {
                 page = 1;
                 drawNow();
                 checkZones();
+                check(grip() >= 120, 98);
                 page = 0;
             }
     }
@@ -120,6 +135,8 @@ static void popupSmoke(void) {
         check(modal(), 94);
         drawNow();
         checkZones();
+        // Every dialog lets the window be moved.
+        check(pop.kind == P_MENU || grip() >= 80, 98);
         cancelPopup();
         check(!pop.kind, 95);
     }

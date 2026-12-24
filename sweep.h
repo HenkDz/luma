@@ -515,6 +515,7 @@ static void sweepDone(void) {
         planChange();
     }
     free(ids);
+    tidyOwn = 1; // What is left was left for a reason.
     sweep.phase = S_DONE;
     sweep.frees = space;
     sweep.stays = stays;

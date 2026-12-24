@@ -29,10 +29,11 @@ function Wait-Test($t){
   Get-Content $t.log
   if(!$done -or $t.process.ExitCode -ne 0){throw "Failed --$($t.name) $($t.process.ExitCode)"}
 }
-# These use folders of their own and run side by side. Only check and renew share the lock on saved scans.
+# These use folders of their own and run side by side. Only check, renew and history share the lock on saved scans.
 $side=@(Start-Test 'clean';Start-Test 'sweep')
 Wait-Test (Start-Test 'check')
 Wait-Test (Start-Test 'renew')
+Wait-Test (Start-Test 'history')
 $side|ForEach-Object{Wait-Test $_}
 # Keep the log outside the fixture, or the scan counts it as an extra file.
 $log="$fixture.log"

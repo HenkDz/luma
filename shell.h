@@ -401,9 +401,9 @@ static void drawFoot(Box win) {
 static void drawTip(Box win) {
     if (pop.kind || pressed || !hot || busy)
         return;
-    if (KIND(hot) == K_CMD) {
+    if (KIND(hot) == K_CMD || KIND(hot) == K_BAR) {
         Zone *z = findZone(hot);
-        if (!z || !z->name || frameTime - tipAt < 480 || wide(z->box) >= F(48))
+        if (!z || !z->name || frameTime - tipAt < 480 || (KIND(hot) == K_CMD && wide(z->box) >= F(48)))
             return;
         float w = gfxWidth(z->name, -1, type.fine) + F(20), x = max(F(4), min((z->box.l + z->box.r - w) / 2, win.r - w - F(4)));
         float y = z->box.b + F(38) < win.b ? z->box.b + F(6) : z->box.t - F(34);

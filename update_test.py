@@ -154,13 +154,15 @@ class Home:
             time.sleep(.05)
         time.sleep(.1)
         return self
+    def read(self): # The updater holds the file for a moment while it swaps, and so does a program that just ended.
+        for i in range(100):
+            try:
+                with open(long(self.exe), 'rb') as f: return f.read()
+            except PermissionError: time.sleep(.05)
+        raise AssertionError('Luma.exe stays locked')
     def now(self):
         """Which version Luma.exe is. It must always be one of the two, whole."""
-        for i in range(100): # A program that just ended may hold its file for a moment.
-            try:
-                with open(long(self.exe), 'rb') as f: data = f.read()
-                break
-            except PermissionError: time.sleep(.05)
+        data = self.read()
         assert data in (old, self.release.program), 'Luma.exe is neither the old nor the new version'
         return 'old' if data == old else 'new'
     def clean(self):
@@ -298,9 +300,9 @@ def answer_yes():
     h.run(WATCH) # Again within a day.
     assert len(h.release.seen) == 1 and h.log().endswith('state=0 library=0 question=0\n'), h.log()
 
-def updates(h, root='-', view=0, rig={}, save=0):
+def updates(h, root='-', view=0, rig={}, save=0, extra=''):
     h.run(UPDATE, *([root] if root != '-' else []), **rig).wait('homeless=')
-    assert h.log() == offer + f'new 1.1.0 view={view} root={root} homeless=0 keep={save}\n', h.log()
+    assert h.log() == offer + extra + f'new 1.1.0 view={view} root={root} homeless=0 keep={save}\n', h.log()
     assert h.now() == 'new'; h.clean()
     expected = [('api.github.com', '/repos/HenkDz/luma/releases/latest')] + [(host, f'/HenkDz/luma/releases/download/v1.1.0/{f}') for f in ('Luma.exe.sha256', 'Luma.exe') for host in ('github.com', 'release-assets.githubusercontent.com')]
     assert [(a, b.split('?')[0]) for a, b, c in h.release.seen] == expected, h.release.seen
@@ -326,6 +328,11 @@ def update_in_list():
 def update_with_saved_scan():
     h = Home('update_with_saved_scan', Release(), save='save=1\r\n'); updates(h, h.tree, save=1)
     assert list((h.data / 'Scans').glob('*.luma')) and (h.data / 'settings.txt').read_text() == 'save=1\n'
+@case
+def update_in_changes(): # With two saved scans, so that there is a history to reopen.
+    h = Home('update_in_changes', Release(), save='save=1\r\n')
+    h.run(WATCH, h.tree); (h.data / 'rig.log').unlink()
+    updates(h, h.tree, save=1, view=3, rig={'view': 3}, extra='bars 2\n')
 @case
 def renamed():
     updates(Home('renamed', Release(), exe='Диск 文件 é & %TEMP% (2).exe'))
@@ -436,10 +443,10 @@ def packaged():
     p = h.start(UPDATE, h.tree, plain=1)
     assert p.wait(30) == 0
     for i in range(100):
-        if h.exe.read_bytes() == program: break
+        if h.read() == program: break
         time.sleep(.1)
     pid = find(h.exe)
-    try: assert pid and h.exe.read_bytes() == program, h.log()
+    try: assert pid and h.read() == program, h.log()
     finally:
         if pid: subprocess.run(['taskkill', '/f', '/pid', str(pid)], check=True, capture_output=True)
     h.clean()
@@ -456,6 +463,7 @@ def one(name):
     except Exception as e: return name, f'{type(e).__name__}: {e}'[:900], time.time() - t, ''
     return name, None, time.time() - t, note
 def main():
+    sys.stdout.reconfigure(errors='backslashreplace')
     todo = only or list(cases)
     t, bad = time.time(), 0
     k.OpenProcess.restype = w.HANDLE

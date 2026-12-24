@@ -561,7 +561,33 @@ static void sweepSmoke(void) {
         MUST(view == V_CLEAN && busy); // The worker looks for suggestions.
         return;
     case 2: {
-        MUST(clean.ready && clean.n == 11 && !ticks.count);
+        { // Safe items are selected at the start, and nothing else. A choice of the user then stands.
+            U safe = 0;
+            for (U i = 0; i < clean.n; i++) {
+                safe += clean.find[i].safe && removable(clean.find + i);
+                MUST(clean.find[i].ticked == (clean.find[i].safe && removable(clean.find + i)));
+            }
+            MUST(clean.ready && clean.n == 11 && safe && safe < clean.n && ticks.count == safe && !tidyOwn);
+            loseClean();
+            MUST(cleanNow() && ticks.count == safe);
+            run(CMD_UNTICK, 0);
+            MUST(!ticks.count && tidyOwn);
+            loseClean();
+            MUST(cleanNow() && !ticks.count);
+            setView(V_TREE);
+            request(0);
+            sweepPhase = 100;
+            return;
+        }
+    }
+    case 100: // Leaving and coming back does not select again. Asking for it does.
+        setView(V_CLEAN);
+        MUST(!ticks.count);
+        run(CMD_TICK_SAFE, 0);
+        MUST(ticks.count && !safeLeft());
+        run(CMD_UNTICK, 0);
+        sweepPhase = 3;
+        {
         focusResults();
         MUST(focusKey == KEY(K_LIST, 4));
         showAll();

@@ -31,6 +31,26 @@ static int benchSaving(void) {
     printf("compare_ms=%.1f lines=%d\n", now() - t, change.lines);
     ok = ok && change.ready && !change.lines && !change.net;
     dropChange(&change);
+    // The largest history: twelve summaries.
+    for (pastCount = 0; pastCount < PASTS_KEPT; pastCount++) {
+        pasts[pastCount].born = db.born;
+        wcscpy(pasts[pastCount].name, wcsrchr(past, '\\') + 1);
+    }
+    t = now();
+    planTrail(&trail);
+    loadTrail(&trail);
+    double loaded = now() - t;
+    Trace all;
+    Q root_[1];
+    ok = ok && pathKeys(db.par, db.off, db.pool, 0, root_) == 1;
+    t = now();
+    traceItem(&trail, root_, 1, 0, &all);
+    root_[0] = 1; // Not in any summary, which is the slowest answer.
+    traceItem(&trail, root_, 1, ALL, &all);
+    printf("history_ms=%.1f item_ms=%.2f items=%u\n", loaded, (now() - t) / 2, trail.stop[0].n);
+    ok = ok && !trail.stop[0].failed && all.how[0] == SMALL;
+    dropTrail(&trail);
+    pastCount = 0;
     reset(back);
     DeleteFileW(scan);
     DeleteFileW(past);

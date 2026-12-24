@@ -68,11 +68,14 @@ static int planChange(void) {
     return trendDue;
 }
 static void wantChange(void) {
-    if (!busy && planChange())
+    if (!busy && (planChange() | needsTrail()))
         request(0);
 }
 static void resetTrend(void) {
     dropChange(&change);
+    dropTrail(&trail); // It holds numbers of this index.
+    trailLoads++;
+    lost.depth = 0;
     trendCount = 0;
     trendFrom = 0;
     trendAsked = trendDue = trendGone = 0;
@@ -80,6 +83,16 @@ static void resetTrend(void) {
 }
 static const Line *trendLine(U row) { return change.line + trendRow[row]; }
 static U trendId(U row) { return change.step[trendLine(row)->step].id; }
+// The path numbers of something that is gone. Returns its own.
+static Q pastKeys(U step, U *depth) {
+    Q keys[DEEPEST];
+    U n = pathKeys(change.past.par, change.past.off, change.past.pool, change.step[step].old, keys);
+    if (depth) {
+        *depth = n;
+        memcpy(lost.chain, keys, n * 8ull);
+    }
+    return n ? keys[n - 1] : 0;
+}
 // The rows to show: all of them, or those that the search box matches.
 static void listTrend(void) {
     free(trendRow);
@@ -102,7 +115,12 @@ static void listTrend(void) {
         if (fits)
             trendRow[trendCount++] = i;
     }
-    // Keep the row of the selected item current.
+    // Keep the row of the selected item current, also when it is one that is gone.
+    for (U r = 0; r < trendCount && lost.depth && !trendGone; r++)
+        if (trendId(r) == ALL && pastKeys(trendLine(r)->step, NULL) == lost.chain[lost.depth - 1]) {
+            trendAt = r;
+            trendGone = 1;
+        }
     for (U r = 0; r < trendCount && !trendGone; r++)
         if (trendId(r) == focusId)
             trendAt = r;
@@ -126,29 +144,14 @@ static void pickTrend(U row) {
     if (id != ALL)
         jumpTo(id);
     else { // Nothing on screen stands for it, so no action may reach another item.
+        WCHAR path[1024];
+        pathThen(trendLine(row)->step, path, len(path));
+        WCHAR *cut = wcsrchr(path, '\\');
+        lstrcpynW(lost.name, cut ? cut + 1 : path, len(lost.name));
+        pastKeys(trendLine(row)->step, &lost.depth);
         clearPicks();
         redraw();
     }
-}
-// The largest change in words: "Downloads is up 12 GiB since 17 Dec".
-static void trendHeadline(WCHAR *out, int cap) {
-    WCHAR path[1024], size[40], day[40];
-    dayText(change.past.h.born, day, 40);
-    if (!change.lines) {
-        swprintf(out, cap, L"Nothing changed since %ls", day);
-        return;
-    }
-    const Line *v = change.line;
-    int state = change.step[v->step].state;
-    pathThen(v->step, path, len(path));
-    if (!*path)
-        displayName(0, path, len(path));
-    WCHAR *cut = wcsrchr(path, '\\'), *name = cut && cut[1] ? cut + 1 : path;
-    bytes(size64(v->amount), size);
-    if (!v->rest && (state == GONE || state == ADDED))
-        swprintf(out, cap, state == GONE ? L"%.160ls is gone, %ls less since %ls" : L"%.160ls is new, %ls more since %ls", name, size, day);
-    else
-        swprintf(out, cap, L"%.160ls is %ls %ls since %ls", name, v->amount > 0 ? L"up" : L"down", size, day);
 }
 static const WCHAR *stateName(int s) {
     static const WCHAR *names[] = {L"same", L"grew", L"shrank", L"new", L"gone", L"not readable", L""};
@@ -239,10 +242,10 @@ static void drawTrend(Box b) {
             drawTrendNote(b, L"\xe81c", L"Saving is off", L"Luma compares with small summaries of earlier scans. It keeps none while saving is off.",
                           CMD_SAVED, L"Saved scans...");
         else
-            drawTrendNote(b, L"\xe81c", L"No earlier scan yet", L"This scan is the starting point. Luma keeps a small summary of it and shows what changed after the next one.", 0, NULL);
+            drawHistory(b);
         return;
     }
-    if (!change.ready) {
+    if (!change.ready || !trail.ready) {
         if (change.failed && !busy)
             drawTrendNote(b, L"\xe7ba", L"This summary cannot be read", L"The file is damaged or from another version. Choose another scan to compare with.", CMD_SINCE, L"Choose a scan");
         else
@@ -250,10 +253,7 @@ static void drawTrend(Box b) {
         return;
     }
     WCHAR s[420], a[44], c[40], d[40];
-    trendHeadline(s, len(s));
-    zone(KEY(K_FACT, 6), (Box){b.l, b.t, b.r, b.t + F(80)}, keep(s), AS_TEXT);
-    int font = gfxWidth(s, -1, type.figure) < wide(b) - F(40) ? type.figure : type.medium;
-    text((Box){b.l + F(20), b.t + F(10), b.r - F(16), b.t + F(46)}, s, font, ink.text, TEXT_LEFT);
+    float y = drawHistory(b);
     signedBytes(change.net, a);
     bytes(change.step[0].was, c);
     bytes(change.step[0].is, d);
@@ -261,9 +261,9 @@ static void drawTrend(Box b) {
     if (change.unread)
         swprintf(s + wcslen(s), 80, L".  %u place%ls left out, only one scan could read %ls.", change.unread, change.unread == 1 ? L"" : L"s",
                  change.unread == 1 ? L"it" : L"them");
-    text((Box){b.l + F(20), b.t + F(46), b.r - F(16), b.t + F(68)}, s, type.fine, ink.soft, TEXT_LEFT);
-    gfxFill((Box){b.l + F(12), b.t + F(78), b.r - F(12), b.t + F(78) + 1}, ink.line);
-    trendBody = (Box){b.l, b.t + F(81), b.r, b.b - F(6)};
+    text((Box){b.l + F(20), y, b.r - F(16), y + F(22)}, s, type.fine, ink.soft, TEXT_LEFT);
+    zone(KEY(K_FACT, 62), (Box){b.l, y, b.r, y + F(22)}, keep(s), AS_TEXT);
+    trendBody = (Box){b.l, y + F(25), b.r, b.b - F(6)};
     if (!change.lines) {
         dayText(change.past.h.born, d, 40);
         swprintf(s, len(s), L"Every file and folder Luma compared takes the same space as %ls.", d);

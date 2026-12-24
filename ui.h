@@ -2,7 +2,7 @@
 // focus and the accessibility tree all read this one list.
 enum { // What a zone refers to. Its argument fills the low 26 bits of the key.
     K_NONE, K_CMD, K_ROW, K_TILE, K_TYPE, K_FAMILY, K_DRIVE, K_CRUMB, K_ITEM, K_BRANCH, K_HEAD,
-    K_LIST, K_MAP, K_TYPES, K_SPLIT, K_SCROLL, K_POPUP, K_FACT, K_CHANGE, K_CLEAN, K_TICK, K_PAGE
+    K_LIST, K_MAP, K_TYPES, K_SPLIT, K_SCROLL, K_POPUP, K_FACT, K_CHANGE, K_CLEAN, K_TICK, K_PAGE, K_BAR
 };
 #define KEY(kind, arg) ((U)(kind) << 26 | (U)(arg))
 #define KIND(key) ((key) >> 26)
@@ -56,6 +56,13 @@ static U zoneAt(POINT p) {
         if (within(zones[i].box, p) && !zones[i].off)
             return zones[i].key;
     return 0;
+}
+// Can the window be dragged here? Everywhere but on something that answers a click. Plain text does not.
+static int dragsAt(POINT p) {
+    for (int i = zoneCount; i-- > popupZone;)
+        if (within(zones[i].box, p) && !zones[i].off && zones[i].role != AS_TEXT)
+            return 0;
+    return 1;
 }
 static float warmth(U key) { return hot == key ? glideAt(&hotGlide) : 0; }
 static int focused(U key) {

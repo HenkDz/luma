@@ -13,7 +13,7 @@ enum { WIRE_OK, WIRE_OFFLINE, WIRE_TIMEOUT, WIRE_UNSAFE, WIRE_LIMIT, WIRE_STATUS
 enum { FROM_API, FROM_FILES };
 #ifdef LUMA_TEST // Never part of a published Luma.exe. inspect_exe.py looks for the marks of this build.
 static struct {
-    int port, tls, full, stop, hidden, quick, timeout, act, plain;
+    int port, tls, full, stop, hidden, quick, timeout, act, plain, view;
     WCHAR log[600];
 } rig;
 static void stopPoint(int n) { // Like a power cut: no cleanup of any kind.
