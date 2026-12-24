@@ -149,9 +149,9 @@ static void drawHome(Box win) {
         text((Box){l + F(32), line.t + F(2), r, line.b + F(6)}, note, type.body, ink.text, TEXT_LEFT);
         zone(KEY(K_FACT, 9), line, note, AS_TEXT);
     } else
-        text(line, keepingNow == KEEP_ON ? L"Luma only reads names, sizes and dates, and keeps scans in your own app data. Nothing leaves this PC."
-                   : keepingNow == KEEP_OFF ? L"Luma only reads names, sizes and dates. Nothing leaves this PC and nothing is saved."
-                   : L"Luma only reads names, sizes and dates. Nothing leaves this PC. After the first scan it asks before saving anything.", type.fine,
+        text(line, keepingNow == KEEP_ON ? L"Luma only reads names, sizes and dates, and keeps scans in your own app data. Nothing about your files leaves this PC."
+                   : keepingNow == KEEP_OFF ? L"Luma only reads names, sizes and dates. Nothing about your files leaves this PC and nothing is saved."
+                   : L"Luma only reads names, sizes and dates. Nothing about your files leaves this PC. After the first scan it asks before saving anything.", type.fine,
              contrast ? ink.text : 0xffcfc6e6, TEXT_LEFT);
 }
 static void moveDrive(int vk) {

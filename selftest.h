@@ -56,6 +56,8 @@ static void resizeSmoke(void) {
     GetWindowRect(app, &initial);
     int widths[] = {1440, 1240, 1081, 1079, 981, 979, 900, 820, 1900}, was = view, saved = dpi, n = 0;
     int scales[] = {96, 144, 192};
+    up.state = UP_OFFER; // The widest button of the title row.
+    up.offer.is = (Version){{10, 10, 10}};
     for (int s = 0; s < len(scales); s++) {
         dpi = scales[s];
         applyScale();
@@ -71,7 +73,17 @@ static void resizeSmoke(void) {
                 n++;
             }
         }
+        for (int k = 0; k < len(widths); k++) // The start screen, with and without something new.
+            for (int fresh_ = 0; fresh_ < 2; fresh_++) {
+                SetWindowPos(app, NULL, 0, 0, D(widths[k]), D(k & 1 ? 540 : 860), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                up.state = fresh_ ? UP_OFFER : UP_IDLE;
+                page = 1;
+                drawNow();
+                checkZones();
+                page = 0;
+            }
     }
+    up.state = UP_IDLE;
     dpi = saved;
     view = was;
     applyScale();
@@ -111,6 +123,21 @@ static void popupSmoke(void) {
         cancelPopup();
         check(!pop.kind, 95);
     }
+    for (int s = UP_CHECKS; s < UP_LEAVES; s++) // Every state of the update dialog, with long and with no notes.
+        for (int k = s == UP_FAILED ? F_OFFLINE : 0; k <= (s == UP_FAILED ? F_SETTINGS : 1); k++) {
+            up.state = s;
+            up.fail = k;
+            up.offer.size = 1200000;
+            for (int i = 0; i < NOTES_MOST - 1; i++)
+                up.offer.notes[i] = i % 90 == 89 ? '\n' : i % 7 ? 'x' : ' ';
+            up.offer.notes[k ? NOTES_MOST - 1 : 0] = 0;
+            showUpdate();
+            drawNow();
+            checkZones();
+            check(findZone(KEY(K_POPUP, 0)) && (pop.count || s == UP_STARTS), 97);
+            closePopup();
+        }
+    up.state = UP_IDLE;
     check(fuzzy(L"Largest files", L"lf") > 0 && !fuzzy(L"Largest files", L"zq"), 96);
 }
 static void millionSmoke(void) {

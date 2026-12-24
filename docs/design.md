@@ -1,6 +1,6 @@
 # Luma interface notes
 
-The first part is the plan for 0.6. The additions for 0.7 (shared space, saved scans, changes) are at the end.
+The first part is the plan for 0.6. What later versions added is at the end.
 
 ## What 0.5.1 gets wrong in use
 
@@ -149,3 +149,43 @@ screen reader tree all read that registry, so a control cannot exist for the mou
 - **Nothing to install.** The part of the C runtime that comes with Visual C++ is linked into the program. Before, Luma needed
   VCRUNTIME140.dll, which a fresh Windows does not have. The Universal CRT stays a DLL, because Windows 10 and later bring it.
 - **Trust.** Releases are built on GitHub from the tag, with a checksum for the file. They are not code signed.
+
+# Added in 0.9: updates
+
+Until 0.8 Luma never used the network. Now it does, for its own updates and nothing else. `wire.h` is the only code that can.
+
+- **Ask first.** The question comes when results are on screen and nothing is going on, and only in a session that did not ask
+  about saved scans. It says who is contacted and what they see. No is as easy as Yes, and closing it is a No.
+- **Off when in doubt.** The answer has its own file, `update.txt`, which older versions leave alone. A damaged or unreadable file means off.
+  The time of a check is stored before the contact. If that fails there is no contact, so a full disk cannot turn once a day into every start.
+- **Quiet.** The daily check shows a button when there is something new, and nothing otherwise, not even its errors.
+- **Narrow.** WinHTTP, loaded only when needed. Two fixed addresses. Luma follows redirects itself: none for the API, up to three for files, and
+  only to GitHub's download hosts over HTTPS. Every answer has a size and time limit.
+- **All text is foreign.** The JSON reader accepts only well-formed UTF-8 and refuses doubled keys. A version is three plain numbers. Luma
+  builds the download address from it instead of using the one in the answer. The notes are shown as plain text without links.
+
+## Replacing a running program
+
+1. Write the name of the new file to `update-file.txt`, so that a leftover can be found, then create that file beside Luma.exe. The name is random and must not exist yet.
+2. Download into it. Nobody else can open it.
+3. Open it again so that others may read it but not change, rename or delete it. Check it through that handle: size, both checksums, program type, name, version.
+   The handle stays open until the end, so the file that was checked is the file that runs.
+4. Wait until nothing is running and no other Luma window is open.
+5. Start the new file. It opens its window out of sight, draws once and reports that it is ready. If it ends, or stays silent for a minute, it is removed and the old window goes on.
+6. The old window closes. The new program renames its own file over Luma.exe, in one step of the file system.
+
+Until step 6 the old Luma.exe has not been touched, so the way back is to delete the new file. There is no moment without a Luma.exe and no backup copy to restore.
+If another program holds Luma.exe in step 6, the new version runs under its temporary name and keeps trying. Clean-up only removes the file
+named in `update-file.txt`, and only if the name has the exact form Luma gives and it is a plain file.
+
+Rejected: moving the old file away first (a power cut between two renames leaves no Luma.exe), a separate updater program, a script (both are
+one more thing to trust), and asking for admin rights.
+
+## What it proves
+
+The two checksums come over two paths, but both from GitHub. They catch damage, a wrong upload and a proxy that changes files. They do not
+help if somebody takes over the repository. **A possible next step is signing**: a Windows code signing certificate, which would also calm
+SmartScreen, or a signature whose public key is built into Luma. Both need a key that somebody has to keep safe, so that is a decision for the owner.
+
+Tests need made-up releases, but a switch for another address in the published program would be a way in. So the test switches exist only
+in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe holds any of them.

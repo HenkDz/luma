@@ -6,6 +6,7 @@ static struct {
 } at;
 static Scene bandScene;
 static float renewedPart(void);
+static float drawOffer(Box win);
 static WCHAR said[300];
 static double saidAt;
 static double tipAt;
@@ -127,6 +128,7 @@ static void drawTop(Box win) {
         scene(&bandScene, (Box){0, 0, win.r, at.head}, .60f, 1, .34f);
     emblem(F(28), F(24), F(13));
     text((Box){F(48), F(4), F(130), F(42)}, L"Luma", type.mark, ink.text, TEXT_LEFT);
+    float free_ = drawOffer(win);
     if (page)
         return;
     // Where the results come from. Opens drives, earlier folders and a path box.
@@ -151,7 +153,7 @@ static void drawTop(Box win) {
         button(KEY(K_CMD, CMD_STOP), again_, L"\xe71a", L"Stop refreshing", SOLID, -1, stop != 0);
     else
         button(KEY(K_CMD, CMD_RESCAN), again_, L"\xe72c", L"Refresh (F5)", SOLID, -1, 0);
-    drawAge((Box){again_.r + F(12), F(6), win.r - F(150), F(42)});
+    drawAge((Box){again_.r + F(12), F(6), free_, F(42)});
 }
 static Box searchBox(void) { return at.search; }
 static void drawSearch(void) {

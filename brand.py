@@ -6,6 +6,10 @@ import math
 import re
 import sys
 VERSION = re.search(r'version: "(\d+\.\d+\.\d+)"', Path(__file__).with_name("package.blood").read_text("utf-8"))[1]
+if '--as' in sys.argv: # For the made-up releases of update_test.py.
+    at=sys.argv.index('--as')
+    VERSION=sys.argv[at+1]
+    del sys.argv[at:at+2]
 kernel = WinDLL("kernel32", use_last_error=True)
 begin = kernel.BeginUpdateResourceW
 begin.argtypes = [c_wchar_p, c_int]
@@ -69,7 +73,7 @@ def stamp(path):
             group+=pack('<BBBBHHIH',n%256,n%256,0,0,1,32,len(data),i)
         resource(14,1,group)
         resource(24,1,manifest)
-        resource(16,1,details(path.name))
+        resource(16,1,details('Luma.exe'))
     except BaseException:
         end(handle,1)
         raise

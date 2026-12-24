@@ -43,17 +43,18 @@ jobs:
         run: |
           clang --version
           ./build.ps1
-      # The two groups use folders of their own, so they run side by side.
+      # The three groups use folders of their own, so they run side by side.
       - name: All tests
         run: |
-          $tests = 'test', 'verify' | ForEach-Object {
-            $p = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PWD/$_.ps1" -NoNewWindow -PassThru -RedirectStandardOutput "$_.out" -RedirectStandardError "$_.err"
+          $tests = 'test.ps1', 'verify.ps1', 'update_test.py' | ForEach-Object {
+            $run = if ($_ -like '*.py') { 'python', @("$PWD/$_") } else { 'pwsh', @('-NoProfile', '-File', "$PWD/$_") }
+            $p = Start-Process $run[0] -ArgumentList $run[1] -NoNewWindow -PassThru -RedirectStandardOutput "$_.out" -RedirectStandardError "$_.err"
             [void]$p.Handle
             @{ name = $_; process = $p }
           }
           $failed = foreach ($t in $tests) {
             $t.process.WaitForExit()
-            Write-Host "== $($t.name).ps1, exit code $($t.process.ExitCode)"
+            Write-Host "== $($t.name), exit code $($t.process.ExitCode)"
             Get-Content "$($t.name).out", "$($t.name).err" | Out-Host
             if ($t.process.ExitCode -ne 0) { $t.name }
           }

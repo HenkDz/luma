@@ -1,4 +1,4 @@
-// Luma - native Windows front end for the Blood engine. No service, no network use.
+// Luma - native Windows front end for the Blood engine. No service. The network is used only for updates.
 //
 // store.h  index arrays        scan.h   live scanner       tree.h  hierarchy and sorting
 // types.h  families, histogram theme.h  colors and motion  ui.h    zones and basic controls
@@ -7,6 +7,8 @@
 // seek.h   search and filters  popup.h  menus, palette     actions.h, tools.h  file actions
 // command.h  command list      links.h  shared space       keep.h  saved scans on disk
 // change.h   what changed      trend.h  Changes view       renew.h open, refresh and save
+// wire.h     GitHub by HTTPS     release.h  checks what came     update.h  installs a new version
+// offer.h    updates on screen
 // clean.h    what may go       tidy.h   Cleanup view       sweep.h checks and recycles
 // shell.h  layout and painting access.h screen readers     control.h  input and commands
 #define UNICODE
@@ -28,6 +30,9 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include "gfx.h"
+#if __has_include("testbuild.h") // build.ps1 makes this file for LumaBench.exe only.
+#include "testbuild.h"
+#endif
 
 #include "store.h"
 static double scanMs, queryMs, openMs;
@@ -108,9 +113,13 @@ static void takeClean(Clean *c);
 static void cancelPopup(void);
 static void runItem(int i);
 #include "sweep.h"
+#include "wire.h"
+#include "release.h"
+#include "update.h"
 #include "access.h"
 #include "shell.h"
 #include "renew.h"
+#include "offer.h"
 #include "control.h"
 
 static DWORD WINAPI work(void *unused) {
@@ -249,6 +258,8 @@ static void updateView(void) {
     if (scanned > SCAN_NOW && !db.n) { // No saved scan to open.
         if (scanned == OPEN_SAVED && !rescan)
             rescan = SCAN_NOW;
+        if (taking.old)
+            takeOver();
         if (rescan) {
             request(0);
             return;
@@ -344,6 +355,8 @@ static void updateView(void) {
         selectionMenu(menuAt);
     }
     redraw();
+    if (landed && taking.old)
+        takeOver();
     if (landed && !testing) { // The tests start these themselves.
         if (landed == SCAN_NOW)
             startSaver();
@@ -358,6 +371,7 @@ static void updateView(void) {
 #include "selftest.h"
 #include "keeptest.h"
 #include "cleantest.h"
+#include "updatetest.h"
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -456,7 +470,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return DefWindowProcW(h, m, w, l);
     }
     if (acting && (m == WM_CLOSE || m == SWITCH_MODE || m == WM_COMMAND || m == WM_LBUTTONDOWN ||
-                   m == WM_LBUTTONDBLCLK || m == WM_RBUTTONUP || m == ACTIVATE || (m == WM_TIMER && w != 4)))
+                   m == WM_LBUTTONDBLCLK || m == WM_RBUTTONUP || m == ACTIVATE || (m == WM_TIMER && w != 4 && w != 11)))
         return 0;
     POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
     switch (m) {
@@ -661,6 +675,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         else if (w == 9 && !IsIconic(h))
             redraw();
+        else if (w == 10)
+            housekeeping();
+        else if (w == 11)
+            updateTick();
+#ifdef LUMA_TEST
+        else if (w == 12)
+            autopilot();
+#endif
         return 0;
     case DONE:
         updateView();
@@ -679,6 +701,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             say(L"This scan could not be saved. Luma keeps working without it.");
         listPasts();
         wantChange();
+        return 0;
+    case UPDATED:
+        updated((int)w, (int)l);
         return 0;
     case ACTIVATE:
         activate((U)w);
@@ -731,7 +756,13 @@ unsigned lens_run(void) {
         testing = 4;
         sweepTestStart(argv[2]);
     }
+#ifdef LUMA_TEST
+    if (argc == 3 && !wcscmp(argv[1], L"--answers"))
+        return answerTest(argv[2]);
+#endif
+    forwarded = calloc(CAP, 2 * sizeof(WCHAR));
     for (; !testing && i < argc && argv[i][0] == '-'; i++) {
+        int from = i;
         if (!wcscmp(argv[i], L"--list"))
             inList = 1;
         if (!wcscmp(argv[i], L"--driven"))
@@ -748,9 +779,32 @@ unsigned lens_run(void) {
             int percent = _wtoi(argv[++i]);
             forcedScale = max(100, min(400, percent));
         }
+#ifdef LUMA_TEST
+        if (!wcscmp(argv[i], L"--rig") && i + 1 < argc)
+            readRig(argv[++i]);
+#endif
+        if (!wcscmp(argv[i], L"--after-update") && i + 1 < argc) { // Only a Luma that is being replaced says this.
+            if (!beginTaking(argv[++i]))
+                return 13;
+            continue;
+        }
+        if (!wcscmp(argv[i], L"--at") && i + 1 < argc) {
+            int *p = taking.place, used = 0;
+            if (swscanf(argv[++i], L"%d,%d,%d,%d,%d,%d%n", p, p + 1, p + 2, p + 3, p + 4, p + 5, &used) != 6 || argv[i][used])
+                ZeroMemory(taking.place, sizeof taking.place);
+            continue;
+        }
+#ifdef LUMA_TEST
+        if (rig.plain && !wcscmp(argv[from], L"--rig")) // The new version is a published one, which does not know this.
+            continue;
+#endif
+        if (wcscmp(argv[from], L"--list"))
+            for (int k = from; forwarded && k <= i; k++)
+                quoteTo(forwarded, k > from && !wcscmp(argv[from], L"--data") ? dataHome : argv[k]);
     }
     int inTree = testing < 3 && !inList; // Those two tests begin in the list.
-    const WCHAR *cls = testing ? L"LumaSmokeV1" : L"LumaIndexV60";
+    const WCHAR *cls = testing ? L"LumaSmokeV1" : windowClass;
+    up.own = ownVersion();
     HWND existing = FindWindowW(cls, NULL);
     if (!testing && existing && argc == 1) {
         DWORD pid = 0;
@@ -767,6 +821,11 @@ unsigned lens_run(void) {
         return 11;
     view = inTree ? V_TREE : V_LIST;
     tree = inTree;
+    if (taking.old && taking.place[0] >= V_TREE && taking.place[0] <= V_CLEAN) {
+        view = taking.place[0];
+        tree = view != V_LIST;
+        cleanMarks = view == V_CLEAN;
+    }
     WNDCLASSW c = {.style = CS_DBLCLKS,
                    .lpfnWndProc = proc,
                    .hInstance = GetModuleHandleW(NULL),
@@ -790,14 +849,33 @@ unsigned lens_run(void) {
     neverKeep = testing && testing != 3;
     if (testing)
         startWith(testing == 2 ? L"." : testing >= 3 ? inBed(L"") : argv[2], SCAN_NOW);
-    else if (i < argc)
+    else if (taking.old) { // The saved scan opens before this version takes over. Without one there is nothing to prove but the window.
+        int saved_ = i < argc && keeping() == KEEP_ON;
+        if (!saved_)
+            takeOver();
+        if (i < argc)
+            startWith(argv[i], saved_ ? OPEN_SAVED : SCAN_NOW);
+        if (taking.old && !busy)
+            takeOver();
+        i = -1;
+    } else if (i < argc)
         startWith(argv[i], SCAN_NOW);
     else if (keeping() == KEEP_ON && saveCount)
         request(OPEN_LAST);
     if (!testing) {
-        ShowWindow(h, SW_SHOW);
-        UpdateWindow(h);
+#ifdef LUMA_TEST
+        if (!rig.hidden)
+#endif
+            if (i >= 0)
+                ShowWindow(h, SW_SHOW), UpdateWindow(h);
         SetFocus(app);
+        SetTimer(app, 10, 1500, NULL);
+#ifdef LUMA_TEST
+        if (rig.quick)
+            SetTimer(app, 10, 150, NULL);
+        if (rig.act)
+            SetTimer(app, 12, 50, NULL);
+#endif
     } else
         SetTimer(app, 3, 30000, NULL);
     MSG m;

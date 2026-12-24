@@ -44,6 +44,7 @@ static void openPopup(int kind, Box anchor) {
     pop.count = pop.top = 0;
     pop.cur = -1;
     pop.danger = 0;
+    pop.answer = 0;
     hot = pressed = 0;
     if (kind != P_SUGGEST) {
         layout();
@@ -128,6 +129,7 @@ static void openPlace(Box anchor) {
     }
     addLine();
     addItem(CMD_SAVED, 0, L"\xe713", L"Saved scans...", keepingNow == KEEP_ON ? L"On" : L"Off");
+    addItem(CMD_UPDATE_CHECK, 0, L"\xe896", L"Check for updates", NULL);
     addItem(CMD_BROWSE, 0, L"\xe838", L"Browse for a folder...", NULL);
     addItem(CMD_HOME, 0, L"\xe80f", L"Show all drives", NULL);
     layout();
@@ -279,6 +281,8 @@ static void fillPalette(void) {
         }
     } else
         OFFER(CMD_STOP, 0, L"\xe71a", L"Stop scan and keep partial results", L"Esc");
+    OFFER(CMD_UPDATE_CHECK, 0, L"\xe896", L"Check for updates", NULL);
+    OFFER(CMD_UPDATES, 0, L"\xe713", L"Updates: turn the daily check on or off", NULL);
 #undef OFFER
     if (*q && results) {
         swprintf(label, len(label), L"Search for \x201c%ls\x201d", q);
@@ -324,6 +328,7 @@ static void notice(const WCHAR *title, const WCHAR *body) {
 }
 
 static void drawSweep(Box win);
+static void drawUpdate(Box win);
 // Drawing ----------------------------------------------------------------------------------
 static float itemHeight(const Item *i) {
     return i->line ? F(9) : i->head ? F(28) : pop.kind == P_PALETTE ? F(38) : F(33);
@@ -402,7 +407,7 @@ static void drawPopup(Box win) {
     popupZone = modal() ? zoneCount : 0;
     if (!pop.kind)
         return;
-    int centered = pop.kind == P_PALETTE || pop.kind == P_CONFIRM || pop.kind == P_NOTICE || pop.kind == P_REVIEW;
+    int centered = pop.kind == P_PALETTE || pop.kind == P_CONFIRM || pop.kind == P_NOTICE || pop.kind == P_REVIEW || pop.kind == P_UPDATE;
     if (centered)
         gfxFill(win, contrast ? ink.night : 0x99070512);
     if (pop.kind == P_CONFIRM || pop.kind == P_NOTICE) {
@@ -411,6 +416,10 @@ static void drawPopup(Box win) {
     }
     if (pop.kind == P_REVIEW) {
         drawSweep(win);
+        return;
+    }
+    if (pop.kind == P_UPDATE) {
+        drawUpdate(win);
         return;
     }
     float head = pop.kind == P_PALETTE ? F(58) : pop.kind == P_PLACE ? F(54) : 0, all = F(12) + head;

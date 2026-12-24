@@ -7,7 +7,7 @@ want = re.search(r'version: "(\d+\.\d+\.\d+)"', (here / 'package.blood').read_te
 data = path.read_bytes()
 bad = []
 # Part of Windows itself. Anything else, such as VCRUNTIME140.dll, would have to be installed first.
-SYSTEM = {'user32', 'shell32', 'comctl32', 'gdi32', 'ole32', 'shlwapi', 'dwrite', 'dwmapi', 'oleacc', 'oleaut32', 'advapi32', 'cabinet', 'kernel32'}
+SYSTEM = {'user32', 'shell32', 'comctl32', 'gdi32', 'ole32', 'shlwapi', 'dwrite', 'dwmapi', 'oleacc', 'oleaut32', 'advapi32', 'cabinet', 'kernel32', 'bcrypt', 'version'}
 u16 = lambda o: struct.unpack_from('<H', data, o)[0]
 u32 = lambda o: struct.unpack_from('<I', data, o)[0]
 pe = u32(60)
@@ -48,6 +48,19 @@ for s in plain:
     if re.search(r'(?i)[a-z]:[\\/]users[\\/]+\w', s): bad.append('holds a user folder path')
     if re.search(r'(?i)\b[\w.+-]{2,}@[\w-]{2,}\.(com|org|net|io|dev)\b', s): bad.append('holds a mail address')
     if re.search(r'(?i)\w\.pdb\b', s): bad.append('names a debug file')
+# The test options of the updater must not be in here, and it must know no addresses but GitHub's. The test program next to it
+# shows that this search finds them when they are there.
+MARKS = ['--rig', '--answers', 'X-Test-Host', '127.0.0.1', 'LumaRig']
+both = plain[0] + plain[1] + plain[2]
+for mark in MARKS:
+    if mark in both: bad.append(f'has the test option {mark}')
+if len(sys.argv) > 2:
+    other = Path(sys.argv[2]).read_bytes()
+    text_ = other.decode('latin1') + other.decode('utf-16le', 'replace') + other[1:].decode('utf-16le', 'replace')
+    for mark in MARKS:
+        if mark not in text_: bad.append(f'cannot be checked: {sys.argv[2]} should have {mark}')
+hosts = set(re.findall(r'(?i)https?://[^\s"\'<>\0/]*', both)) - {'https://'}
+if hosts != {'https://api.github.com', 'https://github.com', 'http://schemas.microsoft.com'}: bad.append(f'knows the addresses {sorted(hosts)}')
 if bad:
     sys.exit('\n'.join(f'{path.name} {b}' for b in dict.fromkeys(bad)))
 print(f'OK {path.name} {want}, {len(data):,} bytes, needs only Windows: {", ".join(sorted(d for d in dlls if not d.startswith("api-ms")))} and the Universal CRT')
