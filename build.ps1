@@ -1,5 +1,5 @@
 # PowerShell 7 with Blood 0.0.22, Clang, VS C++ tools and Python 3 on PATH.
-# Makes Luma.exe, the program, and LumaBench.exe, the same code as a console program for tests and benchmarks.
+# Makes Luma.exe, the program, and LumaBench.exe, the same code as a console program, with test options.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location $PSScriptRoot
@@ -15,8 +15,17 @@ blood test --release
 # compiler's part into the program instead. The rest, the Universal CRT, is part of Windows 10 and later.
 $before = $env:LINK
 $env:LINK = '/nodefaultlib:msvcrt.lib /nodefaultlib:vcruntime.lib /nodefaultlib:libucrt.lib libcmt.lib libvcruntime.lib ucrt.lib'
-try { blood build lens.main --release -o LumaBench.exe } finally { $env:LINK = $before }
-Copy-Item LumaBench.exe Luma.exe -Force
+# This file turns the test options on. Luma.exe is built while it does not exist, LumaBench.exe while it does.
+$switch = "$PSScriptRoot/testbuild.h"
+try {
+  if (Test-Path $switch) { Remove-Item $switch }
+  blood build lens.main --release -o Luma.exe
+  Set-Content $switch '#define LUMA_TEST 1'
+  blood build lens.main --release -o LumaBench.exe
+} finally {
+  $env:LINK = $before
+  if (Test-Path $switch) { Remove-Item $switch }
+}
 & $editor /nologo /subsystem:windows /stack:8388608 Luma.exe
 python brand.py Luma.exe
-python inspect_exe.py Luma.exe
+python inspect_exe.py Luma.exe LumaBench.exe

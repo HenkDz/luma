@@ -9,7 +9,7 @@ if ($Tag -and $Tag -cne "v$version") { throw "The tag is $Tag, but the program i
 $notes = "docs/releases/v$version.md"
 if (!(Test-Path $notes)) { throw "Release notes are missing: $notes" }
 if (!(Get-Content README.md -TotalCount 1).Contains($version)) { throw "The README does not name version $version" }
-python inspect_exe.py Luma.exe
+python inspect_exe.py Luma.exe LumaBench.exe
 if (Test-Path dist) { Remove-Item dist -Recurse }
 [void](New-Item dist -ItemType Directory)
 Copy-Item Luma.exe dist
@@ -19,4 +19,8 @@ $line = '-' * 80
 Set-Content dist/LICENSES.txt -Encoding utf8 -Value ("Luma $version", '', (Get-Content LICENSE -Raw).TrimEnd(), '', $line, '', (Get-Content THIRD_PARTY.md -Raw).TrimEnd())
 $hash = (Get-FileHash dist/Luma.exe -Algorithm SHA256).Hash.ToLower()
 [IO.File]::WriteAllText("$PWD/dist/Luma.exe.sha256", "$hash  Luma.exe`n")
+# The updater in every installed Luma looks for exactly these names. Let it install this very package.
+$names = (Get-ChildItem dist -Name | Sort-Object) -join ' '
+if ($names -cne 'LICENSES.txt Luma.exe Luma.exe.sha256 notes.md') { throw "The package holds $names" }
+python update_test.py --dist packaged
 Write-Output "OK package $version, SHA-256 $hash"

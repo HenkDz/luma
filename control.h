@@ -311,6 +311,36 @@ static void run(U cmd, U arg) {
     case CMD_DELETE_ALL:
         deleteAllSaved();
         break;
+    case CMD_UPDATES:
+        openUpdates();
+        break;
+    case CMD_UPDATES_ON:
+    case CMD_UPDATES_OFF:
+        chooseUpdates(cmd == CMD_UPDATES_ON);
+        break;
+    case CMD_UPDATE_CHECK:
+        checkForUpdates(0);
+        break;
+    case CMD_UPDATE_SHOW:
+        if (offering())
+            showUpdate();
+        break;
+    case CMD_UPDATE_GET:
+        getUpdate();
+        break;
+    case CMD_UPDATE_SKIP:
+        skipUpdate();
+        break;
+    case CMD_UPDATE_LATER:
+        cancelPopup();
+        break;
+    case CMD_UPDATE_CANCEL:
+        stopUpdate();
+        break;
+    case CMD_UPDATE_PAGE: // A fixed address. Nothing from GitHub's answer is ever opened.
+        cancelPopup();
+        ShellExecuteW(app, L"open", PAGE_URL, NULL, NULL, SW_SHOWNORMAL);
+        break;
     case CMD_OPEN_SAVED:
         if (!busy)
             openSavedAt(arg);
@@ -436,7 +466,7 @@ static void runItem(int i) {
     int kind = pop.kind;
     WCHAR hint[90];
     wcscpy(hint, it.hint);
-    if (kind == P_REVIEW) { // This dialog stays open from the review to the results.
+    if (kind == P_REVIEW || kind == P_UPDATE) { // These dialogs stay open from the question to the results.
         run(it.cmd, it.arg);
         redraw();
         return;
@@ -462,9 +492,18 @@ static void cancelPopup(void) {
         run(CMD_SWEEP_STOP, 0);
         return;
     }
+    if (was == P_UPDATE && (up.state == UP_CHECKS || updateBusy())) {
+        stopUpdate(); // It ends by itself.
+        return;
+    }
+    U unsaid = was == P_NOTICE ? pop.answer : 0;
     closePopup();
     if (was == P_CONFIRM)
         endAction();
+    if (was == P_UPDATE)
+        endUpdate();
+    if (unsaid)
+        run(unsaid, 0);
 }
 static void activate(U key) {
     U arg = ARG(key);
@@ -612,6 +651,8 @@ static int popupKey(int vk, int mods) {
     int typing = GetFocus() == field || GetFocus() == edit, dialog = pop.kind == P_CONFIRM || pop.kind == P_NOTICE;
     if (pop.kind == P_REVIEW)
         return sweepKey(vk, mods);
+    if (pop.kind == P_UPDATE)
+        return updateKey(vk, mods);
     if (vk == VK_ESCAPE) {
         cancelPopup();
         return 1;
@@ -939,7 +980,9 @@ static void mouseMove(POINT p, int buttons) {
 static void mouseDown(POINT p, int mods, int twice) {
     keyboardUsed = 0;
     U key = under(p);
-    if (pop.kind && KIND(key) != K_ITEM && KIND(key) != K_POPUP) {
+    if (pop.kind == P_UPDATE && updateBusy() && KIND(key) != K_ITEM)
+        return; // A stray click must not cancel a download.
+    if (pop.kind && KIND(key) != K_ITEM && KIND(key) != K_POPUP && KIND(key) != K_FACT) {
         int was = pop.kind;
         cancelPopup();
         if (was != P_SUGGEST)
@@ -1041,6 +1084,8 @@ static void mouseUp(POINT p) {
 }
 static void rightClick(POINT p) {
     if (modal()) {
+        if (pop.kind == P_UPDATE)
+            return;
         cancelPopup();
         return;
     }
@@ -1079,6 +1124,10 @@ static void wheel(POINT p, int delta) {
     int lines = delta > 0 ? -1 : 1;
     if (pop.kind == P_REVIEW) {
         scrollSweep(-delta / 120.f * F(66));
+        return;
+    }
+    if (pop.kind == P_UPDATE) {
+        scrollUpdate(-delta / 120.f * F(60));
         return;
     }
     if (pop.kind && within(pop.box, p)) {

@@ -14,6 +14,7 @@ static struct {
     U top, offset; // The row at the top of the list and how far it is scrolled.
 } carry;          // The index has changed and the list is not rebuilt yet. Nothing is painted meanwhile.
 static HANDLE renewer;
+static int savingAsked; // The question about saved scans was open in this window.
 static int rootUnread(const Index *x);
 
 static void stopSaver(void) {
@@ -311,7 +312,9 @@ static void openIndex(int last) {
     free(p);
 }
 // The window is gone. Give a save that has begun the time to finish, then stop everything.
+static void finishUpdate(void);
 static void finishThreads(void) {
+    finishUpdate();
     InterlockedExchange(&stop, 1);
     if (saver && WaitForSingleObject(saver, 10000) == WAIT_TIMEOUT)
         InterlockedExchange(&saveStop, 1);
@@ -323,12 +326,13 @@ static void askToSave(void) {
     if (!db.key || db.stopped || db.limited || rootUnread(&db) || modal() || keeping() != NOT_ASKED)
         return;
     WCHAR home[700];
+    savingAsked = 1;
     homeOf(home, len(home), L"");
     openPopup(P_NOTICE, (Box){0});
     wcscpy(pop.title, L"Keep scans on this PC?");
     swprintf(pop.body, len(pop.body), L"Luma can save this scan, open it at once next time and show what changed since then.\n\n"
              L"A saved scan holds the names, sizes and dates of your files, never their contents. "
-             L"It is stored only on this PC, in a folder that your Windows account can read:\n%ls\n\nNothing is sent anywhere.", home);
+             L"It is stored only on this PC, in a folder that your Windows account can read:\n%ls\n\nNone of it is sent anywhere.", home);
     wcscpy(pop.note, L"Nothing has been saved yet. You can turn this off or delete saved scans at any time under \x201cSaved scans\x201d.");
     addItem(CMD_KEEP_ON, 0, NULL, L"Keep scans", NULL);
     addItem(CMD_KEEP_OFF, 0, NULL, L"Don't save", NULL);
@@ -351,7 +355,7 @@ static void openSavedInfo(void) {
         k += swprintf(pop.body + k, 1000, L"\n\n%ls location%ls saved, %ls in total, in\n%ls", countText(some, n), some == 1 ? L"" : L"s", size, home);
     else
         k += swprintf(pop.body + k, 1000, files ? L"\n\nOnly summaries of earlier scans are stored now, in\n%ls" : L"\n\nNo scans are stored now.", home);
-    swprintf(pop.note, len(pop.note), L"Saved scans hold names, sizes and dates, never contents, and nothing is sent anywhere. Luma keeps up to %d locations "
+    swprintf(pop.note, len(pop.note), L"Saved scans hold names, sizes and dates, never contents, and none of it is sent anywhere. Luma keeps up to %d locations "
              L"and %d summaries of earlier scans for each.", SCANS_KEPT, PASTS_KEPT);
     addItem(CMD_NO, 0, NULL, L"Close", NULL);
     addItem(on_ ? CMD_KEEP_OFF : CMD_KEEP_ON, 0, NULL, on_ ? L"Turn off" : L"Turn on", NULL);

@@ -28,4 +28,9 @@ jobs:
         run: |
           cd dist
           sha256sum --check --strict Luma.exe.sha256
-          gh release create "$TAG" Luma.exe Luma.exe.sha256 LICENSES.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "Luma ${TAG#v}" --notes-file notes.md
+          # Stays a draft, which no Luma offers, until GitHub lists each file under its exact name with the right checksum.
+          gh release create "$TAG" Luma.exe Luma.exe.sha256 LICENSES.txt --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Luma ${TAG#v}" --notes-file notes.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | "\(.digest | ltrimstr("sha256:"))  \(.name)"' | LC_ALL=C sort -k 2 > there.txt
+          sha256sum LICENSES.txt Luma.exe Luma.exe.sha256 > here.txt
+          diff here.txt there.txt
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

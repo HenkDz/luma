@@ -1,9 +1,11 @@
-# Luma for Windows x64 - 0.8.0
+# Luma for Windows x64 - 0.9.0
 
-See what fills a disk, find files at once, see what changed, and clean up what can be made again. Luma is one portable program: no installer, no service, no network use.
+See what fills a disk, find files at once, see what changed, and clean up what can be made again. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
 
 ## Download
-Get **Luma.exe** from the [latest release](https://github.com/HenkDz/luma/releases/latest), put it anywhere and start it. To remove it, delete it, and `%LOCALAPPDATA%\Luma` if you let it keep scans.
+Get **Luma.exe** from the [latest release](https://github.com/HenkDz/luma/releases/latest), put it anywhere and start it. To remove it, delete it and the folder `%LOCALAPPDATA%\Luma`, which holds your answers and any saved scans.
+
+From 0.9.0 on Luma can update itself, see [Updates](#updates). Version 0.8.0 and earlier cannot, so download 0.9.0 by hand once and replace the old file.
 
 - **Windows.** 64-bit Intel or AMD. Tested on Windows 11 and Windows Server 2025. It should also run on Windows 10 from version 1703 on, which has every function Luma needs, but nobody has tested that yet. Nothing else has to be installed.
 - **Not code signed.** Windows SmartScreen may warn because it does not know the publisher. Choose More info, then Run anyway, if you trust the file. The checksum below shows that it is the file from the release page.
@@ -113,13 +115,33 @@ The sun rises with the share of discovered folders that have been read. The bar 
 
 The Size on disk button changes the measure for sorting, size filters, shares and the map. The details show both. Removing one of several names frees nothing. Luma says so before you confirm, and moves the space to the next name. Space you recover may still differ because of resident data, file system metadata, compression and shared blocks. Values use binary units.
 
+## Updates
+Press **Check for updates** on the start screen, or press Ctrl+K and type "updates". Luma can also check by itself, at most once a day after a start. It asks before the first time, once, and separately from the question about saved scans. Until you say yes, it does not check by itself.
+
+![A new version: its size, its notes, and three choices](docs/images/update.png)
+
+When there is a newer version, a button at the top says so. It opens the size and the release notes with three choices: Update now, Later, and Skip this version. Nothing is downloaded or installed without your click. Update now downloads the file, checks it, starts the new version in the same place and view, and then closes the old window. If a scan, a save, a deletion or a cleanup is running, or another Luma window is open, it says what it waits for. Settings and saved scans stay.
+
+| | |
+| --- | --- |
+| Who is contacted | Only GitHub: `api.github.com` for the latest release, and, after Update now, `github.com` and GitHub's download servers under `githubusercontent.com`. Always over HTTPS, with the certificate check and proxy settings of Windows |
+| What GitHub learns | Your IP address, as with any download, and that a program called "Luma" asks. Not your version, no identifier, nothing about your files or your PC |
+| If you say no | Luma contacts nobody, unless you press Check for updates. Closing the question counts as no |
+| Change it later | Ctrl+K, "Updates: turn the daily check on or off". The answer is in `update.txt` in `%LOCALAPPDATA%\Luma`. If it cannot be read or saved, the daily check is off |
+
+**What is checked.** The SHA-256 of the download must match both the checksum file of the release and the value GitHub itself gives for the file. The file must be a 64-bit Windows program that calls itself Luma and has the promised version. Drafts, test releases, and equal or older versions are never offered. This proves that you have the file from the GitHub release. It does not prove who built it: somebody who could change the release could change both checksums too. Luma is not code signed yet.
+
+**If something goes wrong.** The old Luma.exe stays untouched until the new version has opened its window. Then the new file takes its place in a single step. If the new version does not start, it is removed and the old one goes on. After a crash or a power cut there is a working Luma.exe, and the next start removes the leftover. During an update a file called `Luma-update-` and 16 characters lies beside Luma.exe.
+
+**If the folder is protected,** such as Program Files, Luma does not ask for admin rights. It says so and offers the download page. A renamed Luma.exe keeps its name.
+
 ## Saved scans and privacy
 Luma asks before it saves anything. Until you choose Keep scans, and whenever saving is off, it writes nothing about your files. The first question can be answered later; the "Saved scans" button on the start screen and in the command palette turns saving on or off and deletes what is stored. Your answer is kept in a small settings file.
 
 | | |
 | --- | --- |
 | What | Names, sizes, dates and folder structure of each complete scan, the location and its volume, and smaller summaries of earlier scans. Never file contents, searches or selections |
-| Where | `%LOCALAPPDATA%\Luma`. The folder is open to your Windows account, administrators and Windows itself. The files are packed, not encrypted. Nothing is sent anywhere |
+| Where | `%LOCALAPPDATA%\Luma`. The folder is open to your Windows account, administrators and Windows itself. The files are packed, not encrypted. Luma never sends any of it anywhere |
 | How much | Full scans of the 8 newest locations, up to 1 GiB together. Up to 12 summaries per location with its 20,000 largest items each, up to 64 MiB together. The oldest full scans are deleted first. Summaries are thinned out with age, so a few of them reach back months. A scan of 1 million items takes about 9 MB, its summary up to a few hundred KB |
 | How to remove it | Saved scans, Delete saved scans. Or close Luma and delete the folder. Turning saving off keeps what is stored until you delete it |
 
@@ -140,7 +162,7 @@ The window follows the scaling of each monitor and works from 820 x 535 logical 
 Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `Luma.exe C:\Some\folder` scans that folder at once; both can be combined. When a Luma window is already open, starting Luma again brings it to the front, and with `--list` it changes to the list. For checks without changing Windows settings, `--scale 200` sets a scale in percent, `--contrast` uses the high contrast drawing with the current system colors, and `--still` turns motion off.
 
 ## Scope and limits
-- Uses standard Windows directory APIs. No admin rights, raw disk access, background service, telemetry, network use or live monitoring. Large, remote and cold drives can take much longer than the benchmark. Stop waits for an outstanding Windows call.
+- Uses standard Windows directory APIs. No admin rights, raw disk access, background service, telemetry or live monitoring. The only network use is the [update check](#updates). Large, remote and cold drives can take much longer than the benchmark. Stop waits for an outstanding Windows call.
 - Allocation comes from Windows directory metadata. For sparse and compressed files the scanner also asks for the compressed size. If that fails it keeps the metadata value and counts an error. File contents are not read, with one exception: Cleanup reads the first 43 bytes of a file called `CACHEDIR.TAG`, because only its signature makes it one.
 - Hard links are found with file identities from the folder listing, so no file is opened for it. On NTFS this costs no measurable time. File systems that give no identity count each name on its own. Cloud placeholders, junctions and other reparse points are skipped.
 - The index holds up to 64 million entries and just under 4 GiB of names. It uses about 37 bytes per item plus the name: 5 bytes more than 0.5.1, for the date and kind. The live tree adds 40 bytes per folder during a scan. A refresh keeps the old index until the new one is complete, so it briefly needs about twice the memory. The window adds roughly one copy of its own pixels, about 5 MiB at 1440 x 900 and more on larger or high-DPI windows.
@@ -152,14 +174,15 @@ Blood 0.0.22 implements the folder traversal, aggregation, search terms, matchin
 ## Building and checking
 Use PowerShell 7, Blood 0.0.22 Windows x64, Clang 21, Visual Studio C++ tools with the Windows SDK, and Python 3, with blood, clang, clang++, lld-link and python on PATH.
 
-- `./build.ps1` checks, tests and builds `Luma.exe`, and `LumaBench.exe`, the same code as a console program for tests and benchmarks. `inspect_exe.py` then checks the version details, the DLLs it needs, and that no path or name of the building PC is inside.
+- `./build.ps1` checks, tests and builds `Luma.exe`, and `LumaBench.exe`, the same code as a console program for tests and benchmarks. Only LumaBench.exe also holds the switches that send the updater to a test server. `inspect_exe.py` then checks the version details, the DLLs it needs, that no path or name of the building PC is inside, and that Luma.exe holds no test switch and no other web address.
 - `./package.ps1` puts the release files into `dist`: the program, its SHA-256, the licences and the release notes.
 - `./verify.ps1` creates 10,000 files in a new temporary folder and leaves them there. It runs the benchmark, the window self-test, the million-entry test, and the tests for hard links, saved scans, comparisons and cleanup. Those cut, change and forge thousands of save files. The self-test drives the real window: search, selection, map, dialogs, 135 combinations of view, size and scale without overlapping controls, and a name for every control.
 - `./test.ps1` checks live ranking, and real recycling, permanent deletion and link refusal on files it creates.
+- `python update_test.py` tests the updater with made-up releases from a server on this PC: wrong, cut and oversized answers, every check, a stop at each step of the replacement, and complete updates. It also confirms that Luma.exe ignores the test switches, and that a No means no connection. It needs OpenSSL, which Git for Windows brings. Add names of cases to run only those.
 - `LumaBench.exe --bench 1000000` runs the synthetic benchmark. Give a folder instead of the number for a real scan. Query times are medians of 11 warm runs without sorting or drawing.
 - `--data <folder>` stores saved scans and settings in another folder, for trying things out. `--check <empty folder>` and `--renew <empty folder>` run two of the test groups on their own. `--clean <empty folder>` and `--sweep <empty folder>` do the same for Cleanup, the second in a real window. They move small files they made to the Recycle Bin, and need a folder outside AppData, where Cleanup suggests no projects. `--suggest <folder>` only reads, and prints what Cleanup would suggest.
 
-The same steps run on GitHub for every pull request (`.github/workflows/windows.yml`), which also starts Luma on a Windows without developer tools. To release, set the version in `package.blood` and the first line of this file, add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`. `.github/workflows/release.yml` then builds and tests again, stops if the tag and the version differ, and publishes only when everything passed.
+The same steps run on GitHub for every pull request (`.github/workflows/windows.yml`), which also starts Luma on a Windows without developer tools. To release, set the version in `package.blood` and the first line of this file, add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`. `.github/workflows/release.yml` then builds and tests again, stops if the tag and the version differ, lets the updater install the finished package, and uploads a draft. It publishes the draft only when GitHub lists every file under its right name and checksum, because installed copies of Luma look for exactly those.
 
 ### Measurements
 One PC, warm cache, 0.6.0 against 0.7.0.
@@ -182,6 +205,16 @@ Cleanup against 0.7.0 on the same PC. It works on the finished index and adds no
 | The same, peak working set | 80.0 to 80.8 MiB | 80.1 MiB, 82.4 MiB once Cleanup was opened |
 | Find suggestions in 1 million items (made-up, no matches), draw the view | - | 8 to 36 ms, 3 to 10 ms, depending on what else the PC does |
 | Find suggestions on real drives of 10 and 12 million items | - | 0.17, 0.19 s |
+
+0.8.0 against 0.9.0 on the same PC.
+
+| | 0.8.0 | 0.9.0 |
+| --- | --- | --- |
+| Size of Luma.exe | 1,103,872 bytes | 1,153,024 bytes |
+| Scan of a program folder, 329,000 items, median of 7 | 0.42 s | 0.43 s |
+| Start until the window takes input, median of 18 | 30 ms | 31 ms |
+| Memory after the start, private | 16.2 MiB | 16.4 MiB |
+| Window with 1 million items, private memory | 69.2 MiB | 69.4 MiB |
 
 ## Licence
 MIT, see [LICENSE](LICENSE). Notices for the work of others are in [THIRD_PARTY.md](THIRD_PARTY.md) and come with every release as `LICENSES.txt`.

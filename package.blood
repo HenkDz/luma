@@ -1,12 +1,12 @@
 Package {
     name: "lens"
-    version: "0.8.0"
+    version: "0.9.0"
     entry: "lens.main"
     ffi: Ffi {
         symbols: ["lens_*"]
         windows: Link {
             c_sources: ["win.c", "gfx.cpp"]
-            libs: ["user32", "shell32", "comctl32", "gdi32", "ole32", "shlwapi", "psapi", "uuid", "dwrite", "dwmapi", "oleacc", "oleaut32", "advapi32", "cabinet"]
+            libs: ["user32", "shell32", "comctl32", "gdi32", "ole32", "shlwapi", "psapi", "uuid", "dwrite", "dwmapi", "oleacc", "oleaut32", "advapi32", "cabinet", "bcrypt", "version"]
         }
     }
 }
