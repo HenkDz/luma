@@ -23,7 +23,7 @@ From 0.9.0 on Luma can update itself, see [Updates](#updates). Version 0.8.0 and
 
 On the first launch choose a drive and press Scan drive, or choose Browse folder for a quicker look. Nothing is scanned until you ask, and nothing is saved until you agree. After that Luma opens your last saved scan at once and refreshes it in the background. A folder given on the command line is scanned at once.
 
-## Five views
+## Six views
 | View | Shows | Key |
 | --- | --- | --- |
 | Tree | Folder tree, map and file types side by side. Drag the divider between them. | Ctrl+1 |
@@ -31,6 +31,7 @@ On the first launch choose a drive and press Scan drive, or choose Browse folder
 | List | Every result in one ranking, with its kind, date and folder, next to the type chart. | Ctrl+3 |
 | Changes | What grew, shrank, appeared or went away since an earlier scan, largest first, next to the map. | Ctrl+4 |
 | Cleanup | What may be worth removing, by category, with the reason and how to get it back. | Ctrl+5 |
+| Worktrees | Linked Git worktrees, whether they can go, and what would be lost. | Ctrl+6 |
 
 Selection, search and focus carry over between views. The sun marks the current item in the tree and on the map at the same time.
 
@@ -65,6 +66,31 @@ While Cleanup is open, and afterwards until you switch the marks off, the tree a
 **Review and move.** Clean up... lists every full path and the space that is really freed; space shared with files that stay counts as 0. Cleanup only uses the Recycle Bin, so the space comes back when you empty it. Just before each move Luma checks again that the item is the same real file or folder, is no link and lies behind none, still fits its rule, and that every name, size and date in it is as it was in the scan. Whatever does not pass, is in use, or is too large for the Recycle Bin stays where it is. At the end each item says moved, skipped or failed, and why. Stop keeps the rest. A saved or unfinished scan can be browsed, but nothing can be moved until a complete scan confirms it.
 
 The check compares sizes and dates to the minute, not file contents. A change that keeps the size and falls in the same minute as the old date is not noticed.
+
+## Worktrees
+Programs such as Orca, Codex, Claude and Cursor make a linked Git worktree for each task and often leave it behind. This view finds the worktrees of every repository on the scanned location, whichever tool made them, and shows which of them can go. It asks Git itself, so it also finds worktrees on another drive and entries whose folder is gone. It needs Git for Windows. Nothing is written to a repository while Luma looks.
+
+| Group | Means |
+| --- | --- |
+| Safe | No changed or new files, every commit is on a remote, not locked, no merge or rebase in progress, not used in the last day, no program in it, and every check was made |
+| Check first | Something would be lost, or a check failed or took too long. The reason names it, such as 3 files with uncommitted changes, or an ignored `.env` or database that may exist only here |
+| In use | Locked, used within a day, or a program runs from it or has something in it open. The row says which |
+| Folder gone | Git still lists it, but the folder no longer exists |
+| Not connected | Its drive is missing, or its path belongs to another system such as WSL. Luma leaves these alone |
+
+Each row has the size, the branch, the date of the last commit, and how much of the size is dependencies and build output. The main checkout of a repository is never offered.
+
+**Preview.** Select a worktree to see its changed, staged, new, deleted, renamed and conflicted files, the ignored files that matter, and the commits that are on no remote. Choose a file to see its differences, or a commit to see the files it touched. For `.env` and key files Luma shows only that they exist, their size and their date, never what is in them.
+
+**Remove** uses `git worktree remove` and keeps the branch. Nothing is ticked when the view opens; Select safe ticks the Safe group and nothing else. Just before each removal Luma checks that worktree again and skips it, with the reason, if anything changed. Removed worktrees do not go to the Recycle Bin.
+
+**Force delete** is for worktrees with changes. It is a separate button and a separate question, which says for each worktree how many files are lost and which commits exist nowhere else. Commits on a branch stay with the branch. Commits of a detached worktree that no branch, tag or remote holds are lost, and the question says so. The button works only after you tick that you agree. A worktree that is locked or in use has a choice of its own. If anything changed since you looked, Luma stops and shows it again. It never closes a program.
+
+**Slim** keeps the worktree and moves only its dependencies and build output to the Recycle Bin, by the rules of Cleanup. A folder that holds a file Git tracks stays. **Tidy** drops entries whose folder is gone, after showing them.
+
+Repositories are treated as untrusted: Luma switches off their hooks, file monitors, filters, external diff programs and pagers, and does not change your Git settings. Links inside a worktree are removed as links; what they point to stays.
+
+Limits: Luma cannot see which files a program of another Windows account, or one with admin rights, has open. Because filters are off, a file that uses one, such as Git LFS, can appear as changed. Commits that only the reflog of a detached worktree knows are not counted. Worktrees on network paths, and worktrees that hold another worktree, cannot be removed here. Up to 80 worktrees can be force deleted at once. Lists stop at 200 commits, and differences at 2 MB or 20,000 lines.
 
 ## Search
 Type a name, or use the Kind, Size and Changed filters. They write real search terms into the box, so you can combine and edit them. Suggestions appear while you type. Recent searches are kept in memory until you close Luma and are never saved. Matching text is highlighted.
@@ -105,7 +131,7 @@ Ctrl+K opens the command palette. It runs every view, filter and tool by name, e
 | F5 | Refresh. The current results stay usable meanwhile |
 | Esc | Close a menu, clear the search, or stop a scan. A first scan keeps what was read, a refresh keeps the earlier results |
 | Space, Enter, Left, Right in Cleanup | Tick an item or a category, show it in the tree or open Windows Settings, fold a category |
-| Delete, Shift+Delete | Recycle, delete permanently. Both ask first. Neither works in Cleanup, which has its own review |
+| Delete, Shift+Delete | Recycle, delete permanently. Both ask first. Neither works in Cleanup, which has its own review. In Worktrees, Delete opens the question for Remove |
 
 ## Reading a scan
 The sun rises with the share of discovered folders that have been read. The bar can move back as new folders appear and does not predict the time left. Up to six workers read folders at once. The live tree ranks each level as totals change. Click On disk to reverse it. Queued means work is waiting inside that branch, Reading means it is active, Done means everything below it is finished, and Partial marks read errors. Afterwards the button at the bottom right shows whether the scan is complete, and explains skipped links, unreadable places or an early stop.
@@ -165,24 +191,24 @@ Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `
 
 ## Scope and limits
 - Uses standard Windows directory APIs. No admin rights, raw disk access, background service, telemetry or live monitoring. The only network use is the [update check](#updates). Large, remote and cold drives can take much longer than the benchmark. Stop waits for an outstanding Windows call.
-- Allocation comes from Windows directory metadata. For sparse and compressed files the scanner also asks for the compressed size. If that fails it keeps the metadata value and counts an error. File contents are not read, with one exception: Cleanup reads the first 43 bytes of a file called `CACHEDIR.TAG`, because only its signature makes it one.
+- Allocation comes from Windows directory metadata. For sparse and compressed files the scanner also asks for the compressed size. If that fails it keeps the metadata value and counts an error. File contents are not read, with one exception: Cleanup reads the first 43 bytes of a file called `CACHEDIR.TAG`, because only its signature makes it one. Worktrees reads the files you preview, and Git reads what it needs to compare.
 - Hard links are found with file identities from the folder listing, so no file is opened for it. On NTFS this costs no measurable time. File systems that give no identity count each name on its own. Cloud placeholders, junctions and other reparse points are skipped.
 - The index holds up to 64 million entries and just under 4 GiB of names. It uses about 37 bytes per item plus the name: 5 bytes more than 0.5.1, for the date and kind. The live tree adds 40 bytes per folder during a scan. A refresh keeps the old index until the new one is complete, so it briefly needs about twice the memory. The window adds roughly one copy of its own pixels, about 5 MiB at 1440 x 900 and more on larger or high-DPI windows.
 - The program is not code signed. It loads DLLs from System32 only and needs none that Windows does not have. Luma is independent of WizFile and WizTree.
 
 ## Implementation
-Blood 0.0.22 implements the folder traversal, aggregation, search terms, matching, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`), comparisons (`change.blood`) and the cleanup rules (`clean.blood`). C owns the window, Win32 enumeration, memory and shell actions. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
+Blood 0.0.22 implements the folder traversal, aggregation, search terms, matching, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`), comparisons (`change.blood`), the cleanup rules (`clean.blood`) and the rules for worktrees (`worktrees.blood`). C owns the window, Win32 enumeration, memory and shell actions. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
 
 ## Building and checking
 Use PowerShell 7, Blood 0.0.22 Windows x64, Clang 21, Visual Studio C++ tools with the Windows SDK, and Python 3, with blood, clang, clang++, lld-link and python on PATH.
 
 - `./build.ps1` checks, tests and builds `Luma.exe`, and `LumaBench.exe`, the same code as a console program for tests and benchmarks. Only LumaBench.exe also holds the switches that send the updater to a test server. `inspect_exe.py` then checks the version details, the DLLs it needs, that no path or name of the building PC is inside, and that Luma.exe holds no test switch and no other web address.
 - `./package.ps1` puts the release files into `dist`: the program, its SHA-256, the licences and the release notes.
-- `./verify.ps1` creates 10,000 files in a new temporary folder and leaves them there. It runs the benchmark, the window self-test, the million-entry test, and the tests for hard links, saved scans, comparisons and cleanup. Those cut, change and forge thousands of save files. The self-test drives the real window: search, selection, map, dialogs, 135 combinations of view, size and scale without overlapping controls, and a name for every control.
+- `./verify.ps1` creates 10,000 files in a new temporary folder and leaves them there. The worktrees it makes for its tests are removed again. It runs the benchmark, the window self-test, the million-entry test, and the tests for hard links, saved scans, comparisons, cleanup and worktrees. Those cut, change and forge thousands of save files. The self-test drives the real window: search, selection, map, dialogs, 162 combinations of view, size and scale without overlapping controls, and a name for every control.
 - `./test.ps1` checks live ranking, and real recycling, permanent deletion and link refusal on files it creates.
 - `python update_test.py` tests the updater with made-up releases from a server on this PC: wrong, cut and oversized answers, every check, a stop at each step of the replacement, and complete updates. It also confirms that Luma.exe ignores the test switches, and that a No means no connection. It needs OpenSSL, which Git for Windows brings. Add names of cases to run only those.
 - `LumaBench.exe --bench 1000000` runs the synthetic benchmark. Give a folder instead of the number for a real scan. Query times are medians of 11 warm runs without sorting or drawing.
-- `--data <folder>` stores saved scans and settings in another folder, for trying things out. `--check <empty folder>` and `--renew <empty folder>` run two of the test groups on their own. `--history <empty folder>` does the same for the chart of saved scans. `--clean <empty folder>` and `--sweep <empty folder>` do the same for Cleanup, the second in a real window. They move small files they made to the Recycle Bin, and need a folder outside AppData, where Cleanup suggests no projects. `--suggest <folder>` only reads, and prints what Cleanup would suggest.
+- `--data <folder>` stores saved scans and settings in another folder, for trying things out. `--check <empty folder>` and `--renew <empty folder>` run two of the test groups on their own. `--history <empty folder>` does the same for the chart of saved scans. `--clean <empty folder>` and `--sweep <empty folder>` do the same for Cleanup, the second in a real window. They move small files they made to the Recycle Bin, and need a folder outside AppData, where Cleanup suggests no projects. `--suggest <folder>` only reads, and prints what Cleanup would suggest. `--trees <empty folder> <1, 2 or 3>` and `--grove <empty folder>` test Worktrees on repositories they make there, the second in a real window. The folder must not lie inside a Git repository. `--worktrees <folder>` only reads, and prints the worktrees it finds with their group and reason.
 
 The same steps run on GitHub for every pull request (`.github/workflows/windows.yml`), which also starts Luma on a Windows without developer tools. To release, set the version in `package.blood` and the first line of this file, add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`. `.github/workflows/release.yml` then builds and tests again, stops if the tag and the version differ, lets the updater install the finished package, and uploads a draft. It publishes the draft only when GitHub lists every file under its right name and checksum, because installed copies of Luma look for exactly those.
 

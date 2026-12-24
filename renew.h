@@ -186,7 +186,7 @@ static int adopt(void) {
     return ok;
 }
 // Entry numbers mean nothing in another index. A deletion and its question hold on to theirs.
-static int indexHeld(void) { return acting || batch.ids || sweepHolds(); }
+static int indexHeld(void) { return acting || batch.ids || sweepHolds() || fellHolds(); }
 static int unsettled(void) { return busy || indexHeld() || modal() || pressed || menuWaits; }
 // Take over a finished refresh or start a waiting scan, but never under an open dialog, a drag or a running action.
 static void tryAdopt(void) {
@@ -320,6 +320,9 @@ static void finishThreads(void) {
         InterlockedExchange(&saveStop, 1);
     if (refreshing && renewer)
         WaitForSingleObject(renewer, 3000);
+    InterlockedExchange(&grove.stop_, 1); // Its Git commands end with it.
+    if (grove.thread)
+        WaitForSingleObject(grove.thread, 3000);
 }
 // The first complete scan asks once. Nothing is written before the answer; Esc asks again next time.
 static void askToSave(void) {

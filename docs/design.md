@@ -206,3 +206,18 @@ in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe 
 - **What is gone keeps its past.** Selecting something that was deleted shows its bars up to the day it went.
 - **No forecast.** A handful of scans at odd times cannot say when a drive will be full, so Luma does not guess.
 - **Cost.** Up to twelve summaries are read when the view opens, about 10 ms on the worker for the largest ones. Scanning does nothing extra.
+
+# Worktrees
+
+- **Git's records, not folder names.** Every repository in the index is asked for its list. Names such as `.worktrees` prove nothing.
+- **Safe has to be earned.** `worktrees.blood` gets the facts and one bit for each check that was made. A missing bit is a failed check, and a failed check is never Safe.
+- **The row says why.** One leading reason per worktree. The preview shows the rest.
+- **Two ways out, far apart.** Remove takes what loses nothing. Force delete has its own button, its own question and a tick to agree, and
+  is never part of Select safe. Nothing is ticked when the view opens, unlike Cleanup, because there is no Recycle Bin here.
+- **Say what is really lost.** A branch keeps its commits, so they are not listed as lost. Those of a detached worktree are, when nothing else holds them.
+- **Check late.** Each worktree is looked at again right before it goes. For force, a digest of every changed and ignored file must be the one that was shown.
+- **Links first.** `git worktree remove` can empty the target of a junction in an ignored folder. Luma takes junctions off before Git runs and puts them back if Git refuses.
+- **Foreign code stays off.** A repository's settings can name programs. Luma runs Git with hooks, monitors, filters, external diffs and pagers
+  switched off, without a shell, and with a time limit.
+- **Missing is not gone.** A folder is gone only when its drive is there and the folder is not.
+- **Cost.** Four workers. Nothing runs until the view is opened.

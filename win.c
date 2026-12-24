@@ -11,6 +11,8 @@
 // wire.h     GitHub by HTTPS     release.h  checks what came     update.h  installs a new version
 // offer.h    updates on screen
 // clean.h    what may go       tidy.h   Cleanup view       sweep.h checks and recycles
+// git.h      runs Git safely   grove.h  finds worktrees    fell.h  removes, slims, tidies
+// peek.h     changes and diffs glade.h  Worktrees view     axe.h   asks and reports
 // shell.h  layout and painting access.h screen readers     control.h  input and commands
 #define UNICODE
 #define _UNICODE
@@ -96,6 +98,9 @@ static void layout(void);
 static void applyScale(void);
 static int indexHeld(void);
 static int sweepHolds(void);
+static int fellHolds(void);
+static void leaveFell(void);
+static void loseGlade(void);
 static int needsClean(void);
 static void resetClean(void);
 static void takeClean(Clean *c);
@@ -120,6 +125,12 @@ static void runItem(int i);
 #include "wire.h"
 #include "release.h"
 #include "update.h"
+#include "git.h"
+#include "grove.h"
+#include "fell.h"
+#include "peek.h"
+#include "glade.h"
+#include "axe.h"
 #include "access.h"
 #include "shell.h"
 #include "renew.h"
@@ -205,6 +216,7 @@ static void request(int fresh) {
         carry.on = 0;
         resetTrend();
         resetClean();
+        loseGlade();
         pastCount = 0;
         liveTouched = 0;
         litFamily = litKind = -1;
@@ -367,6 +379,8 @@ static void updateView(void) {
     listTrend();
     if (view == V_CLEAN)
         listTidy();
+    if (view == V_TREES)
+        listGlade(), needTrees();
     if (*job.query)
         SetTimer(app, 7, 1600, NULL);
     if (menuWaits) {
@@ -392,6 +406,7 @@ static void updateView(void) {
 #include "cleantest.h"
 #include "trailtest.h"
 #include "updatetest.h"
+#include "grovetest.h"
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -508,7 +523,28 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             sweepDone();
         redraw();
         return 0;
+    case GROVE_STEP:
+        groveStep((int)w);
+        return 0;
+    case PEEK_STEP:
+        peeked((Peek *)l);
+        return 0;
+    case FELL_STEP:
+        if (w && busy) { // As above.
+            Sleep(1);
+            PostMessageW(h, m, w, l);
+            return 0;
+        }
+        if (w && fell.phase == S_RUNS)
+            fellDone();
+        redraw();
+        return 0;
     case WM_CLOSE:
+        if (fell.phase == S_RUNS) { // Git may be in the middle of a folder. Let it finish that one.
+            fell.closing = 1;
+            run(CMD_FELL_STOP, 0);
+            return 0;
+        }
         if (sweep.phase == S_RUNS) { // Finish the item that is being moved, then close.
             sweep.closing = 1;
             run(CMD_SWEEP_STOP, 0);
@@ -671,7 +707,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == HTCLIENT && (HWND)w == h) {
             U k = KIND(hot);
             int hand = k == K_CMD || k == K_CRUMB || k == K_HEAD || k == K_FAMILY || k == K_TYPE || k == K_ITEM ||
-                       k == K_TILE || k == K_DRIVE || k == K_BRANCH || k == K_CHANGE || k == K_BAR || k == K_CLEAN || k == K_TICK || k == K_PAGE;
+                       k == K_TILE || k == K_DRIVE || k == K_BRANCH || k == K_CHANGE || k == K_BAR || k == K_CLEAN || k == K_TICK || k == K_PAGE || k == K_TREE || k == K_PICK || k == K_FILE;
             SetCursor(LoadCursor(NULL, k == K_SPLIT ? IDC_SIZEWE : hand ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -713,6 +749,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             sweepSmoke();
         else if (testing && !busy && testing == 5)
             historySmoke();
+        else if (testing && !busy && testing == 6)
+            pageSmoke();
         else if (testing && !busy)
             smoke();
         return 0;
@@ -768,6 +806,10 @@ unsigned lens_run(void) {
         return cleanTest(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--suggest"))
         return suggest_(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--worktrees"))
+        return showTrees(argv[2]);
+    if (argc >= 3 && !wcscmp(argv[1], L"--trees"))
+        return treesTest(argv[2], argc > 3 ? argv[3] : L"");
     testing = argc == 3 && !wcscmp(argv[1], L"--smoke");
     if (argc == 2 && !wcscmp(argv[1], L"--million-ui"))
         testing = 2;
@@ -778,6 +820,10 @@ unsigned lens_run(void) {
     if (argc == 3 && !wcscmp(argv[1], L"--sweep")) {
         testing = 4;
         sweepTestStart(argv[2]);
+    }
+    if (argc == 3 && !wcscmp(argv[1], L"--grove")) {
+        testing = 6;
+        pageTestStart(argv[2]);
     }
     if (argc == 3 && !wcscmp(argv[1], L"--history")) {
         testing = 5;
@@ -848,7 +894,7 @@ unsigned lens_run(void) {
         return 11;
     view = inTree ? V_TREE : V_LIST;
     tree = inTree;
-    if (taking.old && taking.place[0] >= V_TREE && taking.place[0] <= V_CLEAN) {
+    if (taking.old && taking.place[0] >= V_TREE && taking.place[0] <= V_TREES) {
         view = taking.place[0];
         tree = view != V_LIST;
         cleanMarks = view == V_CLEAN;

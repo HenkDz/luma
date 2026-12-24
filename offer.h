@@ -9,6 +9,8 @@ static int otherLuma(void) {
 static const WCHAR *waitsFor(void) {
     if (sweepHolds())
         return L"the cleanup to finish";
+    if (fellHolds())
+        return L"the worktrees to be removed";
     if (acting || batch.ids)
         return L"the deletion to finish";
     if (refreshing || (busy && job.scan) || rescan)

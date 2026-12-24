@@ -2,7 +2,8 @@
 // focus and the accessibility tree all read this one list.
 enum { // What a zone refers to. Its argument fills the low 26 bits of the key.
     K_NONE, K_CMD, K_ROW, K_TILE, K_TYPE, K_FAMILY, K_DRIVE, K_CRUMB, K_ITEM, K_BRANCH, K_HEAD,
-    K_LIST, K_MAP, K_TYPES, K_SPLIT, K_SCROLL, K_POPUP, K_FACT, K_CHANGE, K_CLEAN, K_TICK, K_PAGE, K_BAR
+    K_LIST, K_MAP, K_TYPES, K_SPLIT, K_SCROLL, K_POPUP, K_FACT, K_CHANGE, K_CLEAN, K_TICK, K_PAGE, K_BAR,
+    K_TREE, K_PICK, K_FILE
 };
 #define KEY(kind, arg) ((U)(kind) << 26 | (U)(arg))
 #define KIND(key) ((key) >> 26)

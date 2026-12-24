@@ -12,7 +12,7 @@ typedef struct {
     float l, t, r, b;
 } Box;
 enum { TEXT_LEFT, TEXT_RIGHT, TEXT_CENTER };
-enum { FACE_TEXT, FACE_DISPLAY, FACE_ICON, FACES };
+enum { FACE_TEXT, FACE_DISPLAY, FACE_ICON, FACE_CODE, FACES };
 typedef struct Picture Picture; // An off-screen surface drawn with the same calls.
 
 int gfxStart(void);

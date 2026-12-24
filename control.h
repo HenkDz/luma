@@ -29,11 +29,11 @@ static void pointTo(U id) {
     mapFollow(id);
     treeLate = 1;
 }
-static U resultsKey(void) { return view == V_MAP ? KEY(K_MAP, 0) : view == V_DIFF ? KEY(K_LIST, 3) : view == V_CLEAN ? KEY(K_LIST, 4) : KEY(K_LIST, 0); }
+static U resultsKey(void) { return view == V_MAP ? KEY(K_MAP, 0) : view == V_DIFF ? KEY(K_LIST, 3) : view == V_CLEAN ? KEY(K_LIST, 4) : view == V_TREES ? KEY(K_LIST, 6) : KEY(K_LIST, 0); }
 static void focusResults(void) {
     SetFocus(app);
     focusKey = resultsKey();
-    announce(view == V_MAP ? focusKey : view == V_DIFF ? KEY(K_CHANGE, trendAt) : view == V_CLEAN ? KEY(K_CLEAN, tidyAt) : KEY(K_ROW, cursor));
+    announce(view == V_MAP ? focusKey : view == V_DIFF ? KEY(K_CHANGE, trendAt) : view == V_CLEAN ? KEY(K_CLEAN, tidyAt) : view == V_TREES ? KEY(K_TREE, glade.at) : KEY(K_ROW, cursor));
     redraw();
 }
 static void setTitle(void) {
@@ -43,6 +43,7 @@ static void setTitle(void) {
                         : view == V_TREE ? L"Luma - Folder tree"
                         : view == V_DIFF ? L"Luma - Changes"
                         : view == V_CLEAN ? L"Luma - Cleanup"
+                        : view == V_TREES ? L"Luma - Worktrees"
                         : view == V_MAP  ? L"Luma - Disk map" : L"Luma - File list");
 }
 static void setView(int to) {
@@ -62,7 +63,7 @@ static void setView(int to) {
     trendGone = lost.depth = 0;
     if (view == V_DIFF)
         listPasts();
-    if (view == V_LIST) { // No map here, so give its pictures back.
+    if (view == V_LIST || view == V_TREES) { // No map here, so give its pictures back.
         pictureFree(mapPicture);
         pictureFree(oldPicture);
         mapPicture = oldPicture = NULL;
@@ -73,6 +74,8 @@ static void setView(int to) {
     int due = planChange() | needsTrail() | needsClean() | (treeLate && view != V_CLEAN);
     if (was != tree)
         scrollPos = 0;
+    if (view == V_TREES)
+        listGlade(), needTrees();
     if (was != tree || due)
         request(0);
     else if (view == V_DIFF)
@@ -212,6 +215,16 @@ static void run(U cmd, U arg) {
             redraw();
         } else if (!page)
             setView(V_CLEAN);
+        break;
+    case CMD_VIEW_TREES:
+        if (page == 1 && !busy) {
+            view = V_TREES;
+            tree = 1;
+            wcscpy(note, L"Worktrees need a scan. Choose a drive or a folder and the page opens when the scan is done.");
+            announce(KEY(K_FACT, 9));
+            redraw();
+        } else if (!page)
+            setView(V_TREES);
         break;
     case CMD_CLEAN_MARKS:
         if (idle) {
@@ -474,6 +487,10 @@ static void run(U cmd, U arg) {
     case CMD_CLOSE:
         PostMessageW(app, WM_CLOSE, 0, 0);
         break;
+    default:
+        if (cmd >= CMD_TREES_AGAIN && cmd <= CMD_FELL_AGAIN)
+            runGlade(cmd, arg);
+        break;
     }
 }
 // Close first, then act, so that a command can open the next popup.
@@ -484,7 +501,7 @@ static void runItem(int i) {
     int kind = pop.kind;
     WCHAR hint[90];
     wcscpy(hint, it.hint);
-    if (kind == P_REVIEW || kind == P_UPDATE) { // These dialogs stay open from the question to the results.
+    if (kind == P_REVIEW || kind == P_UPDATE || kind == P_FELL) { // These dialogs stay open from the question to the results.
         run(it.cmd, it.arg);
         redraw();
         return;
@@ -508,6 +525,10 @@ static void cancelPopup(void) {
     int was = pop.kind;
     if (was == P_REVIEW && sweep.phase == S_RUNS) { // It ends by itself after this item.
         run(CMD_SWEEP_STOP, 0);
+        return;
+    }
+    if (was == P_FELL && fell.phase == S_RUNS) {
+        run(CMD_FELL_STOP, 0);
         return;
     }
     if (was == P_UPDATE && (up.state == UP_CHECKS || updateBusy())) {
@@ -568,6 +589,18 @@ static void activate(U key) {
         break;
     case K_PAGE:
         openSettings(arg);
+        break;
+    case K_TREE:
+        if (arg < glade.rows && glade.row[arg].head)
+            shutGroup(glade.row[arg].group, !glade.shut[glade.row[arg].group]);
+        else
+            pickGlade(arg);
+        break;
+    case K_PICK:
+        tickTree(arg);
+        break;
+    case K_FILE:
+        pickItem(arg);
         break;
     case K_TILE:
         trendGone = 0;
@@ -649,7 +682,7 @@ static void tabTo(int back) {
         if (zones[i].tab && !zones[i].off && i >= popupZone) {
             SetFocus(app);
             focusKey = zones[i].key;
-            announce(focusKey == KEY(K_LIST, 0) ? KEY(K_ROW, cursor) : focusKey == KEY(K_LIST, 3) ? KEY(K_CHANGE, trendAt) : focusKey == KEY(K_LIST, 4) ? KEY(K_CLEAN, tidyAt) : focusKey == KEY(K_LIST, 5) ? KEY(K_BAR, max(0, historyBase)) : focusKey);
+            announce(focusKey == KEY(K_LIST, 0) ? KEY(K_ROW, cursor) : focusKey == KEY(K_LIST, 3) ? KEY(K_CHANGE, trendAt) : focusKey == KEY(K_LIST, 4) ? KEY(K_CLEAN, tidyAt) : focusKey == KEY(K_LIST, 5) ? KEY(K_BAR, max(0, historyBase)) : focusNow());
             redraw();
             return;
         }
@@ -672,6 +705,8 @@ static int popupKey(int vk, int mods) {
     int typing = GetFocus() == field || GetFocus() == edit, dialog = pop.kind == P_CONFIRM || pop.kind == P_NOTICE;
     if (pop.kind == P_REVIEW)
         return sweepKey(vk, mods);
+    if (pop.kind == P_FELL)
+        return fellKey(vk, mods);
     if (pop.kind == P_UPDATE)
         return updateKey(vk, mods);
     if (vk == VK_ESCAPE) {
@@ -741,6 +776,10 @@ static int pressKey(int vk, int mods, int repeat) {
         run(CMD_VIEW_CLEAN, 0);
         return 1;
     }
+    if (ctrl && vk == '6') {
+        run(CMD_VIEW_TREES, 0);
+        return 1;
+    }
     if (page) {
         if (vk == VK_ESCAPE) {
             if (page == 2)
@@ -795,9 +834,9 @@ static int pressKey(int vk, int mods, int repeat) {
         WCHAR q[4];
         if (GetWindowTextW(edit, q, 4))
             setQuery(L"");
-        else if (pickedCount > 1)
+        else if (pickedCount > 1 && view != V_TREES)
             run(CMD_CLEAR_PICKS, 0);
-        else if (view == V_MAP || view == V_DIFF || view == V_CLEAN)
+        else if (view == V_MAP || view == V_DIFF || view == V_CLEAN || view == V_TREES)
             setView(V_TREE);
         return 1;
     }
@@ -818,6 +857,23 @@ static int pressKey(int vk, int mods, int repeat) {
             return 1;
         }
         return 0;
+    }
+    if (view == V_TREES) {
+        if (!page && ((ctrl && (vk == 'C' || vk == 'E')) || (vk == VK_DELETE && !mods))) {
+            if (!repeat)
+                run(vk == 'C' ? CMD_TREES_COPY : vk == 'E' ? CMD_TREES_SHOW : CMD_TREES_REMOVE, 0);
+            return 1;
+        }
+        if (vk == VK_APPS || (vk == VK_F10 && mods & SHIFT)) {
+            Box b = boxOf(KEY(K_TREE, glade.at));
+            treeMenu((POINT){(LONG)b.l + D(60), (LONG)b.b - D(4)});
+            return 1;
+        }
+        if (!ctrl && !(mods & ALT) && gladeKey(vk))
+            return 1;
+        if ((vk == VK_RETURN || vk == VK_SPACE) && focusKey && KIND(focusKey) != K_LIST)
+            activate(focusKey);
+        return vk == VK_RETURN || vk == VK_SPACE || vk == VK_DELETE;
     }
     int list = focusKey == KEY(K_LIST, 0), map = focusKey == KEY(K_MAP, 0);
     if (results && (list || map || KIND(focusKey) != K_CMD || (vk == VK_DELETE && pickedCount))) {
@@ -1085,6 +1141,19 @@ static void mouseDown(POINT p, int mods, int twice) {
             tickRow(ARG(key));
         }
         break;
+    case K_TREE:
+    case K_PICK:
+        focusKey = KEY(K_LIST, 6);
+        if (ARG(key) >= glade.rows)
+            break;
+        if (KIND(key) == K_PICK)
+            glade.at = ARG(key);
+        activate(key);
+        break;
+    case K_FILE:
+        activate(key);
+        focusKey = KEY(K_LIST, 7);
+        break;
     case K_TILE:
         focusKey = KEY(K_MAP, 0);
         if (busy || (int)ARG(key) >= tileCount)
@@ -1130,7 +1199,12 @@ static void rightClick(POINT p) {
     if (page || busy)
         return;
     U key = under(p);
-    if (KIND(key) == K_ROW && ARG(key) < db.hits) {
+    if (KIND(key) == K_TREE && ARG(key) < glade.rows && !glade.row[ARG(key)].head) {
+        SetFocus(app);
+        focusKey = KEY(K_LIST, 6);
+        pickGlade(ARG(key));
+        treeMenu(p);
+    } else if (KIND(key) == K_ROW && ARG(key) < db.hits) {
         SetFocus(app);
         focusKey = KEY(K_LIST, 0);
         if (!isPicked(db.ids[ARG(key)]))
@@ -1163,6 +1237,10 @@ static void wheel(POINT p, int delta) {
         scrollSweep(-delta / 120.f * F(66));
         return;
     }
+    if (pop.kind == P_FELL) {
+        scrollFell(-delta / 120.f * F(66));
+        return;
+    }
     if (pop.kind == P_UPDATE) {
         scrollUpdate(-delta / 120.f * F(60));
         return;
@@ -1188,6 +1266,10 @@ static void wheel(POINT p, int delta) {
         if (lines < 0 || liveMore)
             liveScroll = max(0, liveScroll + 3 * lines);
         redraw();
+        return;
+    }
+    if (view == V_TREES) {
+        wheelGlade(p, delta);
         return;
     }
     if (within(typeArea, p) && wide(at.types) > 0)

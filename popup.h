@@ -20,6 +20,8 @@ static void closePopup(void) {
         return;
     if (was == P_REVIEW)
         leaveReview();
+    if (was == P_FELL)
+        leaveFell();
     pop.kind = P_NONE;
     pop.count = 0;
     hot = pressed = 0;
@@ -221,7 +223,7 @@ static void fillPalette(void) {
     GetWindowTextW(field, q, len(q));
     pop.count = pop.top = 0;
 #define OFFER(cmd, arg, icon, label, hint) offer(scores, q, cmd, arg, icon, label, hint)
-    int results = db.n && !page, one = pickedCount == 1, some = pickedCount > 0;
+    int results = db.n && !page, one = pickedCount == 1 && view != V_TREES, some = pickedCount > 0 && view != V_TREES;
     if (results || page == 1)
         OFFER(CMD_VIEW_CLEAN, 0, L"\xe74c", L"Clean up: caches, build output and leftovers", L"Ctrl+5");
     if (results) {
@@ -229,6 +231,12 @@ static void fillPalette(void) {
         OFFER(CMD_VIEW_MAP, 0, L"\xe740", L"Go to full Map", L"Ctrl+2");
         OFFER(CMD_VIEW_LIST, 0, L"\xe8fd", L"Go to List", L"Ctrl+3");
         OFFER(CMD_VIEW_DIFF, 0, L"\xe81c", L"What changed", L"Ctrl+4");
+        OFFER(CMD_VIEW_TREES, 0, L"\xe8f1", L"Git worktrees: see and remove them", L"Ctrl+6");
+        if (view == V_TREES) {
+            OFFER(CMD_TREES_SAFE, 0, L"\xe73a", L"Select safe worktrees", NULL);
+            OFFER(CMD_TREES_AGAIN, 0, L"\xe72c", L"Check the worktrees again", NULL);
+            OFFER(CMD_TREES_TIDY, 0, L"\xe74c", L"Tidy up worktrees whose folder is gone...", NULL);
+        }
         OFFER(CMD_CLEAN_MARKS, 0, L"\xe74c", cleanMarks ? L"Hide cleanup marks in tree and map" : L"Show cleanup marks in tree and map", NULL);
         OFFER(CMD_TICK_SAFE, 0, L"\xe74c", L"Select everything safe to clean up", NULL);
         if (ticks.count)
@@ -330,6 +338,7 @@ static void notice(const WCHAR *title, const WCHAR *body) {
 
 static void drawSweep(Box win);
 static void drawUpdate(Box win);
+static void drawFell(Box win);
 // Drawing ----------------------------------------------------------------------------------
 static float itemHeight(const Item *i) {
     return i->line ? F(9) : i->head ? F(28) : pop.kind == P_PALETTE ? F(38) : F(33);
@@ -408,7 +417,7 @@ static void drawPopup(Box win) {
     popupZone = modal() ? zoneCount : 0;
     if (!pop.kind)
         return;
-    int centered = pop.kind == P_PALETTE || pop.kind == P_CONFIRM || pop.kind == P_NOTICE || pop.kind == P_REVIEW || pop.kind == P_UPDATE;
+    int centered = pop.kind == P_PALETTE || pop.kind == P_CONFIRM || pop.kind == P_NOTICE || pop.kind == P_REVIEW || pop.kind == P_UPDATE || pop.kind == P_FELL;
     if (centered)
         gfxFill(win, contrast ? ink.night : 0x99070512);
     if (pop.kind == P_CONFIRM || pop.kind == P_NOTICE) {
@@ -417,6 +426,10 @@ static void drawPopup(Box win) {
     }
     if (pop.kind == P_REVIEW) {
         drawSweep(win);
+        return;
+    }
+    if (pop.kind == P_FELL) {
+        drawFell(win);
         return;
     }
     if (pop.kind == P_UPDATE) {

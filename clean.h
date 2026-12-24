@@ -457,26 +457,26 @@ static void sortClean(Clean *c) {
     sortingFinds = c->find;
     qsort(c->byId, c->n, sizeof(U), byFindId);
 }
-static int markedAbove(U id, const U *near_, U what) {
-    for (;; id = parentId(id)) {
+static int markedAbove(const Index *x, U id, const U *near_, U what) {
+    for (;; id = x->par[id] & ~DIR) {
         if (near_[id] & what)
             return 1;
         if (!id)
             return 0;
     }
 }
-static void judge(Find *f, const U *near_, const BYTE *deep) {
+static void judge(const Index *x, Find *f, const U *near_, const BYTE *deep) { // grove.h also uses it, for one worktree.
     if (f->known >= 0) {
         f->safe = (BYTE)knowns[f->known].safe;
         f->group = (BYTE)knowns[f->known].group;
         return;
     }
-    U id = f->id, up = parentId(id);
+    U id = f->id, up = x->par[id] & ~DIR;
     f->safe = (BYTE)rules[f->rule].safe;
     f->group = (BYTE)rules[f->rule].group;
     if (f->rule == R_NODE) { // A lock file here or in the workspace above says which versions come back.
         f->safe = 0;
-        for (U p = up;; p = parentId(p)) {
+        for (U p = up;; p = x->par[p] & ~DIR) {
             U lock = near_[p] & (HAS_NPM | HAS_PNPM | HAS_YARN | HAS_BUN);
             if (lock) {
                 f->safe = 1;
@@ -491,11 +491,11 @@ static void judge(Find *f, const U *near_, const BYTE *deep) {
     if (f->rule == R_COMPOSER)
         f->safe = (near_[up] & HAS_COMPOSER_LOCK) != 0;
     // Installed web apps ship their packages next to the same files. A checkout is the sign of a project.
-    if ((f->rule == R_NODE || f->rule == R_COMPOSER) && f->safe && !markedAbove(up, near_, HAS_GIT))
+    if ((f->rule == R_NODE || f->rule == R_COMPOSER) && f->safe && !markedAbove(x, up, near_, HAS_GIT))
         f->safe = 0, f->loose = 1;
     if (f->rule == R_CMAKE) {
         WCHAR name[300];
-        itemName(id, name, len(name));
+        nameIn(x, id, name, len(name));
         f->safe = StrStrIW(name, L"build") != NULL;
     }
     if (rules[f->rule].group == G_BUILD && (deep[id] & (HOLDS_DOCUMENT | HOLDS_DATABASE)))
@@ -536,10 +536,10 @@ static void findClean(Clean *c) {
                 continue;
             f.known = (short)s->known;
         }
-        judge(&f, near_, c->deep);
+        judge(&db, &f, near_, c->deep);
         if (!f.disk && f.group == G_WINDOWS)
             continue;
-        if (f.rule == R_PYCACHE && !markedAbove(i, near_, HAS_GIT | HAS_PYTHON)) { // Belongs to an installed Python.
+        if (f.rule == R_PYCACHE && !markedAbove(&db, i, near_, HAS_GIT | HAS_PYTHON)) { // Belongs to an installed Python.
             c->state[i] = ZONE_SHUT;
             continue;
         }

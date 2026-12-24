@@ -21,7 +21,7 @@ static int D(int n) { return MulDiv(n, dpi, 96); }
 static float F(float n) { return n * dpi / 96.f; }
 
 static struct {
-    int body, strong, fine, fineStrong, medium, head, figure, huge, mark, icon, iconSmall, iconBig;
+    int body, strong, fine, fineStrong, medium, head, figure, huge, mark, icon, iconSmall, iconBig, code;
 } type;
 
 static Ink sys(int index) {
@@ -78,6 +78,7 @@ static void loadFonts(void) {
     type.icon = gfxFont(FACE_ICON, F(16), 400);
     type.iconSmall = gfxFont(FACE_ICON, F(11), 400);
     type.iconBig = gfxFont(FACE_ICON, F(24), 400);
+    type.code = gfxFont(FACE_CODE, F(12.5f), 400);
 }
 
 // Motion. A Glide moves a number toward a target and can be redirected at any moment.

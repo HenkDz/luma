@@ -1,5 +1,5 @@
 // The results pane: the folder tree or the flat list. Rows are drawn on demand from db.ids.
-enum { V_TREE, V_MAP, V_LIST, V_DIFF, V_CLEAN };
+enum { V_TREE, V_MAP, V_LIST, V_DIFF, V_CLEAN, V_TREES, VIEWS };
 static int view, tree, busy;
 static int sortBy = BY_SIZE, reverse;
 static U cursor, anchor;     // Row indexes into db.ids.
