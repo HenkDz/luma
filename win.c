@@ -1,11 +1,12 @@
-// Luma - native Windows front end for the Blood engine. No service and no stored index.
+// Luma - native Windows front end for the Blood engine. No service, no network use.
 //
 // store.h  index arrays        scan.h   live scanner       tree.h  hierarchy and sorting
 // types.h  families, histogram theme.h  colors and motion  ui.h    zones and basic controls
 // dusk.h   landscape           home.h   first screen       live.h  scan screen
 // rows.h   tree and list       atlas.h  nested map         spectrum.h  type chart
 // seek.h   search and filters  popup.h  menus, palette     actions.h, tools.h  file actions
-// command.h  command list
+// command.h  command list      links.h  shared space       keep.h  saved scans on disk
+// change.h   what changed      trend.h  Changes view       renew.h open, refresh and save
 // shell.h  layout and painting access.h screen readers     control.h  input and commands
 #define UNICODE
 #define _UNICODE
@@ -28,8 +29,8 @@
 #include "gfx.h"
 
 #include "store.h"
-static double scanMs, queryMs;
-extern Q lens_allocated(U *, size_t, Q *, size_t);
+static double scanMs, queryMs, openMs;
+#include "links.h"
 #include "scan.h"
 static int byName(const void *a, const void *b) {
     U x = *(U *)a, y = *(U *)b;
@@ -40,10 +41,14 @@ static int byName(const void *a, const void *b) {
 static struct { // One request for the worker.
     int hierarchy, scan, order, reverse;
     U scope;
+    int compare;    // Compare with this earlier scan as well.
+    WCHAR past[70];
     char query[4096];
 } job;
+#include "keep.h"
 #include "tree.h"
 #include "types.h"
+#include "change.h"
 static void search(void) {
     double t = now();
     db.hits = 0;
@@ -70,7 +75,7 @@ static void search(void) {
 #define ACTIVATE (WM_APP + 6)
 #define DRIVE_KEY (WM_APP + 40) // Test hook for keys with modifiers, only with --driven.
 static int queued, rescan, driven;
-static U folderCount;
+static int refreshing, waiting; // A refresh runs, or has ended and is not shown yet. See renew.h.
 static WCHAR nextPath[CAP];
 static POINT menuAt;
 static int menuWaits;
@@ -86,47 +91,85 @@ static void applyScale(void);
 #include "seek.h"
 #include "spectrum.h"
 #include "home.h"
+#include "trend.h"
 #include "live.h"
 #include "actions.h"
 #include "popup.h"
 #include "access.h"
 #include "shell.h"
+#include "renew.h"
 #include "control.h"
 
 static DWORD WINAPI work(void *unused) {
-    if (job.scan) {
+    if (job.scan == SCAN_NOW) {
+        openMs = 0;
         if (testing == 2)
             bench(L"1000000");
-        else
-            scan();
-        indexTree();
+        else {
+            Q before = identify(db.root);
+            scan(&db);
+            db.key = before == identify(db.root) ? before : 0;
+        }
+    } else if (job.scan) {
+        double t = now();
+        openIndex(job.scan == OPEN_LAST);
+        openMs = now() - t;
+        scanMs = 0;
     }
+    if (job.scan)
+        indexTree();
     if (job.scan || typesDirty)
         typeIndex();
     search();
+    if (job.compare) {
+        WCHAR path[700];
+        dropChange(&nextChange);
+        if (scansPath(path, len(path), job.past) && readPast(path, db.key, &nextChange.past))
+            compareWith(&nextChange);
+        else
+            nextChange.failed = 1;
+    }
     PostMessageW(app, DONE, 0, 0);
     return 0;
 }
 // Ask the worker for new results. Requests made while it runs collapse into one more run.
+// `fresh` replaces the index: SCAN_NOW, OPEN_SAVED or OPEN_LAST.
 static void request(int fresh) {
     KillTimer(app, 2);
     if (fresh)
-        rescan = 1;
+        rescan = fresh;
+    if (rescan && refreshing) { // One scan at a time. renewed() comes back here.
+        again = 0;
+        stopRefresh();
+        if (fresh)
+            return;
+    }
     if (busy) {
         queued = 1;
         if (fresh)
             InterlockedExchange(&stop, 1);
         return;
     }
-    if (!fresh && !db.n && !rescan)
+    int kind = refreshing ? NO_SCAN : rescan;
+    if (!kind && !db.n)
         return;
-    job.scan = rescan;
-    queued = rescan = 0;
+    job.scan = kind;
+    job.compare = 0;
+    queued = 0;
+    if (kind)
+        rescan = 0;
     WCHAR q[1024];
     GetWindowTextW(edit, q, len(q));
     findNeedles(q);
     if (job.scan) {
         busy = 1;
+        stopSaver();
+        dropFresh();
+        KillTimer(app, 8);
+        carry.on = 0;
+        resetTrend();
+        pastCount = 0;
+        liveTouched = 0;
         litFamily = litKind = -1;
         typeOffset = tileCount = 0;
         kindCount = 0;
@@ -138,11 +181,19 @@ static void request(int fresh) {
         free(picked);
         picked = NULL;
         pickedCount = 0;
-        reset();
-        wcscpy(db.root, nextPath);
+        reset(&db);
+        if (kind != OPEN_LAST)
+            wcscpy(db.root, nextPath);
         InterlockedExchange(&stop, 0);
-        showPage(2);
+        showPage(kind == SCAN_NOW ? 2 : 3);
         setTitle();
+    } else if (trendDue) {
+        for (int i = 0; i < pastCount; i++)
+            if (pasts[i].born == trendFrom) {
+                wcscpy(job.past, pasts[i].name);
+                job.compare = 1;
+            }
+        trendDue = 0;
     }
     busy = 1;
     char before[sizeof job.query];
@@ -168,8 +219,28 @@ static void request(int fresh) {
     }
 }
 static void updateView(void) {
-    int scanned = job.scan;
+    static int landed; // What to do once the first results of a new index are on screen.
+    int scanned = job.scan, settled = carry.on;
     busy = 0;
+    if (scanned > SCAN_NOW && !db.n) { // No saved scan to open.
+        if (scanned == OPEN_SAVED && !rescan)
+            rescan = SCAN_NOW;
+        if (rescan) {
+            request(0);
+            return;
+        }
+        if (*lostPlace)
+            swprintf(note, len(note), L"The last scan was of %.120ls, which is not connected now.", lostPlace);
+        showPage(1);
+        setTitle();
+        return;
+    }
+    if (job.compare) {
+        dropChange(&change);
+        change = nextChange;
+        ZeroMemory(&nextChange, sizeof nextChange);
+        mapDirty = 1;
+    }
     showTypes();
     if (scanned) {
         if (testing == 1) {
@@ -179,12 +250,13 @@ static void updateView(void) {
                 ExitProcess(46);
             printf("picker idle; live snapshot verified, %u folders complete\n", snap.closed);
         }
-        folderCount = discovered;
         if (tree && sortBy == BY_SIZE && reverse != liveAscending) {
             reverse = liveAscending;
             queued = 1;
         }
         forgetTree();
+        landed = scanned;
+        listPasts();
         showPage(0);
         setTitle();
     }
@@ -218,15 +290,25 @@ static void updateView(void) {
             mapDirty = 1;
         }
     }
-    if (fold.id && fold.id == focusId && fold.hits != db.hits) {
+    if (settled) {
+        U top = 0;
+        while (top < db.hits && db.ids[top] != carry.top)
+            top++;
+        scrollPos = top < db.hits ? min(scrollLimit(), top * (double)rowHeight() + carry.offset) : 0;
+        drift = (Glide){0};
+        carry.on = 0;
+        if (top == db.hits && db.hits)
+            showRow(row, 0);
+    } else if (fold.id && fold.id == focusId && fold.hits != db.hits) {
         fold.delta = (int)db.hits - (int)fold.hits;
         fold.after = row;
         fold.start = now();
     } else if (db.hits)
         showRow(row, 0);
     fold.id = 0;
-    if (tree)
+    if (tree && !settled)
         mapFollow(focusId);
+    listTrend();
     if (*job.query)
         SetTimer(app, 7, 1600, NULL);
     if (menuWaits) {
@@ -234,8 +316,19 @@ static void updateView(void) {
         selectionMenu(menuAt);
     }
     redraw();
+    if (landed && !testing) { // The tests start these themselves.
+        if (landed == SCAN_NOW)
+            startSaver();
+        else
+            startRefresh();
+        if (landed == SCAN_NOW)
+            askToSave();
+    }
+    landed = 0;
+    wantChange();
 }
 #include "selftest.h"
+#include "keeptest.h"
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -409,7 +502,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
-        if (!IsRectEmpty(&ps.rcPaint))
+        if (!IsRectEmpty(&ps.rcPaint) && !carry.on)
             paint(dc, &ps.rcPaint);
         EndPaint(h, &ps);
         return 0;
@@ -497,7 +590,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == HTCLIENT && (HWND)w == h) {
             U k = KIND(hot);
             int hand = k == K_CMD || k == K_CRUMB || k == K_HEAD || k == K_FAMILY || k == K_TYPE || k == K_ITEM ||
-                       k == K_TILE || k == K_DRIVE || k == K_BRANCH;
+                       k == K_TILE || k == K_DRIVE || k == K_BRANCH || k == K_CHANGE;
             SetCursor(LoadCursor(NULL, k == K_SPLIT ? IDC_SIZEWE : hand ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -515,12 +608,29 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         } else if (w == 7) {
             KillTimer(h, 7);
             remember();
+        } else if (w == 8) {
+            tryAdopt();
+            if (testing == 3 && waiting)
+                renewWaits();
         }
+        else if (w == 9 && !IsIconic(h))
+            redraw();
         return 0;
     case DONE:
         updateView();
-        if (testing && !busy)
+        if (testing && !busy && testing == 3)
+            renewSmoke();
+        else if (testing && !busy)
             smoke();
+        return 0;
+    case RENEWED:
+        renewed((int)w);
+        return 0;
+    case SAVED:
+        if (!w && !l && keeping() == KEEP_ON)
+            say(L"This scan could not be saved. Luma keeps working without it.");
+        listPasts();
+        wantChange();
         return 0;
     case ACTIVATE:
         activate((U)w);
@@ -541,7 +651,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
-        InterlockedExchange(&stop, 1);
+        finishThreads();
         PostQuitMessage(0);
         return 0;
     }
@@ -553,9 +663,15 @@ unsigned lens_run(void) {
     WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc == 3 && !wcscmp(argv[1], L"--bench"))
         return bench(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--check"))
+        return keepTest(argv[2]);
     testing = argc == 3 && !wcscmp(argv[1], L"--smoke");
     if (argc == 2 && !wcscmp(argv[1], L"--million-ui"))
         testing = 2;
+    if (argc == 3 && !wcscmp(argv[1], L"--renew")) {
+        testing = 3;
+        renewTestStart(argv[2]);
+    }
     int inTree = FindResourceW(NULL, MAKEINTRESOURCEW(27), RT_RCDATA) != NULL;
     for (; !testing && i < argc && argv[i][0] == '-'; i++) {
         if (!wcscmp(argv[i], L"--tree"))
@@ -566,6 +682,8 @@ unsigned lens_run(void) {
             forcedContrast = 1;
         if (!wcscmp(argv[i], L"--still"))
             still = 1;
+        if (!wcscmp(argv[i], L"--data") && i + 1 < argc && !GetFullPathNameW(argv[++i], 500, dataHome, NULL))
+            return 12;
         if (!wcscmp(argv[i], L"--scale") && i + 1 < argc) {
             int percent = _wtoi(argv[++i]);
             forcedScale = max(100, min(400, percent));
@@ -608,10 +726,13 @@ unsigned lens_run(void) {
     setTitle();
     if (testing == 1 && (page != 1 || db.n || busy))
         return 45;
+    neverKeep = testing && testing != 3;
     if (testing)
-        startAt(testing == 2 ? L"." : argv[2]);
+        startWith(testing == 2 ? L"." : testing == 3 ? inBed(L"") : argv[2], SCAN_NOW);
     else if (i < argc)
-        startAt(argv[i]);
+        startWith(argv[i], SCAN_NOW);
+    else if (keeping() == KEEP_ON && saveCount)
+        request(OPEN_LAST);
     if (!testing) {
         ShowWindow(h, SW_SHOW);
         UpdateWindow(h);

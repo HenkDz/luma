@@ -9,7 +9,8 @@ enum {
     NATIVE_MENU,
     RECYCLE_CONTENTS,
     TOGGLE_NODE,
-    SCAN_HERE
+    SCAN_HERE,
+    NEXT_NAME
 };
 static IContextMenu2 *menu2;
 static IContextMenu3 *menu3;
@@ -99,6 +100,12 @@ static void oneAction(int cmd, U id) {
     WCHAR path[CAP];
     if (!full(id, path))
         return;
+    if (cmd == NEXT_NAME) { // Another path to the same file.
+        if ((db.par[id] & DIR) || !db.files[id])
+            return;
+        id = db.files[id];
+        cmd = EXPLORE_TREE;
+    }
     if (cmd == EXPLORE_TREE) {
         if (!opened)
             return;

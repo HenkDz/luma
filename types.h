@@ -48,8 +48,8 @@ static int rankKind(const void *a, const void *b) {
     Q x = kindBytes(a), y = kindBytes(b);
     return x > y ? -1 : x < y ? 1 : strcmp(((const Kind *)a)->ext, ((const Kind *)b)->ext);
 }
-static U extKey(U id, char *out) {
-    char *start = db.pool + db.off[id], *end = db.pool + db.off[id + 1], *p = end;
+static U extIn(const Index *x, U id, char *out) {
+    char *start = x->pool + x->off[id], *end = x->pool + x->off[id + 1], *p = end;
     while (p > start && end - p <= 16 && p[-1] != '.')
         p--;
     if (p <= start + 1 || p == end || end - p > 16)
@@ -67,6 +67,7 @@ static U extKey(U id, char *out) {
     *out = 0;
     return h ? h : 1;
 }
+static U extKey(U id, char *out) { return extIn(&db, id, out); }
 static int familyOf(const char *ext) {
     char word[20];
     size_t n = strlen(ext);
@@ -79,19 +80,44 @@ static int familyOf(const char *ext) {
     return OTHER;
 }
 // A folder takes the family of the largest file below it, so a closed folder still has a color.
-static void tintFolders(void) {
-    U *best = VirtualAlloc(NULL, (size_t)db.n * 4, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+static void tintFolders(Index *x) {
+    U *best = VirtualAlloc(NULL, (size_t)x->n * 4, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!best)
         return;
-    for (U i = db.n - 1; i; i--) {
-        U p = db.par[i] & ~DIR;
-        U weight = (db.par[i] & DIR) ? best[i] : (U)min(db.disk[i] >> 10, 0xfffffffeull) + 1;
+    for (U i = x->n - 1; i; i--) {
+        U p = x->par[i] & ~DIR;
+        U weight = (x->par[i] & DIR) ? best[i] : (U)min(x->disk[i] >> 10, 0xfffffffeull) + 1;
         if (weight > best[p]) {
             best[p] = weight;
-            db.kin[p] = db.kin[i];
+            x->kin[p] = x->kin[i];
         }
     }
     release(best);
+}
+// Families for an index that is not on screen yet.
+static void findKinds(Index *x) {
+    if (!(x->kin = malloc(x->n)))
+        return;
+    memset(x->kin, OTHER, x->n);
+    // Few extensions cover most files, so remember the last answers.
+    static struct { // Only a refresh comes here, one at a time.
+        char ext[17];
+        BYTE family;
+    } known[1024];
+    ZeroMemory(known, sizeof known);
+    for (U i = 1; i < x->n; i++) {
+        char ext[17];
+        U hash = (x->par[i] & DIR) ? 0 : extIn(x, i, ext);
+        if (!hash)
+            continue;
+        int k = hash & 1023;
+        if (strcmp(known[k].ext, ext)) {
+            strcpy(known[k].ext, ext);
+            known[k].family = familyOf(ext);
+        }
+        x->kin[i] = known[k].family;
+    }
+    tintFolders(x);
 }
 static void typeIndex(void) {
     int first = !db.kin;
@@ -126,7 +152,7 @@ static void typeIndex(void) {
         freshFamilyBytes[db.kin[i]] += metric()[i];
     }
     if (first)
-        tintFolders();
+        tintFolders(&db);
     for (U i = 0; i < KINDS; i++)
         if (freshKinds[i].count)
             freshKinds[freshKindCount++] = freshKinds[i];

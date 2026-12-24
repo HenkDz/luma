@@ -1,5 +1,5 @@
 // The results pane: the folder tree or the flat list. Rows are drawn on demand from db.ids.
-enum { V_TREE, V_MAP, V_LIST };
+enum { V_TREE, V_MAP, V_LIST, V_DIFF };
 static int view, tree, busy;
 static int sortBy = BY_SIZE, reverse;
 static U cursor, anchor;     // Row indexes into db.ids.
@@ -27,8 +27,8 @@ typedef struct {
     int id;
     float l, r;
 } Column;
-enum { C_NAME, C_SIZE, C_SHARE, C_FILES, C_DATE, C_KIND, C_PLACE };
-static Column columns[7];
+enum { C_NAME, C_SIZE, C_SHARE, C_FILES, C_DATE, C_KIND, C_PLACE, C_CHANGE };
+static Column columns[8];
 static int columnCount;
 static void request(int);
 static void redrawMap(void);
@@ -37,6 +37,9 @@ static void mapZoom(U folder);
 static int mapInside(U folder);
 static void announce(U key);
 static void say(const WCHAR *);
+static Ink changeInk(int state);
+static const WCHAR *changeIcon(int state);
+static void signedBytes(long long v, WCHAR *out);
 
 static float rowHeight(void) { return (float)D(30); }
 static double scrollLimit(void) {
@@ -269,6 +272,8 @@ static void planColumns(Box b) {
             column(C_FILES, F(76), &right);
         if (w > F(420))
             column(C_SHARE, F(122), &right);
+        if (marks && change.ready && w > F(330))
+            column(C_CHANGE, F(100), &right);
         column(C_SIZE, F(86), &right);
     } else {
         if (w > F(640))
@@ -282,13 +287,13 @@ static void planColumns(Box b) {
     columns[columnCount++] = (Column){C_NAME, b.l + F(12), right};
 }
 static void drawHeads(Box b) {
-    static const WCHAR *names[] = {L"Name", L"On disk", L"Share", L"Files", L"Modified", L"Kind", L"Folder"};
+    static const WCHAR *names[] = {L"Name", L"On disk", L"Share", L"Files", L"Modified", L"Kind", L"Folder", L"Change"};
     for (int i = 0; i < columnCount; i++) {
         Column c = columns[i];
         int sort = c.id == C_NAME ? BY_NAME : c.id == C_SIZE ? BY_SIZE : c.id == C_DATE ? BY_DATE : 0;
         const WCHAR *label = c.id == C_SIZE && logical ? L"Size" : names[c.id];
         Box r = {c.l, b.t, c.r, b.b};
-        int right = c.id == C_SIZE || c.id == C_FILES || c.id == C_DATE;
+        int right = c.id == C_SIZE || c.id == C_FILES || c.id == C_DATE || c.id == C_CHANGE;
         WCHAR s[48];
         // The arrow points the way values run down the list.
         int down = c.id == C_NAME ? reverse : !reverse;
@@ -350,6 +355,11 @@ static void drawRow(RowView *v, Box r, int even) {
                   on(folder ? ink.violet : familyInk[kin], lit));
             displayName(id, s, len(s));
             Box label = {x + F(26), r.t, c.r - F(8), r.b};
+            if (!folder && db.files[id]) { // More than one name leads to this file.
+                float after = x + F(26) + gfxWidth(s, -1, type.body) + F(14);
+                glyph(min(after, c.r - F(12)), y, L"\xe71b", type.iconSmall, on(ink.soft, lit));
+                label.r -= F(14);
+            }
             int font = folder ? type.strong : type.body;
             if (needleCount)
                 glowMatches(label, s, font);
@@ -357,9 +367,26 @@ static void drawRow(RowView *v, Box r, int even) {
             break;
         }
         case C_SIZE:
+            // The space of a hard-linked file counts at one of its names. The others say so.
+            if (!logical && !folder && db.files[id] && ownerOf(&db, id) != id) {
+                text(cell, L"shared", type.fine, on(ink.soft, lit), TEXT_RIGHT);
+                break;
+            }
             bytes(metric()[id], s);
             text(cell, s, type.strong, on(ink.text, lit), TEXT_RIGHT);
             break;
+        case C_CHANGE: {
+            long long amount;
+            int state = changeOf(id, &amount);
+            if (state == SAME)
+                break;
+            if (state == UNREAD)
+                wcscpy(s, L"not readable");
+            else
+                signedBytes(amount, s);
+            text(cell, s, type.fineStrong, on(changeInk(state), lit), TEXT_RIGHT);
+            break;
+        }
         case C_SHARE: {
             float part = id && metric()[parentId(id)] ? (float)((double)metric()[id] / metric()[parentId(id)]) : 1;
             meter((Box){c.l + F(16), y - F(3), c.l + F(72), y + F(3)}, metric()[id] ? part : 0,

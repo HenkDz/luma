@@ -6,12 +6,12 @@ static int bench(const WCHAR *arg) {
     if (num) {
         if (num > 10000000)
             return 2;
-        add("root", 4, DIR, 0);
+        add(&db, "root", 4, DIR, 0);
         U dirs = (num + 99) / 100;
         for (U i = 0; i < dirs; i++) {
             char n[48];
             int k = sprintf(n, "project-%06u", i);
-            if (!add(n, k, DIR, 0))
+            if (!add(&db, n, k, DIR, 0))
                 return 3;
         }
         for (U i = 0; i < num; i++) {
@@ -20,21 +20,19 @@ static int bench(const WCHAR *arg) {
                             i % 5 ? "txt" : "pdf");
             Q v = ((Q)i * 8191) % 50000000;
             expected += v;
-            if (!add(n, k, 1 + i / 100, v))
+            if (!add(&db, n, k, 1 + i / 100, v))
                 return 3;
             db.when[db.n - 1] = clockNow() - i % 4000 * 1440 / 4;
         }
-        lens_total(db.par, db.n, db.size, db.n, db.files, db.n);
-        lens_allocated(db.par, db.n, db.disk, db.n);
+        addUp(&db);
         if (expected != db.size[0] || db.files[0] != num)
             return 4;
-        lens_latest(db.par, db.n, db.when, db.n);
         scanMs = now() - t;
     } else {
         DWORD k = GetFullPathNameW(arg, CAP, db.root, NULL);
         if (!k || k >= CAP - 16 || !PathIsDirectoryW(db.root))
             return 5;
-        scan();
+        scan(&db);
     }
     if (testing == 2)
         return 0;
@@ -42,6 +40,7 @@ static int bench(const WCHAR *arg) {
            complete, db.limited);
     printf("entries=%u files=%u bytes=%llu build_ms=%.2f errors=%u skipped=%u\n", db.n,
            db.n ? db.files[0] : 0, db.n ? db.size[0] : 0, scanMs, db.errors, db.links);
+    printf("shared=%u bad=%u\n", db.shared, db.bads);
     double typesAt = now();
     typeIndex();
     printf("types_ms=%.2f\n", now() - typesAt);

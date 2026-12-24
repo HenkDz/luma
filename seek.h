@@ -140,6 +140,7 @@ static const struct {
     {L"older:6m", L"Not changed for 6 months"}, {L"newer:7d", L"Changed in the last 7 days"},
     {L"newer:1d", L"Changed since yesterday"}, {L"IMG_????.jpg", L"Wildcards match the whole name"},
     {L"-draft", L"Leave out names with this word"}, {L"\"annual report\"", L"Words that belong together"},
+    {L"type:shared", L"Files with several names (hard links)"},
 };
 // The word under the caret, which a suggestion would replace.
 static int wordAtEnd(const WCHAR *q, const WCHAR **s) {

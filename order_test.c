@@ -14,7 +14,7 @@ static void verify(const U *ids,U n){
 int main(void){
     branches=reserve(100001ull*sizeof(Branch)+4096*sizeof(Branch));
     for(U id=0;id<=4;id++){
-        assert(add("a",1,DIR,0));
+        assert(add(&db, "a",1,DIR,0));
         assert(branch(id,id>2?1:0));
     }
     branches[1].open=1;
@@ -25,7 +25,7 @@ int main(void){
     assert(branches[1].open);
     liveAscending=1;
     verify((U[]){0,2,1,4,3},5);
-    assert(add("a",1,DIR,0));assert(branch(5,0));
+    assert(add(&db, "a",1,DIR,0));assert(branch(5,0));
     verify((U[]){0,5,2,1,4,3},6);
     liveAscending=0;
     verify((U[]){0,1,3,4,2,5},6);

@@ -15,6 +15,16 @@ for($i=0;$i -lt 100;$i++){
 Write-Output "Generated 10,000 test files under $fixture"
 ./LumaBench.exe --bench 1000000
 ./LumaBench.exe --bench $fixture
+# Shared space, saved scans, damaged files and comparisons. Everything stays inside the folder given.
+foreach($test in 'check','renew'){
+  $bed="$fixture-$test"
+  [void][IO.Directory]::CreateDirectory($bed)
+  $log="$bed.log"
+  $p=Start-Process -FilePath "$PWD/LumaBench.exe" -ArgumentList "--$test ""$bed""" -WindowStyle Hidden -PassThru -RedirectStandardOutput $log
+  $done=$p.WaitForExit(120000)
+  Get-Content $log
+  if(!$done -or $p.ExitCode -ne 0){throw "Failed --$test $($p.ExitCode)"}
+}
 # Keep the log outside the fixture, or the scan counts it as an extra file.
 $log="$fixture.log"
 foreach($name in 'LumaFile','LumaTree'){

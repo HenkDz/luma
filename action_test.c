@@ -3,9 +3,15 @@
 #include <assert.h>
 #define lens_run static unused_launch
 #include "win.c"
+// The real one is in saved.blood. Here it only has to tell places apart.
+Q lens_hash(const BYTE *p, size_t n, Q seed) {
+    for (size_t i = 0; i < n; i++)
+        seed = (seed ^ p[i]) * 1099511628211ull;
+    return seed;
+}
 static void make(U parent, const WCHAR *name, int folder) {
     U id = db.n;
-    assert(wideAdd(name, parent | (folder ? DIR : 0), 0));
+    assert(wideAdd(&db, name, parent | (folder ? DIR : 0), 0));
     WCHAR path[CAP];
     assert(full(id, path));
     if (folder)
@@ -25,21 +31,43 @@ int main(void) {
     swprintf(db.root, CAP, L"%ls\\LumaFixture-%lu-%llu", cwd, GetCurrentProcessId(),
              GetTickCount64());
     assert(CreateDirectoryW(db.root, NULL));
-    assert(add("root", 4, DIR, 0));
+    assert(add(&db, "root", 4, DIR, 0));
     assert(!validTarget(0, path, 1));
     // A link must be refused, and so must anything reached through it.
     WCHAR command[2 * CAP + 40];
     make(0, L"real", 1);
     U real = db.n - 1;
     make(real, L"kept.txt", 0);
-    assert(wideAdd(L"link", DIR, 0));
-    assert(wideAdd(L"kept.txt", (db.n - 1) | 0, 0));
+    assert(wideAdd(&db, L"link", DIR, 0));
+    assert(wideAdd(&db, L"kept.txt", (db.n - 1) | 0, 0));
     swprintf(command, len(command), L"cmd /c mklink /J \"%ls\\link\" \"%ls\\real\" >nul", db.root, db.root);
     assert(!_wsystem(command));
     assert(validTarget(real, path, 1) && validTarget(real + 1, path, 0));
     assert(!validTarget(real + 2, path, 1) && !validTarget(real + 2, path, 0));
     assert(!validTarget(real + 3, path, 1) && !validTarget(real + 3, path, 0));
     puts("links refused");
+    // On a saved scan, a file must still be the one that the scan saw.
+    WIN32_FILE_ATTRIBUTE_DATA now_;
+    assert(full(real + 1, path) && GetFileAttributesExW(path, GetFileExInfoStandard, &now_));
+    db.stale = 1;
+    db.when[real + 1] = minutesOf((Q)now_.ftLastWriteTime.dwHighDateTime << 32 | now_.ftLastWriteTime.dwLowDateTime);
+    assert(validTarget(real + 1, path, 0));
+    db.size[real + 1] = 7;
+    assert(!validTarget(real + 1, path, 0));
+    db.size[real + 1] = 0;
+    db.when[real + 1] -= 2;
+    assert(!validTarget(real + 1, path, 0));
+    db.stale = 0;
+    // The path must still lead to the disk and folder that were scanned.
+    db.key = identify(db.root);
+    assert(db.key && samePlace());
+    db.key ^= 1;
+    U one = real + 1;
+    Selection other = {&one, 1, 0, ERASE_ITEMS, S_OK};
+    assert(!samePlace() && FAILED(deleteBatch(&other)) && other.skipped == 1);
+    assert(full(real + 1, path) && PathFileExistsW(path));
+    db.key = 0;
+    puts("outdated items and other disks refused");
     for (U which = 0; which < 2; which++) {
         U start = db.n;
         make(0, which ? L"LumaPermanentA" : L"LumaRecycleA", 1);

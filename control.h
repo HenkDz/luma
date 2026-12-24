@@ -16,16 +16,19 @@ static void jumpTo(U id) {
     clearPicks();
     request(0);
 }
+static U resultsKey(void) { return view == V_MAP ? KEY(K_MAP, 0) : view == V_DIFF ? KEY(K_LIST, 3) : KEY(K_LIST, 0); }
 static void focusResults(void) {
     SetFocus(app);
-    focusKey = view == V_MAP ? KEY(K_MAP, 0) : KEY(K_LIST, 0);
-    announce(view == V_MAP ? focusKey : KEY(K_ROW, cursor));
+    focusKey = resultsKey();
+    announce(view == V_MAP ? focusKey : view == V_DIFF ? KEY(K_CHANGE, trendAt) : KEY(K_ROW, cursor));
     redraw();
 }
 static void setTitle(void) {
     SetWindowTextW(app, page == 2   ? L"Luma - Scanning"
+                        : page == 3 ? L"Luma - Opening"
                         : page == 1 ? L"Luma - Choose a drive"
                         : view == V_TREE ? L"Luma - Folder tree"
+                        : view == V_DIFF ? L"Luma - Changes"
                         : view == V_MAP  ? L"Luma - Disk map" : L"Luma - File list");
 }
 static void setView(int to) {
@@ -41,11 +44,17 @@ static void setView(int to) {
     layout();
     // Focus stays on something that still exists.
     if (KIND(focusKey) == K_LIST || KIND(focusKey) == K_MAP)
-        focusKey = view == V_MAP ? KEY(K_MAP, 0) : KEY(K_LIST, 0);
-    if (was != tree) {
+        focusKey = resultsKey();
+    trendGone = 0;
+    if (view == V_DIFF)
+        listPasts();
+    int due = planChange();
+    if (was != tree)
         scrollPos = 0;
+    if (was != tree || due)
         request(0);
-    }
+    else if (view == V_DIFF)
+        listTrend();
     redraw();
 }
 static void goUp(void) {
@@ -53,7 +62,7 @@ static void goUp(void) {
         return;
     jumpTo(parentId(focusId));
 }
-static void startAt(const WCHAR *raw) {
+static void startWith(const WCHAR *raw, int how) {
     static WCHAR path[CAP], trimmed[CAP];
     lstrcpynW(trimmed, raw, CAP);
     PathUnquoteSpacesW(trimmed);
@@ -81,7 +90,33 @@ static void startAt(const WCHAR *raw) {
         memmove(rootsSeen + 1, rootsSeen, i * sizeof *rootsSeen);
         wcscpy(rootsSeen[0], path);
     }
-    request(1);
+    request(how);
+}
+// From the window: a saved scan of this place opens first and is refreshed behind it.
+static void startAt(const WCHAR *path) { startWith(path, keeping() == KEEP_ON ? OPEN_SAVED : SCAN_NOW); }
+static void refreshNow(void) {
+    if (busy || refreshing || !db.n)
+        return;
+    if (!db.key || db.stopped || db.limited || page) {
+        static WCHAR path[CAP];
+        wcscpy(path, db.root);
+        startWith(path, SCAN_NOW);
+    } else {
+        dropFresh();
+        startRefresh();
+    }
+}
+static void openSavedAt(U i) {
+    if (i >= (U)saveCount)
+        return;
+    WCHAR *path = malloc(CAP * 2);
+    Place *p = malloc(sizeof *p);
+    if (path && p && findPlace(saves + i, path, p))
+        startAt(path);
+    else
+        say(L"The drive of this saved scan is not connected.");
+    free(path);
+    free(p);
 }
 static void choose(void) {
     IFileOpenDialog *d = NULL;
@@ -103,16 +138,23 @@ static void choose(void) {
 }
 static void openHealth(Box anchor) {
     PROCESS_MEMORY_COUNTERS_EX m = {0};
-    WCHAR a[40], b[40], c[40], took[40], s[1200];
+    WCHAR a[40], b[40], c[40], took[40], s[1800];
     GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m);
     swprintf(took, len(took), scanMs < 1000 ? L"%.0f ms" : L"%.1f s", scanMs < 1000 ? scanMs : scanMs / 1000);
-    int n = swprintf(s, len(s), L"%ls files in %ls folders\n%ls to scan,  %.1f ms for the last search\n%.0f MiB of memory in use",
-                     countText(db.files[0], a), countText(folderCount, b), took, queryMs, m.PrivateUsage / 1048576.);
+    if (openMs)
+        swprintf(took, len(took), L"%.0f ms", openMs);
+    int n = swprintf(s, len(s), L"%ls files in %ls folders\n%ls to %ls,  %.1f ms for the last search\n%.0f MiB of memory in use",
+                     countText(db.files[0], a), countText(db.folders, b), took, openMs ? L"open the saved scan" : L"scan", queryMs,
+                     m.PrivateUsage / 1048576.);
+    if (db.stale)
+        n += swprintf(s + n, len(s) - n, L"\n\nThis is a saved scan. Items may have changed since then. Luma checks each one again before it removes anything.");
+    if (db.shared)
+        n += swprintf(s + n, len(s) - n, L"\n\nHard links: %ls more names lead to files that are already counted. Each file's space counts once.", countText(db.shared, c));
     if (db.links)
         n += swprintf(s + n, len(s) - n, L"\n\nLinks and cloud placeholders skipped: %ls. Their size is not counted here.", countText(db.links, c));
     if (db.errors)
         n += swprintf(s + n, len(s) - n, L"\n\nLocations that could not be read: %ls. Windows usually blocks these without admin rights. Their size is missing from the totals.", countText(db.errors, c));
-    if (stop)
+    if (db.stopped)
         n += swprintf(s + n, len(s) - n, L"\n\nYou stopped this scan early. Press F5 to scan everything.");
     if (db.limited)
         swprintf(s + n, len(s) - n, L"\n\nLuma ran out of room for the index. Scan a smaller folder.");
@@ -133,6 +175,7 @@ static void run(U cmd, U arg) {
     case CMD_VIEW_TREE:
     case CMD_VIEW_MAP:
     case CMD_VIEW_LIST:
+    case CMD_VIEW_DIFF:
         if (!page)
             setView((int)cmd - CMD_VIEW_TREE);
         break;
@@ -157,14 +200,52 @@ static void run(U cmd, U arg) {
             choose();
         break;
     case CMD_RESCAN:
-        if (!busy && db.n)
-            startAt(db.root);
+        refreshNow();
+        break;
+    case CMD_MARKS:
+        if (idle && pastCount) {
+            marks = !marks;
+            mapDirty = 1;
+            say(marks ? L"Showing changes in the tree and the map" : L"Changes are hidden in the tree and the map");
+            wantChange();
+        }
+        break;
+    case CMD_SINCE:
+        if (idle)
+            openSince(boxOf(KEY(K_CMD, CMD_SINCE)));
+        break;
+    case CMD_SINCE_PICK:
+        if (idle && arg < (U)pastCount) {
+            since = pasts[arg].born;
+            if (comparing())
+                wantChange();
+            else
+                setView(V_DIFF);
+        }
+        break;
+    case CMD_SAVED:
+        openSavedInfo();
+        break;
+    case CMD_KEEP_ON:
+    case CMD_KEEP_OFF:
+        chooseKeeping(cmd == CMD_KEEP_ON);
+        break;
+    case CMD_DELETE_SAVED:
+        askToDeleteSaved();
+        break;
+    case CMD_DELETE_ALL:
+        deleteAllSaved();
+        break;
+    case CMD_OPEN_SAVED:
+        if (!busy)
+            openSavedAt(arg);
         break;
     case CMD_STOP:
         if (busy && job.scan) {
             InterlockedExchange(&stop, 1);
             rescan = 0;
-        }
+        } else
+            stopRefresh();
         break;
     case CMD_UNITS:
         if (idle) {
@@ -323,10 +404,17 @@ static void activate(U key) {
         else { // Never run a file. Show it in Explorer.
             U id = db.ids[arg];
             if (FAILED(revealItems(&id, 1)))
-                say(L"This file is no longer there. Press F5 to rescan.");
+                say(L"This file is no longer there. Press F5 to refresh.");
         }
         break;
+    case K_CHANGE:
+        if (arg != trendAt || busy)
+            pickTrend(arg);
+        else if (!trendGone && arg < trendCount && trendId(arg) != ALL)
+            oneAction(EXPLORE_TREE, trendId(arg));
+        break;
     case K_TILE:
+        trendGone = 0;
         if (!busy && (int)arg < tileCount)
             jumpTo(tiles[arg].id);
         break;
@@ -405,7 +493,7 @@ static void tabTo(int back) {
         if (zones[i].tab && !zones[i].off && i >= popupZone) {
             SetFocus(app);
             focusKey = zones[i].key;
-            announce(KIND(focusKey) == K_LIST && !page ? KEY(K_ROW, cursor) : focusKey);
+            announce(focusKey == KEY(K_LIST, 0) ? KEY(K_ROW, cursor) : focusKey == KEY(K_LIST, 3) ? KEY(K_CHANGE, trendAt) : focusKey);
             redraw();
             return;
         }
@@ -523,7 +611,7 @@ static int pressKey(int vk, int mods, int repeat) {
         }
         return 0;
     }
-    if (ctrl && vk >= '1' && vk <= '3') {
+    if (ctrl && vk >= '1' && vk <= '4') {
         run(CMD_VIEW_TREE + vk - '1', 0);
         return 1;
     }
@@ -545,7 +633,7 @@ static int pressKey(int vk, int mods, int repeat) {
             setQuery(L"");
         else if (pickedCount > 1)
             run(CMD_CLEAR_PICKS, 0);
-        else if (view == V_MAP)
+        else if (view == V_MAP || view == V_DIFF)
             setView(V_TREE);
         return 1;
     }
@@ -611,6 +699,20 @@ static int pressKey(int vk, int mods, int repeat) {
             focusId = mapRoot;
             mapZoom(up);
             jumpTo(focusId);
+            return 1;
+        }
+    }
+    if (focusKey == KEY(K_LIST, 3) && trendCount) {
+        int to = trendAt, step = max(1, trendFit - 1);
+        if (vk == VK_RETURN) {
+            if (trendId(trendAt) != ALL)
+                oneAction(EXPLORE_TREE, trendId(trendAt));
+            return 1;
+        }
+        if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME || vk == VK_END) {
+            to += vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -step : vk == VK_NEXT ? step : 0;
+            to = vk == VK_HOME ? 0 : vk == VK_END ? (int)trendCount - 1 : max(0, min(to, (int)trendCount - 1));
+            pickTrend(to);
             return 1;
         }
     }
@@ -749,6 +851,15 @@ static void mouseDown(POINT p, int mods, int twice) {
             toggleFolder(id);
         break;
     }
+    case K_CHANGE:
+        focusKey = KEY(K_LIST, 3);
+        if (busy || ARG(key) >= trendCount)
+            break;
+        if (twice && trendId(ARG(key)) != ALL)
+            oneAction(EXPLORE_TREE, trendId(ARG(key)));
+        else
+            pickTrend(ARG(key));
+        break;
     case K_TILE:
         focusKey = KEY(K_MAP, 0);
         if (busy || (int)ARG(key) >= tileCount)
@@ -798,6 +909,12 @@ static void rightClick(POINT p) {
         if (!isPicked(db.ids[ARG(key)]))
             setCursor(ARG(key), REPLACE, 1);
         selectionMenu(p);
+    } else if (KIND(key) == K_CHANGE && ARG(key) < trendCount) {
+        SetFocus(app);
+        focusKey = KEY(K_LIST, 3);
+        menuAt = p;
+        menuWaits = trendId(ARG(key)) != ALL;
+        pickTrend(ARG(key));
     } else if (KIND(key) == K_TILE && (int)ARG(key) < tileCount) {
         // Select first. The menu opens once the tree has caught up.
         U id = tiles[ARG(key)].id;
@@ -846,6 +963,8 @@ static void wheel(POINT p, int delta) {
                 wheelAt = now(), mapZoom(step);
         } else if (delta < 0 && mapRoot && now() - wheelAt > 160)
             wheelAt = now(), mapZoom(parentId(mapRoot));
-    } else if (within(at.list, p))
+    } else if (within(at.list, p) && view == V_DIFF)
+        trendTop = max(0, min(trendTop + 3 * lines, (int)trendCount - trendFit)), redraw();
+    else if (within(at.list, p))
         scrollTo(scrollPos - delta / 120. * 3 * rowHeight(), 1);
 }

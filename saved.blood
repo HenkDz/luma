@@ -1,0 +1,128 @@
+/// Saved scans. Nothing in a file is trusted: every relation is checked here before the window sees it,
+/// and all folder totals are worked out again from the files.
+namespace lens
+
+/// Not a security hash. It finds damage, and the checks below stand on their own.
+@overflow(wrap)
+fn stir(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 11400714819323198485
+    v ^ (v >> 29)
+}
+@overflow(wrap)
+@export("lens_hash")
+pub fn digest(data: [u8], seed: u64) -> u64 {
+    let h = stir(seed,data.len())
+    let i = 0u64
+    while i+8 <= data.len() {
+        h = stir(h,std.bytes.load_u64_le(data,i))
+        i += 8
+    }
+    while i < data.len() {
+        h = stir(h,data[i].to_u64()+256)
+        i += 1
+    }
+    stir(h,h >> 32)
+}
+
+/// Turns name lengths into offsets. Returns false when they do not add up to the pool.
+@export("lens_offsets")
+pub fn offsets(sizes: [u16], mut off: [u32], used: u64) -> u32 {
+    let at = 0u64
+    off[0] = 0
+    for i in 0..sizes.len() {
+        let n = sizes[i].to_u64()
+        if n == 0 || n > 1024 || at+n > used { return 0 }
+        at += n
+        off[i+1] = at.to_u32()
+    }
+    if at == used { 1 } else { 0 }
+}
+
+// A name must stay one step of a path, or a crafted file could point an action somewhere else.
+fn plain_name(a: [u8]) -> bool {
+    if a.len() == 0 { return false }
+    for i in 0..a.len() {
+        if a[i] == 0 || a[i] == 47 || a[i] == 92 || a[i] == 58 { return false }
+    }
+    if a[0] == 46 && (a.len() == 1 || a.len() == 2 && a[1] == 46) { return false }
+    try { std.bytes.validate_utf8(a)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// 0 when the tree is sound. Otherwise a number for the first rule that failed.
+@export("lens_check")
+pub fn check_tree(par: [u32], off: [u32], pool: [u8], sizes: [u64], disk: [u64], whole: u32, mut deep: [u16]) -> u32 {
+    if par.len() == 0 || par[0] != 2147483648 { return 1 }
+    let bytes = 0u64
+    let space = 0u64
+    let most = 1152921504606846976u64 // 1 EiB. Sums stay far from overflow.
+    deep[0] = 0
+    for i in 1u64..par.len() {
+        let p = parent(par[i])
+        if p >= i || !folder(par[p]) { return 2 }
+        if deep[p] >= 16000 { return 3 }
+        deep[i] = deep[p]+1
+        if !plain_name(text_of(i,off,pool)) { return 4 }
+        if sizes[i] > most || disk[i] > most { return 5 }
+        if whole == 1 {
+            // A whole scan lists only what files hold. Folder totals are never stored.
+            if folder(par[i]) && (sizes[i] != 0 || disk[i] != 0) { return 6 }
+            bytes += sizes[i]
+            space += disk[i]
+            if bytes > most || space > most { return 5 }
+        }
+    }
+    0
+}
+
+/// Rebuilds the names of one file from its first name. `group` holds that entry plus 1, or 0.
+@export("lens_rings")
+pub fn rings(par: [u32], group: [u32], mut link: [u32]) -> u32 {
+    for i in 0u64..par.len() { link[i] = 0 }
+    for i in 0u64..par.len() {
+        if group[i] == 0 { continue }
+        let head = (group[i]-1).to_u64()
+        if folder(par[i]) || head > i || group[head] != group[i] || folder(par[head]) { return 0 }
+        if head == i { continue }
+        link[i] = if link[head] == 0 { group[i]-1 } else { link[head] }
+        link[head] = i.to_u32()
+    }
+    1
+}
+
+test "names from a saved file cannot leave their folder" {
+    assert plain_name(b"notes.txt") && plain_name(b"...") && plain_name(b".git")
+    assert !plain_name(b"")
+    let bad: Vec<[u8]> = [b".", b"..", b"a\\b", b"a/b", b"c:", b"x\0y", b"\xff\xfe", b"\xc1\x9c"]
+    for i in 0..bad.len() { assert !plain_name(bad[i]) }
+}
+test "damaged trees are refused" {
+    let off = [0u32,1u32,2u32,3u32]
+    let deep = [0u16;3]
+    let none = [0u64;3]
+    let good = [2147483648u32,2147483648u32,1u32]
+    assert check_tree(good,off,b"rab",none,none,1,mut deep) == 0 && deep[2] == 2
+    assert check_tree([0u32,0u32,0u32],off,b"rab",none,none,1,mut deep) == 1
+    assert check_tree([2147483648u32,2147483649u32,1u32],off,b"rab",none,none,1,mut deep) == 2 // its own parent
+    assert check_tree([2147483648u32,0u32,1u32],off,b"rab",none,none,1,mut deep) == 2 // inside a file
+    assert check_tree(good,off,b"ra/",none,none,1,mut deep) == 4
+    assert check_tree(good,off,b"rab",[0u64,0u64,18446744073709551615u64],none,1,mut deep) == 5
+    assert check_tree(good,off,b"rab",none,[0u64,5u64,0u64],1,mut deep) == 6
+    assert check_tree(good,off,b"rab",none,[0u64,5u64,0u64],0,mut deep) == 0
+}
+test "name lengths and link groups must fit" {
+    let off = [9u32;4]
+    assert offsets([1u16,2u16,3u16],mut off,6) == 1 && off[3] == 6
+    assert offsets([1u16,2u16,3u16],mut off,7) == 0 && offsets([1u16,0u16,3u16],mut off,4) == 0
+    assert offsets([1u16,2u16,3u16],mut off,5) == 0
+    let par = [2147483648u32,0u32,0u32,0u32]
+    let link = [0u32;4]
+    assert rings(par,[0u32,2u32,2u32,2u32],mut link) == 1
+    assert link[1] == 3 && link[3] == 2 && link[2] == 1
+    assert rings(par,[0u32,3u32,0u32,0u32],mut link) == 0 && rings(par,[1u32,0u32,0u32,0u32],mut link) == 0
+    assert rings(par,[0u32,0u32,2u32,0u32],mut link) == 0
+}
+test "one changed byte changes the digest" {
+    let a = digest(b"0123456789abcdef!",1)
+    assert a == digest(b"0123456789abcdef!",1) && a != digest(b"0123456789abcdeg!",1)
+    assert a != digest(b"0123456789abcdef",1) && a != digest(b"0123456789abcdef!",2)
+}

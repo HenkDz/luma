@@ -106,24 +106,32 @@ static int tileLit(const Tile *t) {
         return (U)litKind < kindCount && extKey(t->id, ext) && !strcmp(ext, kinds[litKind].ext);
     return db.kin && db.kin[t->id] == litFamily;
 }
+static int showsChange(void) { return change.ready && (marks || view == V_DIFF); }
 static void drawTile(const Tile *t) {
     Box b = t->box;
     float w = wide(b), h = tall(b), r = min(F(5), min(w, h) / 5);
     int lit = tileLit(t);
     Ink hue = db.kin ? familyInk[db.kin[t->id]] : familyInk[OTHER];
-    WCHAR name[1024], size[40];
+    WCHAR name[1024], size[44];
+    long long amount = 0;
+    int state = showsChange() && t->kind != REST ? changeOf(t->id, &amount) : SAME;
     if (t->kind == FRAME) {
         Ink back = contrast ? ink.night : blend(ink.panel, 0xff3a2f6c, .35f + .12f * (t->depth % 3));
+        if (state != SAME && !contrast)
+            back = blend(back, changeInk(state), .16f);
         gfxRound(b, r, back);
         gfxOutline(b, r, 1, contrast ? ink.line : blend(back, 0xff8d7fd0, .30f));
         displayName(t->id, name, len(name));
-        bytes(metric()[t->id], size);
+        if (state != SAME && state != UNREAD)
+            signedBytes(amount, size);
+        else
+            bytes(metric()[t->id], size);
         float sw = w > F(150) ? gfxWidth(size, -1, type.fine) + F(10) : 0;
         Ink c = lit || litFamily >= 0 || litKind >= 0 ? ink.text : ink.dim;
         text((Box){b.l + F(7), b.t + F(1), b.r - F(4) - sw, b.t + F(20)}, name, type.fineStrong, c, TEXT_LEFT);
         if (sw)
             text((Box){b.r - sw - F(4), b.t + F(1), b.r - F(7), b.t + F(20)}, size, type.fine,
-                 contrast ? c : blend(c, back, .3f), TEXT_RIGHT);
+                 contrast ? c : state != SAME ? changeInk(state) : blend(c, back, .3f), TEXT_RIGHT);
         return;
     }
     if (t->kind == REST) {
@@ -137,6 +145,11 @@ static void drawTile(const Tile *t) {
             text((Box){b.l + F(6), b.t, b.r - F(4), min(b.b, b.t + F(22))}, s, type.fine, ink.soft, TEXT_LEFT);
         }
         return;
+    }
+    if (showsChange()) { // Color says how it changed, strength says by how much of its size.
+        double whole = (double)max(size64(amount), db.disk[t->id]);
+        float strong = state == ADDED ? 1 : whole > 0 ? (float)min(1, .35 + size64(amount) / whole) : 0;
+        hue = state == SAME || state == UNREAD ? 0xff5b5380 : blend(0xff5b5380, changeInk(state), strong);
     }
     // Lit from above, like everything else under this sky.
     int large = h > F(26); // Small tiles stay flat, or a wall of photos turns into noise.
@@ -158,7 +171,10 @@ static void drawTile(const Tile *t) {
     float line = F(19), y = b.t + F(1), pad = F(6);
     text((Box){b.l + pad, y, b.r - F(3), y + line}, name, folder ? type.fineStrong : type.fine, c, TEXT_LEFT);
     if (h > F(44) && w > F(58)) {
-        bytes(metric()[t->id], size);
+        if (state != SAME && state != UNREAD)
+            signedBytes(amount, size);
+        else
+            bytes(metric()[t->id], size);
         text((Box){b.l + pad, y + line - F(3), b.r - F(3), y + 2 * line - F(3)}, size, type.fineStrong, c,
              TEXT_LEFT);
     }
@@ -169,7 +185,7 @@ static void buildMap(Box b) {
         if (!tiles)
             tiles = malloc(sizeof(Tile) * TILEMAX);
         tileCount = 0;
-        if (tiles && spans && db.n && w > 8 && h > 8)
+        if (tiles && db.spans && db.n && w > 8 && h > 8)
             layTiles(mapRoot, (Box){0, 0, (float)w, (float)h}, 0);
         mapDirty = 0;
         mapStale = 1;
