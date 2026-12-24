@@ -4,6 +4,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call: # The release workflow runs exactly these steps.
 
 permissions:
   contents: read
@@ -42,7 +43,55 @@ jobs:
         run: |
           clang --version
           ./build.ps1
-      - name: Live ranking, recycling, deletion and link refusal
-        run: ./test.ps1
-      - name: Window, hard links, saved scans and comparisons
-        run: ./verify.ps1
+      # The two groups use folders of their own, so they run side by side.
+      - name: All tests
+        run: |
+          $tests = 'test', 'verify' | ForEach-Object {
+            $p = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PWD/$_.ps1" -NoNewWindow -PassThru -RedirectStandardOutput "$_.out" -RedirectStandardError "$_.err"
+            [void]$p.Handle
+            @{ name = $_; process = $p }
+          }
+          $failed = foreach ($t in $tests) {
+            $t.process.WaitForExit()
+            Write-Host "== $($t.name).ps1, exit code $($t.process.ExitCode)"
+            Get-Content "$($t.name).out", "$($t.name).err" | Out-Host
+            if ($t.process.ExitCode -ne 0) { $t.name }
+          }
+          if ($failed) { throw "Failed: $failed" }
+      - name: Package
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          ./package.ps1 -Tag $env:TAG
+          # A wrong tag must stop it. Checked on every run, because the real case only comes up in a release.
+          $PSNativeCommandUseErrorActionPreference = $false
+          pwsh -NoProfile -File ./package.ps1 -Tag v0.0.1 *> $null
+          if ($LASTEXITCODE -eq 0) { throw 'A wrong tag was accepted' }
+          $global:LASTEXITCODE = 0
+          ./package.ps1 -Tag $env:TAG
+      - name: Start it on a Windows without developer tools
+        run: |
+          [void](New-Item -ItemType Directory bare)
+          Copy-Item dist/Luma.exe bare
+          Set-Content bare/start.ps1 @'
+          if (Test-Path C:\Windows\System32\vcruntime140.dll) { 'The Visual C++ runtime is installed here, so this proves nothing'; exit 90 }
+          function run($arguments) {
+            $p = Start-Process C:\bare\Luma.exe $arguments -PassThru
+            $null = $p.Handle
+            if (!$p.WaitForExit(120000)) { Write-Host "$arguments did not end"; exit 91 }
+            $p.ExitCode
+          }
+          $window = run '--million-ui'
+          $control = run '--check C:\bare\missing\folder'
+          "Window test: exit code $window. A test that must fail: exit code $control"
+          if ($window -ne 0 -or $control -eq 0 -or $control -lt 0) { exit 92 }
+          '@
+          docker run --rm -v "$PWD\bare:C:\bare" mcr.microsoft.com/windows/servercore:ltsc2025 powershell -NoProfile -ExecutionPolicy Bypass -File C:\bare\start.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
+          'OK Luma opened its window and found its way through a million items where no Visual C++ runtime is installed'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,31 @@
+# Push a tag such as v0.8.0 to publish. Everything is built and tested first, in the same way as for a pull request.
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/windows.yml
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --check --strict Luma.exe.sha256
+          gh release create "$TAG" Luma.exe Luma.exe.sha256 LICENSES.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "Luma ${TAG#v}" --notes-file notes.md

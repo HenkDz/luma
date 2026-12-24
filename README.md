@@ -1,6 +1,17 @@
-# Luma for Windows x64 - 0.7.0
+# Luma for Windows x64 - 0.8.0
 
-Portable local file search and disk usage. Start either EXE; there is no installer. LumaTree.exe opens on the folder tree and map, LumaFile.exe on the flat file list. Both contain everything, and starting one while the other is open switches the view of the open window.
+See what fills a disk, find files at once, see what changed, and clean up what can be made again. Luma is one portable program: no installer, no service, no network use.
+
+## Download
+Get **Luma.exe** from the [latest release](https://github.com/HenkDz/luma/releases/latest), put it anywhere and start it. To remove it, delete it, and `%LOCALAPPDATA%\Luma` if you let it keep scans.
+
+- **Windows.** 64-bit Intel or AMD. Tested on Windows 11 and Windows Server 2025. It should also run on Windows 10 from version 1703 on, which has every function Luma needs, but nobody has tested that yet. Nothing else has to be installed.
+- **Not code signed.** Windows SmartScreen may warn because it does not know the publisher. Choose More info, then Run anyway, if you trust the file. The checksum below shows that it is the file from the release page.
+- **Check the file.** Run this in PowerShell and compare the result with `Luma.exe.sha256` on the release page:
+
+```powershell
+(Get-FileHash .\Luma.exe -Algorithm SHA256).Hash
+```
 
 ![Cleanup: what may be worth removing, why, and how to get it back](docs/images/cleanup.png)
 
@@ -126,28 +137,29 @@ When several items are selected, the footer shows how many and their real total,
 ## Display and accessibility
 The window follows the scaling of each monitor and works from 820 x 535 logical pixels. Animations are short, never block input, and are off when Windows animations are off. Windows high contrast colors are used when that mode is on. Every control has a name, role and state for screen readers through one accessibility tree, and visible focus on the keyboard.
 
-`--tree` opens on the tree. For checks without changing Windows settings, `--scale 200` sets a scale in percent, `--contrast` uses the high contrast drawing with the current system colors, and `--still` turns motion off.
+Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `Luma.exe C:\Some\folder` scans that folder at once; both can be combined. When a Luma window is already open, starting Luma again brings it to the front, and with `--list` it changes to the list. For checks without changing Windows settings, `--scale 200` sets a scale in percent, `--contrast` uses the high contrast drawing with the current system colors, and `--still` turns motion off.
 
 ## Scope and limits
 - Uses standard Windows directory APIs. No admin rights, raw disk access, background service, telemetry, network use or live monitoring. Large, remote and cold drives can take much longer than the benchmark. Stop waits for an outstanding Windows call.
 - Allocation comes from Windows directory metadata. For sparse and compressed files the scanner also asks for the compressed size. If that fails it keeps the metadata value and counts an error. File contents are not read, with one exception: Cleanup reads the first 43 bytes of a file called `CACHEDIR.TAG`, because only its signature makes it one.
 - Hard links are found with file identities from the folder listing, so no file is opened for it. On NTFS this costs no measurable time. File systems that give no identity count each name on its own. Cloud placeholders, junctions and other reparse points are skipped.
 - The index holds up to 64 million entries and just under 4 GiB of names. It uses about 37 bytes per item plus the name: 5 bytes more than 0.5.1, for the date and kind. The live tree adds 40 bytes per folder during a scan. A refresh keeps the old index until the new one is complete, so it briefly needs about twice the memory. The window adds roughly one copy of its own pixels, about 5 MiB at 1440 x 900 and more on larger or high-DPI windows.
-- Local unsigned Windows x64 builds. DLLs are loaded from System32 only. The utilities are independent of WizFile and WizTree.
+- The program is not code signed. It loads DLLs from System32 only and needs none that Windows does not have. Luma is independent of WizFile and WizTree.
 
 ## Implementation
-Blood 0.0.22 implements the folder traversal, aggregation, search terms, matching, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`) comparisons (`change.blood`) and the cleanup rules (`clean.blood`). C owns the window, Win32 enumeration, memory and shell actions. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
+Blood 0.0.22 implements the folder traversal, aggregation, search terms, matching, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`), comparisons (`change.blood`) and the cleanup rules (`clean.blood`). C owns the window, Win32 enumeration, memory and shell actions. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
 
 ## Building and checking
 Use PowerShell 7, Blood 0.0.22 Windows x64, Clang 21, Visual Studio C++ tools with the Windows SDK, and Python 3, with blood, clang, clang++, lld-link and python on PATH.
 
-- `./build.ps1` checks, tests and builds the three EXE files.
+- `./build.ps1` checks, tests and builds `Luma.exe`, and `LumaBench.exe`, the same code as a console program for tests and benchmarks. `inspect_exe.py` then checks the version details, the DLLs it needs, and that no path or name of the building PC is inside.
+- `./package.ps1` puts the release files into `dist`: the program, its SHA-256, the licences and the release notes.
 - `./verify.ps1` creates 10,000 files in a new temporary folder and leaves them there. It runs the benchmark, the window self-test, the million-entry test, and the tests for hard links, saved scans, comparisons and cleanup. Those cut, change and forge thousands of save files. The self-test drives the real window: search, selection, map, dialogs, 135 combinations of view, size and scale without overlapping controls, and a name for every control.
 - `./test.ps1` checks live ranking, and real recycling, permanent deletion and link refusal on files it creates.
 - `LumaBench.exe --bench 1000000` runs the synthetic benchmark. Give a folder instead of the number for a real scan. Query times are medians of 11 warm runs without sorting or drawing.
 - `--data <folder>` stores saved scans and settings in another folder, for trying things out. `--check <empty folder>` and `--renew <empty folder>` run two of the test groups on their own. `--clean <empty folder>` and `--sweep <empty folder>` do the same for Cleanup, the second in a real window. They move small files they made to the Recycle Bin, and need a folder outside AppData, where Cleanup suggests no projects. `--suggest <folder>` only reads, and prints what Cleanup would suggest.
 
-The same steps run on GitHub for every pull request (`.github/workflows/windows.yml`).
+The same steps run on GitHub for every pull request (`.github/workflows/windows.yml`), which also starts Luma on a Windows without developer tools. To release, set the version in `package.blood` and the first line of this file, add `docs/releases/v<version>.md`, merge, and push the tag `v<version>`. `.github/workflows/release.yml` then builds and tests again, stops if the tag and the version differ, and publishes only when everything passed.
 
 ### Measurements
 One PC, warm cache, 0.6.0 against 0.7.0.
@@ -170,3 +182,6 @@ Cleanup against 0.7.0 on the same PC. It works on the finished index and adds no
 | The same, peak working set | 80.0 to 80.8 MiB | 80.1 MiB, 82.4 MiB once Cleanup was opened |
 | Find suggestions in 1 million items (made-up, no matches), draw the view | - | 8 to 36 ms, 3 to 10 ms, depending on what else the PC does |
 | Find suggestions on real drives of 10 and 12 million items | - | 0.17, 0.19 s |
+
+## Licence
+MIT, see [LICENSE](LICENSE). Notices for the work of others are in [THIRD_PARTY.md](THIRD_PARTY.md) and come with every release as `LICENSES.txt`.

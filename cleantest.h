@@ -516,7 +516,7 @@ static void checkSweep(void) {
     dropClean(&clean);
 }
 
-// The whole flow in a window: LumaTree --sweep <empty folder>. One phase per finished job.
+// The whole flow in a window: LumaBench --sweep <empty folder>. One phase per finished job.
 static int sweepPhase;
 static void sweepTestStart(const WCHAR *folder) {
     DWORD n = GetFullPathNameW(folder, len(bed), bed, NULL);
