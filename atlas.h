@@ -134,6 +134,11 @@ static void drawTile(const Tile *t) {
             signedBytes(amount, size);
         else
             bytes(metric()[t->id], size);
+        if (sug && sug->ticked && sug->id == t->id) { // What is ticked has a frame and a check of its own.
+            gfxOutline(b, r, F(1.5f), contrast ? ink.text : ink.ember);
+            glyph(b.r - F(11), b.t + F(11), L"\xe73e", type.iconSmall, contrast ? ink.text : ink.ember);
+            b.r -= F(18);
+        }
         float sw = w > F(150) ? gfxWidth(size, -1, type.fine) + F(10) : 0;
         Ink c = lit || litFamily >= 0 || litKind >= 0 ? ink.text : ink.dim;
         text((Box){b.l + F(7), b.t + F(1), b.r - F(4) - sw, b.t + F(20)}, name, type.fineStrong, c, TEXT_LEFT);
@@ -155,7 +160,7 @@ static void drawTile(const Tile *t) {
         return;
     }
     if (showsClean())
-        hue = sug ? cleanInk(sug) : 0xff5b5380;
+        hue = sug ? cleanInk(sug) : cleanWays && bit(cleanWays, t->id) ? 0xff6d7f95 : 0xff5b5380; // Between the two: something inside.
     else if (showsChange()) { // Color says how it changed, strength says by how much of its size.
         double whole = (double)max(size64(amount), db.disk[t->id]);
         float strong = state == ADDED ? 1 : whole > 0 ? (float)min(1, .35 + size64(amount) / whole) : 0;
@@ -173,15 +178,15 @@ static void drawTile(const Tile *t) {
         if (h > F(12) && w > F(12) && lit)
             gfxFill((Box){b.l + r, b.t, b.r - r, b.t + 1}, blend(top, 0xffffffff, .35f));
     }
-    if (sug && sug->ticked && w > F(22) && h > F(22)) { // What is ticked carries a check in the corner.
+    if (sug && sug->ticked && sug->id == t->id && w > F(22) && h > F(22)) {
         gfxRound((Box){b.r - F(20), b.b - F(20), b.r - F(4), b.b - F(4)}, F(4), contrast ? ink.night : 0xff120c22);
-        glyph(b.r - F(12), b.b - F(12), L"\xe73e", type.iconSmall, ink.sun);
+        glyph(b.r - F(12), b.b - F(12), L"\xe73e", type.iconSmall, ink.ember);
     }
     if (w < F(50) || h < F(20))
         return;
     displayName(t->id, name, len(name));
     // Dark text on the bright end keeps at least 4.5 to 1 on every family color.
-    Ink c = contrast ? ink.text : lit ? 0xff120c22 : ink.dim;
+    Ink c = contrast ? ink.text : !lit ? ink.dim : hue == 0xff5b5380 ? ink.text : 0xff120c22;
     float line = F(19), y = b.t + F(1), pad = F(6);
     text((Box){b.l + pad, y, b.r - F(3), y + line}, name, folder ? type.fineStrong : type.fine, c, TEXT_LEFT);
     if (h > F(44) && w > F(58)) {

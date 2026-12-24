@@ -442,6 +442,8 @@ static void drawTip(Box win) {
         int sug = showsClean() ? findOf(id) : -1;
         if (sug >= 0)
             labelOf(clean.find + sug, line[n++], 120);
+        else if (showsClean() && cleanWays && bit(cleanWays, id))
+            wcscpy(line[n++], L"Holds cleanup suggestions");
         dateText(db.when[id], a, 40);
         ageText(db.when[id], b);
         swprintf(line[n++], 120, *a ? L"Changed %ls,  %ls" : L"No date known", b, a);

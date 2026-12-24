@@ -527,7 +527,13 @@ static void selectionMenu(POINT pt) {
         addLine();
         if (can)
             addItem(had == can ? CMD_UNTICK_THESE : CMD_TICK_THESE, 0, L"\xe74c", had == can ? L"Remove from cleanup" : L"Add to cleanup", view == V_CLEAN ? L"Space" : NULL);
-        else if (n == 1)
+        else if (aroundPick() >= 0) {
+            const Find *f = clean.find + aroundPick();
+            WCHAR name[60], line[90];
+            displayName(f->id, name, len(name));
+            swprintf(line, len(line), f->ticked ? L"Remove %ls from cleanup" : L"Add %ls to cleanup", name);
+            addItem(f->ticked ? CMD_UNTICK_THESE : CMD_TICK_THESE, 0, L"\xe74c", line, NULL);
+        } else if (n == 1)
             addItem(CMD_WHY_NOT, 0, L"\xe946", L"Why is this not in Cleanup?", NULL);
     }
     if (view == V_CLEAN) // Only the review removes anything here.

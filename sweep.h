@@ -13,7 +13,7 @@ typedef struct {
     short known;
     BYTE rule, state;
     float tall; // Of its row in the review, unscaled.
-    WCHAR reason[150];
+    WCHAR label[150], reason[150];
 } Toss;
 enum { S_NONE, S_REVIEW, S_RUNS, S_DONE };
 static struct {
@@ -325,7 +325,7 @@ static void tossOne(Toss *t) {
         why = L"This location now leads to another disk or folder";
     else if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND))
         why = L"It is already gone";
-    else if (!cleanBed && protectedPath(path))
+    else if (protectedPath(path))
         why = L"This is a protected folder";
     else if ((why = binRefuses(t)) != NULL)
         ;
@@ -418,9 +418,12 @@ static const WCHAR *prepareSweep(void) {
             if (!f->ticked)
                 continue;
             U at_ = k;
+            WCHAR label[200];
             Toss *t = sweep.item + k++;
             Digest d = {0};
             *t = (Toss){.path = s.target[at_].path, .id = f->id, .disk = f->disk, .size = db.size[f->id], .is = s.target[at_], .known = f->known, .rule = f->rule};
+            labelOf(f, label, len(label));
+            swprintf(t->label, len(t->label), L"%.60ls. %.80ls", whatIs(f), label);
             if (t->is.folder)
                 digestIndex(f->id, 0, &d);
             t->digest = d.sum;
@@ -609,8 +612,7 @@ static void drawSweep(Box win) {
         gfxWrap(tossPath(t), -1, (Box){r.l + F(44), r.t + F(7), r.l + F(44) + column_, 0}, type.body, ink.text, 1);
         bytes(t->disk, size);
         text((Box){r.r - F(100), r.t + F(5), r.r - F(16), r.t + F(26)}, size, type.strong, ink.text, TEXT_RIGHT);
-        const WCHAR *what = t->known >= 0 ? knowns[t->known].what : rules[t->rule].what;
-        const WCHAR *line = runs ? L"Checking and moving..." : t->state == T_MOVED && !*t->reason ? L"Moved to the Recycle Bin" : t->state ? t->reason : what;
+        const WCHAR *line = runs ? L"Checking and moving..." : t->state == T_MOVED && !*t->reason ? L"Moved to the Recycle Bin" : t->state ? t->reason : t->label;
         WCHAR both[260];
         if (t->state == T_SKIPPED || t->state == T_FAILED)
             swprintf(both, len(both), t->state == T_SKIPPED ? L"Skipped. %ls" : L"Failed. %ls", line), line = both;

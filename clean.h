@@ -25,7 +25,7 @@ static const struct {
 } groups[GROUPS] = {{L"Build output", L"\xe943"}, {L"Dependency folders", L"\xe8f1"}, {L"Package caches", L"\xe7b8"},
                     {L"Downloaded AI models", L"\xe945"}, {L"Browser caches", L"\xe774"}, {L"App caches", L"\xe71d"},
                     {L"Shader and thumbnail caches", L"\xe790"}, {L"Temporary files", L"\xe823"}, {L"Crash reports", L"\xe7ba"},
-                    {L"Old installers in Downloads", L"\xe896"}, {L"Managed by Windows", L"\xe782"}};
+                    {L"Old installers in Downloads", L"\xe896"}, {L"Managed by Windows", L"\xe770"}};
 typedef struct {
     int group, safe;
     const WCHAR *what, *why, *how, *beside, *inside; // beside and inside: a name that must still be there.
@@ -203,7 +203,7 @@ typedef struct {
 } Clean;
 static Clean clean, nextClean; // The worker fills nextClean. The window swaps it in when idle.
 static Q cleanLeast = 1 << 20;
-static WCHAR *cleanBed; // The self-test puts every known folder below this one.
+static WCHAR *cleanBed; // Stands in for the drive with the profile, for tests. Real system folders stay protected.
 
 static void dropClean(Clean *c) {
     free(c->find);
@@ -545,7 +545,7 @@ static void findClean(Clean *c) {
         }
         if (!f.disk && (db.par[i] & DIR) && !db.files[i]) // An empty folder frees nothing.
             continue;
-        if (f.rule < R_MANAGED && (!full(i, path) || (!cleanBed && protectedPath(path)) || (f.rule == R_TAG && !signedTag(path)))) {
+        if (f.rule < R_MANAGED && (!full(i, path) || protectedPath(path) || (f.rule == R_TAG && !signedTag(path)))) {
             c->state[i] = ZONE_SHUT;
             continue;
         }

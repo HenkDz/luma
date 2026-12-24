@@ -45,6 +45,7 @@ static Ink cleanInk(const Find *f);
 static const WCHAR *briefLabel(const Find *f);
 static const WCHAR *spokenLabel(const Find *f);
 static void loseClean(void);
+static BYTE *cleanWays; // Folders that hold a suggestion somewhere below them.
 
 static float rowHeight(void) { return (float)D(30); }
 static double scrollLimit(void) {
@@ -185,6 +186,8 @@ static U pickedIds(U *out, U cap) {
     for (U i = 0; i < db.hits && n < cap; i++)
         if (isPicked(db.ids[i]))
             out[n++] = db.ids[i];
+    if (!n && pickedCount == 1 && cap && view == V_CLEAN && isPicked(focusId)) // The tree has not caught up with this one.
+        out[n++] = focusId;
     return n;
 }
 static void toggleFolder(U id) {

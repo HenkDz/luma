@@ -2,19 +2,22 @@
 
 Portable local file search and disk usage. Start either EXE; there is no installer. LumaTree.exe opens on the folder tree and map, LumaFile.exe on the flat file list. Both contain everything, and starting one while the other is open switches the view of the open window.
 
+![Cleanup: what may be worth removing, why, and how to get it back](docs/images/cleanup.png)
+
 ![What changed since last week, as a list and on the map](docs/images/changes.png)
 
 ![Folder tree and map](docs/images/tree.png)
 
 On the first launch choose a drive and press Scan drive, or choose Browse folder for a quicker look. Nothing is scanned until you ask, and nothing is saved until you agree. After that Luma opens your last saved scan at once and refreshes it in the background. A folder given on the command line is scanned at once.
 
-## Four views
+## Five views
 | View | Shows | Key |
 | --- | --- | --- |
 | Tree | Folder tree, map and file types side by side. Drag the divider between them. | Ctrl+1 |
 | Map | The map across the whole window. | Ctrl+2 or F11 |
 | List | Every result in one ranking, with its kind, date and folder, next to the type chart. | Ctrl+3 |
 | Changes | What grew, shrank, appeared or went away since an earlier scan, largest first, next to the map. | Ctrl+4 |
+| Cleanup | What may be worth removing, by category, with the reason and how to get it back. | Ctrl+5 |
 
 Selection, search and focus carry over between views. The sun marks the current item in the tree and on the map at the same time.
 
@@ -25,6 +28,28 @@ Selection, search and focus carry over between views. The sun marks the current 
 **Types.** Hover over a type to find it on the map. Click a type or a kind to filter by it. The chart covers the whole scan.
 
 **Changes.** The headline names the largest change, such as "Downloads is up 19.5 GiB since 17 Dec". Below it is every change Luma can tell, with the old and new size. A folder is listed as a whole when most of it changed, otherwise the items inside it are. The map colors what changed and dims the rest. The button at the top left picks the earlier scan; without a choice Luma compares with the newest one that is at least an hour old, or else the newest. The same marks can be switched on in the tree and the full map. Changes are always measured in space on disk. A scan that was stopped early is never compared or saved. Folders that only one of the two scans could read are left out and counted in the headline.
+
+## Cleanup
+Cleanup looks through the finished scan for things that programs can make again or that were left behind. It lists them by category, largest first. Nothing is ticked at the start. Each suggestion shows what it is, why it is listed, its size on disk, when it last changed, and one of two labels: **can be recreated**, with the way to do it such as `npm install`, or **needs a closer look**. When Luma is not sure, it says the second.
+
+| Category | Examples | What Luma looks for |
+| --- | --- | --- |
+| Dependency folders | `node_modules`, `.venv`, Composer `vendor`, `.terraform` | The project file beside it, or the marker file inside. Without a lock file, a Git checkout, or with documents inside: closer look |
+| Build output | `target`, `build`, `obj`, `bin`, `.next`, `.gradle`, `__pycache__`, Unity `Library` | `Cargo.toml`, `pom.xml`, a Gradle, .NET or CMake file, and so on, plus built files inside |
+| Package caches | npm, Cargo, pip, NuGet, Maven, Gradle | The known location in your profile, or the one a setting of the tool names |
+| Downloaded AI models | Hugging Face, Ollama and others | The known location. One line per Hugging Face model |
+| Browser caches | Chrome, Edge, Firefox and others | Only the cache folder inside a profile |
+| App, shader and thumbnail caches | Caches of desktop apps, DirectX, NVIDIA, AMD, Explorer | The known location, or a signed `CACHEDIR.TAG` |
+| Temporary files, crash reports, old installers | Items in Temp, crash dumps, installers directly in Downloads | Temp items without a change for a week, installers for 90 days |
+| Managed by Windows | Previous Windows version, Windows Update files, component store | Shown only. A button opens the matching page of Windows Settings |
+
+A name alone is never enough. Browser profiles, cookies, saved logins, documents, photos, source code, Git data, virtual machines and databases are not suggested, and neither are folders that hold them, except where a project's own packages or build output contain such files. Suggestions under 1 MiB are counted but not listed.
+
+While Cleanup is open, and afterwards until you switch the marks off, the tree and the map show the suggestions too. The right-click menu adds an item to the selection, takes it out, or says why it is not suggested.
+
+**Review and move.** Review lists every full path and the space that is really freed; space shared with files that stay counts as 0. Cleanup only uses the Recycle Bin, so the space comes back when you empty it. Just before each move Luma checks again that the item is the same real file or folder, is no link and lies behind none, still fits its rule, and that every name, size and date in it is as it was in the scan. Whatever does not pass, is in use, or is too large for the Recycle Bin stays where it is. At the end each item says moved, skipped or failed, and why. Stop keeps the rest. A saved or unfinished scan can be browsed, but nothing can be moved until a complete scan confirms it.
+
+The check compares sizes and dates to the minute, not file contents. A change that keeps the size and falls in the same minute as the old date is not noticed.
 
 ## Search
 Type a name, or use the Kind, Size and Changed filters. They write real search terms into the box, so you can combine and edit them. Suggestions appear while you type. Recent searches are kept in memory until you close Luma and are never saved. Matching text is highlighted.
@@ -64,7 +89,8 @@ Ctrl+K opens the command palette. It runs every view, filter and tool by name, e
 | Menu key or Shift+F10 | Actions for the selection |
 | F5 | Refresh. The current results stay usable meanwhile |
 | Esc | Close a menu, clear the search, or stop a scan. A first scan keeps what was read, a refresh keeps the earlier results |
-| Delete, Shift+Delete | Recycle, delete permanently. Both ask first |
+| Space, Enter, Left, Right in Cleanup | Tick an item or a category, show it in the tree or open Windows Settings, fold a category |
+| Delete, Shift+Delete | Recycle, delete permanently. Both ask first. Neither works in Cleanup, which has its own review |
 
 ## Reading a scan
 The sun rises with the share of discovered folders that have been read. The bar can move back as new folders appear and does not predict the time left. Up to six workers read folders at once. The live tree ranks each level as totals change. Click On disk to reverse it. Queued means work is waiting inside that branch, Reading means it is active, Done means everything below it is finished, and Partial marks read errors. Afterwards the button at the bottom right shows whether the scan is complete, and explains skipped links, unreadable places or an early stop.
@@ -104,22 +130,22 @@ The window follows the scaling of each monitor and works from 820 x 535 logical 
 
 ## Scope and limits
 - Uses standard Windows directory APIs. No admin rights, raw disk access, background service, telemetry, network use or live monitoring. Large, remote and cold drives can take much longer than the benchmark. Stop waits for an outstanding Windows call.
-- Allocation comes from Windows directory metadata. For sparse and compressed files the scanner also asks for the compressed size. If that fails it keeps the metadata value and counts an error. File contents are never read.
+- Allocation comes from Windows directory metadata. For sparse and compressed files the scanner also asks for the compressed size. If that fails it keeps the metadata value and counts an error. File contents are not read, with one exception: Cleanup reads the first 43 bytes of a file called `CACHEDIR.TAG`, because only its signature makes it one.
 - Hard links are found with file identities from the folder listing, so no file is opened for it. On NTFS this costs no measurable time. File systems that give no identity count each name on its own. Cloud placeholders, junctions and other reparse points are skipped.
 - The index holds up to 64 million entries and just under 4 GiB of names. It uses about 37 bytes per item plus the name: 5 bytes more than 0.5.1, for the date and kind. The live tree adds 40 bytes per folder during a scan. A refresh keeps the old index until the new one is complete, so it briefly needs about twice the memory. The window adds roughly one copy of its own pixels, about 5 MiB at 1440 x 900 and more on larger or high-DPI windows.
 - Local unsigned Windows x64 builds. DLLs are loaded from System32 only. The utilities are independent of WizFile and WizTree.
 
 ## Implementation
-Blood 0.0.22 implements the folder traversal, aggregation, search terms, matching, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`) and comparisons (`change.blood`). C owns the window, Win32 enumeration, memory and shell actions. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
+Blood 0.0.22 implements the folder traversal, aggregation, search terms, matching, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`) comparisons (`change.blood`) and the cleanup rules (`clean.blood`). C owns the window, Win32 enumeration, memory and shell actions. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
 
 ## Building and checking
 Use PowerShell 7, Blood 0.0.22 Windows x64, Clang 21, Visual Studio C++ tools with the Windows SDK, and Python 3, with blood, clang, clang++, lld-link and python on PATH.
 
 - `./build.ps1` checks, tests and builds the three EXE files.
-- `./verify.ps1` creates 10,000 files in a new temporary folder and leaves them there. It runs the benchmark, the window self-test, the million-entry test, and the tests for hard links, saved scans and comparisons. Those cut, change and forge thousands of save files. The self-test drives the real window: search, selection, map, dialogs, 108 combinations of view, size and scale without overlapping controls, and a name for every control.
+- `./verify.ps1` creates 10,000 files in a new temporary folder and leaves them there. It runs the benchmark, the window self-test, the million-entry test, and the tests for hard links, saved scans, comparisons and cleanup. Those cut, change and forge thousands of save files. The self-test drives the real window: search, selection, map, dialogs, 135 combinations of view, size and scale without overlapping controls, and a name for every control.
 - `./test.ps1` checks live ranking, and real recycling, permanent deletion and link refusal on files it creates.
 - `LumaBench.exe --bench 1000000` runs the synthetic benchmark. Give a folder instead of the number for a real scan. Query times are medians of 11 warm runs without sorting or drawing.
-- `--data <folder>` stores saved scans and settings in another folder, for trying things out. `--check <empty folder>` and `--renew <empty folder>` run the two new test groups on their own.
+- `--data <folder>` stores saved scans and settings in another folder, for trying things out. `--check <empty folder>` and `--renew <empty folder>` run two of the test groups on their own. `--clean <empty folder>` and `--sweep <empty folder>` do the same for Cleanup, the second in a real window. They move small files they made to the Recycle Bin, and need a folder outside AppData, where Cleanup suggests no projects. `--suggest <folder>` only reads, and prints what Cleanup would suggest.
 
 The same steps run on GitHub for every pull request (`.github/workflows/windows.yml`).
 
@@ -134,3 +160,13 @@ One PC, warm cache, 0.6.0 against 0.7.0.
 | Scan of a system drive, 8.9 million items | 17.4 s | 17.4 s |
 | Save, open, compare 1 million items | - | 78, 51, 19 ms |
 | Reopen the 8.9 million item drive | 17.4 s | 1.2 s, then a refresh |
+
+Cleanup against 0.7.0 on the same PC. It works on the finished index and adds nothing to the scan.
+
+| | 0.7.0 | With Cleanup |
+| --- | --- | --- |
+| Scan of a Windows folder, about 314,000 items, median of 3 | 1.7 s | 1.7 s |
+| Window with 1 million items, private memory | 69.1 MiB | 69.2 MiB, 69.8 MiB once Cleanup was opened |
+| The same, peak working set | 80.0 to 80.8 MiB | 80.1 MiB, 82.4 MiB once Cleanup was opened |
+| Find suggestions in 1 million items (made-up, no matches), draw the view | - | 8 to 36 ms, 3 to 10 ms, depending on what else the PC does |
+| Find suggestions on real drives of 10 and 12 million items | - | 0.17, 0.19 s |

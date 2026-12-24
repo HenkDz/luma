@@ -165,6 +165,17 @@ static void millionSmoke(void) {
         GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&info, sizeof info);
         printf("window private=%.2f MiB peak working=%.2f MiB, search %.2f ms\n", info.PrivateUsage / 1048576.,
                info.PeakWorkingSetSize / 1048576., queryMs);
+        double t = now();
+        view = V_CLEAN;
+        tree = 1;
+        check(cleanNow(), 47);
+        double looked = now() - t;
+        layout();
+        t = now();
+        drawNow();
+        GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&info, sizeof info);
+        printf("cleanup: found in %.2f ms, drawn with the map in %.2f ms, private=%.2f MiB peak working=%.2f MiB\n", looked, now() - t,
+               info.PrivateUsage / 1048576., info.PeakWorkingSetSize / 1048576.);
         PostQuitMessage(0);
     }
 }

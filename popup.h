@@ -220,12 +220,13 @@ static void fillPalette(void) {
     pop.count = pop.top = 0;
 #define OFFER(cmd, arg, icon, label, hint) offer(scores, q, cmd, arg, icon, label, hint)
     int results = db.n && !page, one = pickedCount == 1, some = pickedCount > 0;
+    if (results || page == 1)
+        OFFER(CMD_VIEW_CLEAN, 0, L"\xe74c", L"Clean up: caches, build output and leftovers", L"Ctrl+5");
     if (results) {
         OFFER(CMD_VIEW_TREE, 0, L"\xe8b7", L"Go to Tree", L"Ctrl+1");
         OFFER(CMD_VIEW_MAP, 0, L"\xe740", L"Go to full Map", L"Ctrl+2");
         OFFER(CMD_VIEW_LIST, 0, L"\xe8fd", L"Go to List", L"Ctrl+3");
         OFFER(CMD_VIEW_DIFF, 0, L"\xe81c", L"What changed", L"Ctrl+4");
-        OFFER(CMD_VIEW_CLEAN, 0, L"\xe74c", L"Clean up: caches, build output and leftovers", L"Ctrl+5");
         OFFER(CMD_CLEAN_MARKS, 0, L"\xe74c", cleanMarks ? L"Hide cleanup marks in tree and map" : L"Show cleanup marks in tree and map", NULL);
         if (ticks.count)
             OFFER(CMD_REVIEW, 0, L"\xe74d", L"Review what is ticked for cleanup...", NULL);

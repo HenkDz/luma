@@ -570,6 +570,10 @@ static void sweepSmoke(void) {
         MUST(tidyAt == 0 && tidy[0].kind == AT_HEAD);
         pressKey(VK_DOWN, 0, 0);
         MUST(tidy[tidyAt].kind == AT_ITEM && focusId == clean.find[tidy[tidyAt].find].id && !ticks.count);
+        pickTidy(tidyRow(L"Windows.old"));
+        U one = 0; // The tree is behind now, but the actions still reach what is chosen here.
+        MUST(pickedCount == 1 && pickedIds(&one, 1) == 1 && one == entry(L"Windows.old"));
+        pickTidy(1);
         pressKey(VK_SPACE, 0, 0);
         MUST(ticks.count == 1);
         pressKey(VK_SPACE, 0, 0);
@@ -602,7 +606,7 @@ static void sweepSmoke(void) {
         speak(findZone(KEY(K_CLEAN, 1)), s, CAP);
         MUST(wcsstr(s, L"npm install") && wcsstr(s, L"Ticked"));
         // The menu offers the same, and never a delete.
-        pickOnly(entry(L"Del\\app-8\\node_modules"));
+        pickOnly(focusId = entry(L"Del\\app-8\\node_modules"));
         selectionMenu((POINT){300, 300});
         int add = 0;
         for (int i = 0; i < pop.count; i++) {
@@ -613,7 +617,12 @@ static void sweepSmoke(void) {
         cancelPopup();
         run(CMD_TICK_THESE, 0);
         MUST(ticks.count == 9);
-        pickOnly(entry(L"Mine"));
+        pickOnly(focusId = entry(L"Del\\app-8\\node_modules\\a\\x.js")); // A file inside stands for its folder.
+        run(CMD_UNTICK_THESE, 0);
+        MUST(ticks.count == 8 && bit(cleanWays, entry(L"Del")) && !bit(cleanWays, entry(L"Mine")));
+        run(CMD_TICK_THESE, 0);
+        MUST(ticks.count == 9);
+        pickOnly(focusId = entry(L"Mine"));
         run(CMD_WHY_NOT, 0);
         MUST(pop.kind == P_NOTICE);
         showAll();

@@ -30,7 +30,7 @@ static int removable(const Find *f) { return f->rule < R_MANAGED; }
 static Ink cleanInk(const Find *f) {
     return contrast ? ink.text : !removable(f) ? 0xff8f9be8 : f->safe ? 0xff7fd6a4 : ink.sun;
 }
-static const WCHAR *cleanIcon(const Find *f) { return !removable(f) ? L"\xe782" : f->safe ? L"\xe72c" : L"\xe7b3"; }
+static const WCHAR *cleanIcon(const Find *f) { return !removable(f) ? L"\xe770" : f->safe ? L"\xe72c" : L"\xe7b3"; }
 static const WCHAR *briefLabel(const Find *f) { return !removable(f) ? L"Windows" : f->safe ? L"Recreatable" : L"Look closer"; }
 static const WCHAR *spokenLabel(const Find *f) { return !removable(f) ? L"managed by Windows" : f->safe ? L"can be recreated" : L"needs a closer look"; }
 // Why nothing can be removed right now, or NULL.
@@ -189,6 +189,8 @@ static void loseClean(void) {
         heldTickCount = n;
     }
     dropClean(&clean);
+    free(cleanWays);
+    cleanWays = NULL;
     free(tidy);
     tidy = NULL;
     tidyCount = 0;
@@ -209,6 +211,15 @@ static void takeClean(Clean *c) {
     clean = *c;
     ZeroMemory(c, sizeof *c);
     cleanTried = !clean.ready;
+    free(cleanWays);
+    cleanWays = clean.ready ? calloc((db.n + 7) / 8, 1) : NULL;
+    for (U i = 0; cleanWays && i < clean.n; i++)
+        for (U up = clean.find[i].id; up;) {
+            up = parentId(up);
+            if (bit(cleanWays, up))
+                break;
+            mark(cleanWays, up);
+        }
     for (U i = 0; i < clean.n && heldTickCount; i++) {
         Q key = pathKey(&db, clean.find[i].id);
         for (U k = 0; k < heldTickCount && removable(clean.find + i); k++)
@@ -231,8 +242,17 @@ static int cleanNow(void) {
     }
     return clean.ready;
 }
+// The suggestion around one picked item, or -1. Somebody who clicks a file in the map often means its folder.
+static int aroundPick(void) {
+    U id = 0;
+    int k = pickedCount == 1 && pickedIds(&id, 1) ? findOf(id) : -1;
+    return k >= 0 && clean.find[k].id != id && removable(clean.find + k) ? k : -1;
+}
 static void tickPicked(int on_) {
     U n = 0;
+    int around = aroundPick();
+    if (around >= 0)
+        clean.find[around].ticked = (BYTE)on_, n++;
     for (U i = 0; i < clean.n; i++)
         if (isPicked(clean.find[i].id) && removable(clean.find + i))
             clean.find[i].ticked = (BYTE)on_, n++;
@@ -264,13 +284,18 @@ static void placeText(U id, WCHAR *out, int cap, float room_) {
     while (*p == '\\')
         p++;
     // Keep the end: a hundred folders are called node_modules, but the project before it is unique.
-    int most = (int)max(12, min(cap - 4, room_ / F(7.2f))), n = (int)wcslen(p);
-    if (n > most) {
-        const WCHAR *cut = p + n - most;
-        const WCHAR *slash = wcschr(cut, '\\');
-        swprintf(out, cap, L"\x2026%ls", slash && slash[1] ? slash : cut);
-    } else
-        lstrcpynW(out, p, cap);
+    const WCHAR *last = PathFindFileNameW(p);
+    int long_ = (int)wcslen(p) > cap - 4;
+    if (long_)
+        p += wcslen(p) - (cap - 4);
+    for (const WCHAR *cut = p; cut && cut < last; cut = wcschr(cut + 1, '\\')) {
+        swprintf(out, cap, cut == p && !long_ ? L"%ls" : L"\x2026%ls", cut);
+        if (gfxWidth(out, -1, type.strong) <= room_)
+            return;
+    }
+    // Part of the folder above still says more than the name alone.
+    int n = (int)wcslen(p), most = min(n, (int)max(12, room_ / F(7.6f)));
+    swprintf(out, cap, most < n ? L"\x2026%ls" : L"%ls", p + n - most);
 }
 static void drawTidyRow(U i, Box r) {
     TidyRow *v = tidy + i;
@@ -363,8 +388,11 @@ static void drawTray(Box b) {
         swprintf(s, len(s), L"%u ticked, frees %ls", ticks.count, size);
     else
         wcscpy(s, L"Nothing is ticked");
+    int slim = gfxWidth(s, -1, type.strong) > right - b.l - F(20);
+    if (slim && ticks.count)
+        swprintf(s, len(s), L"%ls ticked", size);
     const WCHAR *line = stop_ ? stop_ : !ticks.count ? L"Tick items or a whole category. You review them first."
-                        : ticks.stays && !ticks.frees ? L"Their space is shared with files that stay." : L"Everything goes to the Recycle Bin.";
+                        : ticks.stays && !ticks.frees ? L"Their space is shared with files that stay." : slim ? L"To the Recycle Bin" : L"Everything goes to the Recycle Bin.";
     text((Box){b.l + F(20), b.t + F(9), right, b.t + F(31)}, s, type.strong, ticks.count ? ink.ember : ink.text, TEXT_LEFT);
     text((Box){b.l + F(20), b.t + F(29), right, b.t + F(49)}, line, type.fine, stop_ ? ink.sun : ink.soft, TEXT_LEFT);
     WCHAR both[420];
@@ -399,7 +427,10 @@ static void drawTidy(Box b) {
         return;
     }
     bytes(safe + look, a);
-    swprintf(s, len(s), L"%ls may be worth removing", a);
+    if (gone)
+        swprintf(s, len(s), L"%ls may be worth removing", a);
+    else
+        wcscpy(s, L"Only Windows can clean up here");
     int font = gfxWidth(s, -1, type.figure) < wide(b) - F(40) ? type.figure : type.medium;
     text((Box){b.l + F(20), b.t + F(8), b.r - F(16), b.t + F(42)}, s, font, ink.text, TEXT_LEFT);
     zone(KEY(K_FACT, 10), (Box){b.l, b.t, b.r, b.t + F(68)}, keep(s), AS_TEXT);
@@ -408,7 +439,8 @@ static void drawTidy(Box b) {
     U little = 0;
     for (int g = 0; g < GROUPS; g++)
         little += clean.tinies[g];
-    int n = swprintf(s, len(s), L"%ls can be recreated, %ls needs a closer look", a, c);
+    int n = gone ? swprintf(s, len(s), L"%ls can be recreated, %ls needs a closer look", a, c)
+                 : swprintf(s, len(s), L"Open its storage settings to remove these");
     if (little)
         swprintf(s + n, len(s) - n, L". %u under 1 MiB not listed", little);
     text((Box){b.l + F(20), b.t + F(40), b.r - F(16), b.t + F(62)}, s, type.fine, ink.soft, TEXT_LEFT);

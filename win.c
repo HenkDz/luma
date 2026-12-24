@@ -464,6 +464,11 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         actionDone();
         return 0;
     case SWEEP_STEP:
+        if (w && busy) { // A search still reads the index. Its result is already on the way.
+            Sleep(1);
+            PostMessageW(h, m, w, l);
+            return 0;
+        }
         if (w)
             sweepDone();
         redraw();
@@ -735,6 +740,8 @@ unsigned lens_run(void) {
             still = 1;
         if (!wcscmp(argv[i], L"--data") && i + 1 < argc && !GetFullPathNameW(argv[++i], 500, dataHome, NULL))
             return 12;
+        if (!wcscmp(argv[i], L"--home") && i + 1 < argc)
+            cleanBed = _wcsdup(argv[++i]);
         if (!wcscmp(argv[i], L"--scale") && i + 1 < argc) {
             int percent = _wtoi(argv[++i]);
             forcedScale = max(100, min(400, percent));
