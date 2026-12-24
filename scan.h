@@ -99,7 +99,7 @@ static void settle(U row, int failed) {
 }
 typedef struct {
     Q size, disk;
-    U folder, n;
+    U folder, n, when;
     char name[1024];
 } Found;
 static int publish(U row, Found *batch, int count, U skipped, U errors) {
@@ -117,6 +117,7 @@ static int publish(U row, Found *batch, int count, U skipped, U errors) {
         if (!add(v->name, v->n, branches[row].id | v->folder, v->size))
             break;
         db.disk[id] = v->disk;
+        db.when[id] = v->when;
         if (v->folder)
             branch(id, row);
         else {
@@ -181,6 +182,7 @@ U lens_read(U row) {
                 v->folder = (f->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? DIR : 0;
                 v->size = v->folder ? 0 : f->EndOfFile.QuadPart;
                 v->disk = v->folder ? 0 : f->AllocationSize.QuadPart;
+                v->when = v->folder ? 0 : minutesOf(f->LastWriteTime.QuadPart);
                 if (!v->folder && (f->FileAttributes &
                                    (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED))) {
                     WCHAR name[CAP + 300];
@@ -259,6 +261,7 @@ static void scan(void) {
     }
     lens_total(db.par, db.n, db.size, db.n, db.files, db.n);
     lens_allocated(db.par, db.n, db.disk, db.n);
+    lens_latest(db.par, db.n, db.when, db.n);
     if (!stop && !db.limited &&
         (complete != discovered || branches[0].bytes != db.disk[0] ||
          branches[0].files != db.files[0]))

@@ -3,10 +3,10 @@ typedef struct {
     U first, end;
 } Span;
 static Span *spans;
-static U nspans, focusId, tiles[TILES], tileCount, oldTop;
+static U nspans, focusId;
 static int previousLogical, liveTouched;
 static char previous[4096];
-static U removedCount;
+static U removedCount, matchCount;
 static BYTE *removed, *opened, *matched, *folded;
 static U parentId(U i) { return db.par[i] & ~DIR; }
 static int bit(BYTE *a, U i) { return a && (a[i >> 3] & (1u << (i & 7))); }
@@ -58,7 +58,7 @@ static void clearIndex(void) {
     matched = NULL;
     free(folded);
     folded = NULL;
-    focusId = oldTop = tileCount = 0;
+    focusId = 0;
 }
 static void indexTree(void) {
     if (!db.n)
@@ -104,6 +104,10 @@ static void indexTree(void) {
             focusId = next;
         }
 }
+static int byWhen(const void *a, const void *b) {
+    U x = db.when[*(U *)a], y = db.when[*(U *)b];
+    return x < y ? 1 : x > y ? -1 : byName(a, b);
+}
 static int bySize(const void *a, const void *b) {
     Q x = metric()[*(U *)a], y = metric()[*(U *)b];
     return x < y ? 1 : x > y ? -1 : byName(a, b);
@@ -148,6 +152,31 @@ static U remaining(U n) {
             db.ids[keep++] = db.ids[i];
     return keep;
 }
+static U query(void) {
+    return lens_query(db.par, db.n, db.off, db.n + 1, db.pool, db.used, metric(), db.n, job.query,
+                      strlen(job.query), job.scope, db.ids, db.n, db.when, db.n, db.kin,
+                      db.kin ? db.n : 0, clockNow());
+}
+// Largest, newest or alphabetical first. job.reverse flips it.
+enum { BY_SIZE = 1, BY_NAME, BY_DATE };
+static void arrange(U *v, U n) {
+    if (n < 2 || !job.order) // Order 0 keeps the disk order, for the benchmark.
+        return;
+    U *tmp = job.order != BY_NAME && n >= 128 ? malloc(n * sizeof(U)) : NULL;
+    if (tmp && job.order == BY_DATE)
+        lens_sort_date(db.when, db.n, v, n, tmp, n);
+    else if (tmp)
+        lens_sort(metric(), db.n, v, n, tmp, n);
+    else
+        qsort(v, n, sizeof(U), job.order == BY_NAME ? byName : job.order == BY_DATE ? byWhen : bySize);
+    free(tmp);
+    if (job.reverse)
+        for (U j = 0; j < n / 2; j++) {
+            U a = v[j];
+            v[j] = v[n - j - 1];
+            v[n - j - 1] = a;
+        }
+}
 static void outline(void) {
     if (!opened || !spans)
         return;
@@ -168,9 +197,8 @@ static void outline(void) {
                 db.limited = 1;
                 return;
             }
-            U n = lens_query(db.par, db.n, db.off, db.n + 1, db.pool, db.used, metric(), db.n,
-                             job.query, strlen(job.query), ALL, db.ids, db.n);
-            n = remaining(n);
+            U n = query();
+            matchCount = n = remaining(n);
             if (!n)
                 return;
             for (U i = 0; i < n; i++)
@@ -190,38 +218,6 @@ static void outline(void) {
             continue;
         U end = sp;
         CHILDREN(i, k, j) if (!bit(removed, j) && (!matched || bit(matched, j))) db.ids[--sp] = j;
-        U n = end - sp, *v = db.ids + sp;
-        if (n < 2)
-            continue;
-        U *tmp = job.order == 1 && n >= 128 ? malloc(n * sizeof(U)) : NULL;
-        if (tmp) {
-            lens_sort(metric(), db.n, v, n, tmp, n);
-            free(tmp);
-        } else
-            qsort(v, n, sizeof(U), job.order == 2 ? byName : bySize);
-        if (job.reverse)
-            for (U j = 0; j < n / 2; j++) {
-                U a = v[j];
-                v[j] = v[n - j - 1];
-                v[n - j - 1] = a;
-            }
-    }
-}
-static void mapChildren(U p) {
-    tileCount = 0;
-    CHILDREN(p, k, j) {
-        Q size = metric()[j];
-        if (bit(removed, j) || !size || (matched && !bit(matched, j)))
-            continue;
-        if (tileCount == TILES && size <= metric()[tiles[TILES - 1]])
-            continue;
-        U pos = min(tileCount, TILES - 1);
-        while (pos && metric()[tiles[pos - 1]] < size) {
-            tiles[pos] = tiles[pos - 1];
-            pos--;
-        }
-        tiles[pos] = j;
-        if (tileCount < TILES)
-            tileCount++;
+        arrange(db.ids + sp, end - sp);
     }
 }
