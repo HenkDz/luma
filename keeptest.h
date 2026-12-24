@@ -607,7 +607,7 @@ static void checkHeldIndex(void) {
     MUST(busy && !rescan);
 }
 
-// The same in a real window: LumaTree --renew <empty folder>. A saved scan opens, the drive has changed,
+// The same in a real window: LumaBench --renew <empty folder>. A saved scan opens, the drive has changed,
 // and the refresh must not lose the user's place. Runs one phase per finished job.
 static void renewTestStart(const WCHAR *folder) {
     DWORD n = GetFullPathNameW(folder, len(bed), bed, NULL);

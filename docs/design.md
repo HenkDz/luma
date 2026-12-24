@@ -61,7 +61,7 @@ read or clicked. Both ship with Windows. Sentence case throughout.
 ## Decisions
 
 - **Three views, one state.** Tree (tree and map), Map (map alone), List (flat results with the type
-  chart). LumaTree.exe opens in Tree, LumaFile.exe in List. Selection, query and focus carry over.
+  chart). In 0.6 and 0.7 LumaTree.exe opened in Tree and LumaFile.exe in List; since 0.8 see below. Selection, query and focus carry over.
 - **Nested map.** Folders are frames, files are colored tiles. Zoom with a double-click, the wheel or the path
   above it. A filter dims what does not match instead of re-laying the map, so places stay put.
 - **Filters write the query.** Chips and suggestions put real terms such as `kind:video` in the search
@@ -140,3 +140,12 @@ screen reader tree all read that registry, so a control cannot exist for the mou
 - **One item, one result.** Items move one at a time. A problem with one never stops or hides the others.
 - **Hold still.** While the review is open or items move, no refresh may replace the index.
 - **Cost.** Two bytes per item, plus one bit, and only once the view was opened.
+
+# Added in 0.8
+
+- **One program.** Two EXE files held the same code and differed in the first view and the icon. That only raised the question
+  which one to take. Luma.exe opens on the tree, the list is one click or Ctrl+3 away, and `--list` starts there.
+- **Starting it twice** brings the open window forward and leaves its view alone, because nobody asked for another one.
+- **Nothing to install.** The part of the C runtime that comes with Visual C++ is linked into the program. Before, Luma needed
+  VCRUNTIME140.dll, which a fresh Windows does not have. The Universal CRT stays a DLL, because Windows 10 and later bring it.
+- **Trust.** Releases are built on GitHub from the tag, with a checksum for the file. They are not code signed.

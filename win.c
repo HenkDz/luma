@@ -689,7 +689,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case SWITCH_MODE:
         if (!modal())
-            setView(w ? V_TREE : V_LIST);
+            setView(w == 2 ? view : w ? V_TREE : V_LIST);
         if (!testing) {
             if (IsIconic(h))
                 ShowWindow(h, SW_RESTORE);
@@ -709,6 +709,9 @@ unsigned lens_run(void) {
     QueryPerformanceFrequency(&hz);
     int argc = 0, i = 1;
     WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int inList = argc > 1 && !wcscmp(argv[argc - 1], L"--list");
+    if (inList)
+        argc--;
     if (argc == 3 && !wcscmp(argv[1], L"--bench"))
         return bench(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--check"))
@@ -728,10 +731,9 @@ unsigned lens_run(void) {
         testing = 4;
         sweepTestStart(argv[2]);
     }
-    int inTree = FindResourceW(NULL, MAKEINTRESOURCEW(27), RT_RCDATA) != NULL;
     for (; !testing && i < argc && argv[i][0] == '-'; i++) {
-        if (!wcscmp(argv[i], L"--tree"))
-            inTree = 1;
+        if (!wcscmp(argv[i], L"--list"))
+            inList = 1;
         if (!wcscmp(argv[i], L"--driven"))
             driven = 1;
         if (!wcscmp(argv[i], L"--contrast"))
@@ -747,13 +749,14 @@ unsigned lens_run(void) {
             forcedScale = max(100, min(400, percent));
         }
     }
+    int inTree = testing < 3 && !inList; // Those two tests begin in the list.
     const WCHAR *cls = testing ? L"LumaSmokeV1" : L"LumaIndexV60";
     HWND existing = FindWindowW(cls, NULL);
     if (!testing && existing && argc == 1) {
         DWORD pid = 0;
         GetWindowThreadProcessId(existing, &pid);
         AllowSetForegroundWindow(pid);
-        PostMessageW(existing, SWITCH_MODE, inTree, 0);
+        PostMessageW(existing, SWITCH_MODE, inList ? 0 : 2, 0); // Without --list the open window keeps its view.
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

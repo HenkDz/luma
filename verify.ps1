@@ -16,22 +16,30 @@ Write-Output "Generated 10,000 test files under $fixture"
 ./LumaBench.exe --bench 1000000
 ./LumaBench.exe --bench $fixture
 # Shared space, saved scans, damaged files and comparisons. Everything stays inside the folder given.
-foreach($test in 'check','renew','clean','sweep'){
+function Start-Test($test){
   # Cleanup never suggests project folders inside AppData, where the temp folder is, so its tests run beside the program.
   $bed=if($test -in 'clean','sweep'){"$PSScriptRoot/out/$(Split-Path $fixture -Leaf)-$test"}else{"$fixture-$test"}
   [void][IO.Directory]::CreateDirectory($bed)
-  $log="$bed.log"
-  $p=Start-Process -FilePath "$PWD/LumaBench.exe" -ArgumentList "--$test ""$bed""" -WindowStyle Hidden -PassThru -RedirectStandardOutput $log
-  $done=$p.WaitForExit(120000)
-  Get-Content $log
-  if(!$done -or $p.ExitCode -ne 0){throw "Failed --$test $($p.ExitCode)"}
+  $p=Start-Process -FilePath "$PWD/LumaBench.exe" -ArgumentList "--$test ""$bed""" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$bed.log"
+  [void]$p.Handle # Without this the exit code is lost when the process ends early.
+  @{name=$test;process=$p;log="$bed.log"}
 }
+function Wait-Test($t){
+  $done=$t.process.WaitForExit(120000)
+  Get-Content $t.log
+  if(!$done -or $t.process.ExitCode -ne 0){throw "Failed --$($t.name) $($t.process.ExitCode)"}
+}
+# These use folders of their own and run side by side. Only check and renew share the lock on saved scans.
+$side=@(Start-Test 'clean';Start-Test 'sweep')
+Wait-Test (Start-Test 'check')
+Wait-Test (Start-Test 'renew')
+$side|ForEach-Object{Wait-Test $_}
 # Keep the log outside the fixture, or the scan counts it as an extra file.
 $log="$fixture.log"
-foreach($name in 'LumaFile','LumaTree'){
+foreach($view in '',' --list'){
   foreach($arg in @("--smoke ""$fixture""","--million-ui")){
-    $p=Start-Process -FilePath "$PWD/$name.exe" -ArgumentList $arg -WindowStyle Hidden -PassThru -RedirectStandardOutput $log
-    if(!$p.WaitForExit(30000) -or $p.ExitCode -ne 0){throw "Failed $name $arg $($p.ExitCode)"}
+    $p=Start-Process -FilePath "$PWD/Luma.exe" -ArgumentList "$arg$view" -WindowStyle Hidden -PassThru -RedirectStandardOutput $log
+    if(!$p.WaitForExit(30000) -or $p.ExitCode -ne 0){throw "Failed Luma $arg$view $($p.ExitCode)"}
     Get-Content $log
     Remove-Item -LiteralPath $log
   }

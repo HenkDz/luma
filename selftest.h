@@ -119,7 +119,7 @@ static void millionSmoke(void) {
     switch (phase++) {
     case 0:
         check(db.files[0] == 1000000, 40);
-        printf("million entries window mode=%s total=%u files=%u\n", tree ? "tree" : "file", db.n, db.files[0]);
+        printf("million entries window mode=%s total=%u files=%u\n", tree ? "tree" : "list", db.n, db.files[0]);
         SendMessageW(app, SWITCH_MODE, !tree, 0);
         return;
     case 1:
@@ -194,7 +194,7 @@ static void smoke(void) {
         check(db.when[0] > 0 && db.when[0] <= clockNow() + 1, 30);
         resizeSmoke();
         popupSmoke();
-        printf("mode=%s window initial: %u entries, %.2f ms\n", tree ? "tree" : "file", db.n, scanMs);
+        printf("mode=%s window initial: %u entries, %.2f ms\n", tree ? "tree" : "list", db.n, scanMs);
         check(db.hits == (tree ? 101 : 10100), 39);
         view = V_LIST;
         tree = 0;
