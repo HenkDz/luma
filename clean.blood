@@ -1,0 +1,308 @@
+/// What may be worth removing, judged from the names in the index alone. Two passes, no file is opened.
+/// The first runs from the last entry to the first and tells every folder what lies in it. The second runs
+/// from the root down and picks the outermost folder that a rule fits. clean.h seeds the places that
+/// Windows knows by their real location and turns the result into words.
+///
+/// The idea of evidence beside a folder, of project zones and of bare Git repositories follows Leech's
+/// bloat.blood, Copyright (c) 2026 Cyril Tovena, MIT License. See THIRD_PARTY.md.
+namespace lens
+
+// Direct evidence in a folder. clean.h has the same list.
+const HAS_GIT: u32 = 1
+const HAS_HEAD: u32 = 2
+const HAS_REFS: u32 = 4
+const HAS_OBJECTS: u32 = 8
+const BARE: u32 = 14
+const HAS_PACKAGE: u32 = 16
+const HAS_NPM_LOCK: u32 = 32
+const HAS_PNPM_LOCK: u32 = 64
+const HAS_YARN_LOCK: u32 = 128
+const HAS_BUN_LOCK: u32 = 256
+const HAS_CARGO: u32 = 512
+const HAS_TAG: u32 = 1024
+const HAS_VENV: u32 = 2048
+const HAS_PYTHON: u32 = 4096
+const HAS_GRADLE: u32 = 8192
+const HAS_POM: u32 = 16384
+const HAS_CMAKE_CACHE: u32 = 32768
+const HAS_CMAKE_LISTS: u32 = 65536
+const HAS_DOTNET: u32 = 131072
+const HAS_TERRAFORM: u32 = 262144
+const HAS_COMPOSER: u32 = 524288
+const HAS_COMPOSER_LOCK: u32 = 1048576
+const HAS_PUBSPEC: u32 = 2097152
+const HAS_UNITY: u32 = 4194304
+const HAS_PYC: u32 = 8388608
+const HAS_PODFILE: u32 = 16777216
+const HAS_MORE: u32 = 33554432 // Anything that is not compiled Python.
+const HAS_ASSETS: u32 = 67108864
+const HAS_BUILDS: u32 = 134217728 // A debug or release folder.
+
+// Anywhere below a folder.
+const HOLDS_GIT: u8 = 1
+const HOLDS_DISK: u8 = 2
+const HOLDS_PRIVATE: u8 = 4
+const HOLDS_DOCUMENT: u8 = 8
+const HOLDS_DATABASE: u8 = 16
+const HOLDS_SOURCE: u8 = 32
+const HOLDS_GAP: u8 = 64 // Could not be read. clean.h sets it before the first pass.
+const HOLDS_PHOTO: u8 = 128
+
+const ZONE_SHUT: u8 = 250   // No project below, unless a Git checkout starts one.
+const ZONE_INSIDE: u8 = 251 // Part of a suggestion.
+const ZONE_SEALED: u8 = 252 // Windows, AppData and installed programs. Only known locations count below.
+const ZONE_REFUSED: u8 = 253 // A known location whose contents speak against it.
+const STRICT: u8 = 64       // Rules from here on refuse documents, photos, databases and source code too.
+const MANAGED: u8 = 96      // Shown only, Windows removes it.
+
+fn evidence(n: [u8], dir: bool) -> u32 {
+    let k = n.len()
+    if k == 4 {
+        if equal(n,b".git") { return HAS_GIT }
+        if equal(n,b"HEAD") && !dir { return HAS_HEAD }
+        if equal(n,b"refs") && dir { return HAS_REFS }
+    }
+    if dir {
+        if k == 7 && equal(n,b"objects") { return HAS_OBJECTS }
+        if k == 15 && equal(n,b"ProjectSettings") { return HAS_UNITY }
+        if k == 6 && equal(n,b"Assets") { return HAS_ASSETS }
+        if k == 5 && equal(n,b"debug") || k == 7 && equal(n,b"release") { return HAS_BUILDS }
+        return 0
+    }
+    if k > 3 && n[k-3] == 46 && equal(n[k-3..k],b".tf") { return HAS_TERRAFORM }
+    if k > 7 && n[k-7] == 46 && (equal(n[k-7..k],b".csproj") || equal(n[k-7..k],b".fsproj") || equal(n[k-7..k],b".vbproj")) { return HAS_DOTNET }
+    if k == 7 {
+        if equal(n,b"pom.xml") { return HAS_POM }
+        if equal(n,b"Podfile") { return HAS_PODFILE }
+    }
+    if k == 8 && (equal(n,b"bun.lock") || equal(n,b"setup.py")) { return if fold(n[0]) == 98 { HAS_BUN_LOCK } else { HAS_PYTHON } }
+    if k == 9 {
+        if equal(n,b"yarn.lock") { return HAS_YARN_LOCK }
+        if equal(n,b"bun.lockb") { return HAS_BUN_LOCK }
+    }
+    if k == 10 {
+        if equal(n,b"Cargo.toml") { return HAS_CARGO }
+        if equal(n,b"pyvenv.cfg") { return HAS_VENV }
+    }
+    if k == 12 {
+        if equal(n,b"package.json") { return HAS_PACKAGE }
+        if equal(n,b"CACHEDIR.TAG") { return HAS_TAG }
+        if equal(n,b"pubspec.yaml") { return HAS_PUBSPEC }
+        if equal(n,b"build.gradle") { return HAS_GRADLE }
+    }
+    if k == 13 && equal(n,b"composer.json") || k == 13 && equal(n,b"composer.lock") {
+        return if fold(n[9]) == 106 { HAS_COMPOSER } else { HAS_COMPOSER_LOCK }
+    }
+    if k == 14 {
+        if equal(n,b"CMakeCache.txt") { return HAS_CMAKE_CACHE }
+        if equal(n,b"CMakeLists.txt") { return HAS_CMAKE_LISTS }
+        if equal(n,b"pnpm-lock.yaml") { return HAS_PNPM_LOCK }
+        if equal(n,b"pyproject.toml") { return HAS_PYTHON }
+    }
+    if k == 15 && equal(n,b"settings.gradle") { return HAS_GRADLE }
+    if k == 16 {
+        if equal(n,b"build.gradle.kts") { return HAS_GRADLE }
+        if equal(n,b"requirements.txt") { return HAS_PYTHON }
+    }
+    if k == 17 && equal(n,b"package-lock.json") { return HAS_NPM_LOCK }
+    if k == 19 {
+        if equal(n,b"settings.gradle.kts") { return HAS_GRADLE }
+        if equal(n,b"npm-shrinkwrap.json") { return HAS_NPM_LOCK }
+    }
+    0
+}
+
+// What a file is by its name, for the things that must never be suggested.
+fn content(n: [u8]) -> u8 {
+    let k = n.len()
+    if equal(n,b"Cookies") || equal(n,b"Login Data") || equal(n,b"Web Data") || equal(n,b"Local State") ||
+        equal(n,b"cookies.sqlite") || equal(n,b"key4.db") || equal(n,b"logins.json") || equal(n,b"places.sqlite") ||
+        equal(n,b"wallet.dat") || equal(n,b".env") || equal(n,b"id_rsa") || equal(n,b"id_ed25519") { return HOLDS_PRIVATE }
+    let dot = k
+    for back in 1u64..9u64 {
+        if back > k { break }
+        if n[k-back] == 46 { dot = k-back; break }
+    }
+    if dot >= k { return 0 }
+    let e = n[dot+1..k]
+    let m = e.len()
+    if m == 0 || m > 7 { return 0 }
+    if m == 4 {
+        if equal(e,b"docx") || equal(e,b"xlsx") || equal(e,b"pptx") || equal(e,b"xlsm") { return HOLDS_DOCUMENT }
+        if equal(e,b"jpeg") || equal(e,b"heic") || equal(e,b"tiff") || equal(e,b"webp") { return HOLDS_PHOTO }
+        if equal(e,b"vhdx") || equal(e,b"vmdk") || equal(e,b"vmem") || equal(e,b"vmsn") || equal(e,b"avhd") { return HOLDS_DISK }
+        if equal(e,b"kdbx") { return HOLDS_PRIVATE }
+        if equal(e,b"java") { return HOLDS_SOURCE }
+        return 0
+    }
+    if m == 3 {
+        if equal(e,b"doc") || equal(e,b"xls") || equal(e,b"ppt") || equal(e,b"pdf") || equal(e,b"odt") || equal(e,b"ods") ||
+            equal(e,b"odp") || equal(e,b"rtf") || equal(e,b"pst") || equal(e,b"ost") || equal(e,b"csv") || equal(e,b"eml") { return HOLDS_DOCUMENT }
+        if equal(e,b"jpg") || equal(e,b"png") || equal(e,b"raw") || equal(e,b"cr2") || equal(e,b"cr3") || equal(e,b"nef") || equal(e,b"arw") ||
+            equal(e,b"dng") || equal(e,b"tif") || equal(e,b"psd") || equal(e,b"mp4") || equal(e,b"mov") || equal(e,b"mkv") { return HOLDS_PHOTO }
+        if equal(e,b"vhd") || equal(e,b"vdi") || equal(e,b"ova") || equal(e,b"hdd") { return HOLDS_DISK }
+        if equal(e,b"mdb") || equal(e,b"mdf") || equal(e,b"ldf") || equal(e,b"ibd") || equal(e,b"fdb") || equal(e,b"sql") || equal(e,b"dbf") { return HOLDS_DATABASE }
+        if equal(e,b"cpp") || equal(e,b"php") || equal(e,b"tsx") || equal(e,b"jsx") || equal(e,b"sln") || equal(e,b"vue") || equal(e,b"hpp") || equal(e,b"lua") || equal(e,b"asm") { return HOLDS_SOURCE }
+        return 0
+    }
+    if m == 2 {
+        if equal(e,b"db") { return HOLDS_DATABASE }
+        if equal(e,b"cs") || equal(e,b"rs") || equal(e,b"py") || equal(e,b"ts") || equal(e,b"go") || equal(e,b"js") || equal(e,b"kt") || equal(e,b"rb") || equal(e,b"cc") { return HOLDS_SOURCE }
+        return 0
+    }
+    if m == 1 { return if fold(e[0]) == 99 || fold(e[0]) == 104 { HOLDS_SOURCE } else { 0 } }
+    if equal(e,b"sqlite") || equal(e,b"sqlite3") || equal(e,b"accdb") { return HOLDS_DATABASE }
+    if equal(e,b"qcow2") || equal(e,b"avhdx") || equal(e,b"vmwarevm") { return HOLDS_DISK }
+    if equal(e,b"swift") || equal(e,b"ipynb") || equal(e,b"blood") { return HOLDS_SOURCE }
+    0
+}
+
+/// Tells every folder what lies directly in it (`near`) and anywhere below it (`deep`).
+@export("lens_clues")
+pub fn clues(par: [u32], off: [u32], pool: [u8], mut near: [u32], mut deep: [u8]) -> u32 {
+    let i = par.len()
+    let seen = 0u32
+    while i > 1 {
+        i -= 1
+        let p = parent(par[i])
+        let dir = folder(par[i])
+        let n = pool[off[i].to_u64()..off[i+1].to_u64()]
+        let e = evidence(n,dir)
+        let d = deep[i]
+        if dir {
+            if (near[i] & HAS_GIT) != 0 || (near[i] & BARE) == BARE { d = d | HOLDS_GIT }
+        } else { d = d | content(n) }
+        deep[i] = d
+        if (e & HAS_GIT) != 0 { d = d | HOLDS_GIT }
+        if e != 0 { seen += 1 }
+        let pyc = !dir && n.len() > 4 && equal(n[n.len()-4..n.len()],b".pyc")
+        near[p] = near[p] | e | if pyc { HAS_PYC } else { HAS_MORE }
+        deep[p] = deep[p] | d
+    }
+    seen
+}
+
+fn starts(n: [u8], q: [u8]) -> bool { n.len() >= q.len() && equal(n[0..q.len()],q) }
+
+// The rule for folder `n`. `own` is what lies in it, `beside` what lies next to it. 0 when none fits.
+fn rule_of(n: [u8], own: u32, beside: u32) -> u8 {
+    let k = n.len()
+    if (beside & HAS_PACKAGE) != 0 {
+        if k == 12 && equal(n,b"node_modules") { return 1 }
+        if equal(n,b".next") || equal(n,b".nuxt") || equal(n,b".svelte-kit") || equal(n,b".turbo") || equal(n,b".parcel-cache") || equal(n,b".angular") { return 3 }
+    }
+    if k == 6 && equal(n,b"target") {
+        if (beside & HAS_CARGO) != 0 && (own & (HAS_TAG | HAS_BUILDS)) != 0 { return 2 }
+        if (beside & HAS_POM) != 0 { return 8 }
+    }
+    if (own & HAS_VENV) != 0 { return 4 }
+    if k == 11 && equal(n,b"__pycache__") && (own & HAS_PYC) != 0 && (own & HAS_MORE) == 0 { return 5 }
+    if (own & HAS_TAG) != 0 && (equal(n,b".mypy_cache") || equal(n,b".pytest_cache") || equal(n,b".ruff_cache") || equal(n,b".tox") || equal(n,b".nox")) { return 5 }
+    if k == 5 && equal(n,b"build") {
+        if (beside & HAS_PUBSPEC) != 0 { return 9 }
+        if (beside & HAS_GRADLE) != 0 { return 6 }
+    }
+    if k == 7 && equal(n,b".gradle") && (beside & HAS_GRADLE) != 0 { return 7 }
+    if k == 10 && equal(n,b".dart_tool") && (beside & HAS_PUBSPEC) != 0 { return 9 }
+    // A build made inside the source folder has CMakeLists.txt next to its cache. Leave that alone.
+    if (own & HAS_CMAKE_CACHE) != 0 && (own & (HAS_CMAKE_LISTS | HAS_PACKAGE | HAS_CARGO | HAS_DOTNET | HAS_PYTHON)) == 0 { return 10 }
+    if k == 10 && equal(n,b".terraform") && (beside & HAS_TERRAFORM) != 0 { return 11 }
+    if k == 3 && (beside & HAS_DOTNET) != 0 {
+        if equal(n,b"obj") { return 12 }
+        if equal(n,b"bin") && (own & HAS_BUILDS) != 0 { return 17 }
+    }
+    if k == 6 && equal(n,b"vendor") && (beside & HAS_COMPOSER) != 0 { return 13 }
+    if k == 7 && equal(n,b"Library") && (beside & HAS_UNITY) != 0 && (beside & HAS_ASSETS) != 0 { return 14 }
+    if k == 4 && equal(n,b"Pods") && (beside & HAS_PODFILE) != 0 { return 15 }
+    if (own & HAS_TAG) != 0 { return 16 }
+    0
+}
+
+/// Whether projects can live in a folder of this name. Hidden folders and installed programs keep a
+/// node_modules that nobody can install again. 1 closes a folder until a Git checkout, 2 only at the top
+/// of a drive closes it for good, 3 always does.
+@export("lens_shuts")
+pub fn shuts(n: [u8]) -> u32 {
+    if n.len() == 0 { return 0 }
+    if n[0] == 46 || n[0] == 36 || equal(n,b"node_modules") || equal(n,b"extensions") || equal(n,b"resources") || equal(n,b"wp-content") ||
+        equal(n,b"site-packages") || equal(n,b"WindowsApps") || equal(n,b"Applications") { return 1 }
+    // Apps update themselves with Git here, so not even a checkout is a project.
+    if equal(n,b"AppData") || equal(n,b"Application Data") { return 3 }
+    if equal(n,b"Windows") || equal(n,b"Program Files") || equal(n,b"Program Files (x86)") || equal(n,b"ProgramData") ||
+        equal(n,b"System Volume Information") || starts(n,b"Windows.old") { return 2 }
+    0
+}
+
+fn refused(rule: u8, deep: u8) -> bool {
+    if rule >= MANAGED { return false }
+    if (deep & (HOLDS_GIT | HOLDS_DISK | HOLDS_PRIVATE | HOLDS_GAP)) != 0 && rule != 1 { return true }
+    // Packages ship example .env files and keys. Everything else in the list still counts.
+    if rule == 1 && (deep & (HOLDS_GIT | HOLDS_DISK | HOLDS_GAP)) != 0 { return true }
+    rule >= STRICT && (deep & (HOLDS_DOCUMENT | HOLDS_PHOTO | HOLDS_DATABASE | HOLDS_SOURCE)) != 0
+}
+
+/// Fills `state` with a rule for each suggestion and a zone for everything else. Rules that are already
+/// there come from known locations. Returns the number of suggestions.
+@export("lens_clean")
+pub fn clean(par: [u32], off: [u32], pool: [u8], near: [u32], deep: [u8], gone: [u8], mut state: [u8]) -> u32 {
+    let found = 0u32
+    for i in 1u64..par.len() {
+        let above = state[parent(par[i])]
+        if above == ZONE_INSIDE || above > 0 && above < ZONE_SHUT { state[i] = ZONE_INSIDE; continue }
+        if gone.len() > i/8 && ((gone[i/8] >> (i & 7).to_u8()) & 1) == 1 { state[i] = ZONE_SHUT; continue }
+        let known = state[i]
+        if known > 0 && known < ZONE_SHUT {
+            if refused(known,deep[i]) { state[i] = ZONE_REFUSED } else { found += 1 }
+            continue
+        }
+        if !folder(par[i]) { continue }
+        if above == ZONE_SEALED || above == ZONE_REFUSED { state[i] = ZONE_SEALED; continue }
+        let n = pool[off[i].to_u64()..off[i+1].to_u64()]
+        if above != ZONE_SHUT {
+            let r = rule_of(n,near[i],near[parent(par[i])])
+            if r > 0 && !refused(r,deep[i]) { state[i] = r; found += 1; continue }
+            if r > 0 { state[i] = ZONE_SHUT; continue }
+        }
+        let wall = shuts(n)
+        if wall == 3 || wall == 2 && parent(par[i]) == 0 { state[i] = ZONE_SEALED; continue }
+        if (near[i] & HAS_GIT) != 0 { state[i] = 0; continue }
+        if wall == 2 { state[i] = ZONE_SHUT }
+            else if above == ZONE_SHUT || wall > 0 { state[i] = ZONE_SHUT }
+            else { state[i] = 0 }
+    }
+    found
+}
+
+test "a folder name alone is not enough" {
+    assert rule_of(b"node_modules",0u32,0u32) == 0
+    assert rule_of(b"node_modules",0u32,HAS_PACKAGE) == 1
+    assert rule_of(b"target",0u32,HAS_CARGO) == 0
+    assert rule_of(b"target",HAS_BUILDS,HAS_CARGO) == 2
+    assert rule_of(b"target",0u32,0u32) == 0
+    assert rule_of(b"build",0u32,HAS_PACKAGE) == 0
+    assert rule_of(b"bin",0u32,HAS_DOTNET) == 0
+    assert rule_of(b"vendor",0u32,0u32) == 0
+    assert rule_of(b"Library",0u32,HAS_UNITY) == 0
+    assert rule_of(b"__pycache__",HAS_PYC | HAS_MORE,0u32) == 0
+    assert rule_of(b"work",HAS_CMAKE_CACHE | HAS_CMAKE_LISTS,0u32) == 0
+    assert rule_of(b".next",0u32,0u32) == 0
+}
+test "private things are known by name" {
+    assert content(b"Login Data") == HOLDS_PRIVATE && content(b"Cookies") == HOLDS_PRIVATE && content(b"keys.kdbx") == HOLDS_PRIVATE
+    assert content(b"Letter.DOCX") == HOLDS_DOCUMENT && content(b"IMG_1.jpg") == HOLDS_PHOTO && content(b"box.vhdx") == HOLDS_DISK
+    assert content(b"app.sqlite3") == HOLDS_DATABASE && content(b"main.c") == HOLDS_SOURCE && content(b"data.bin") == 0
+}
+test "the outermost project folder wins, and Git inside one refuses it" {
+    // root/app(package.json, node_modules/x/node_modules), root/lib(package.json, node_modules/y/.git)
+    let par = [2147483648u32,2147483648u32,2147483648u32,1u32,2147483649u32,2u32,2147483650u32,2147483652u32,2147483654u32,2147483655u32,8u32,2147483655u32]
+    let pool = b"Rapplibpackage.jsonnode_modulespackage.jsonnode_modulesxynode_modules.gitz"
+    let off = [0u32,1u32,4u32,7u32,19u32,31u32,43u32,55u32,56u32,57u32,69u32,73u32,74u32]
+    let near = [0u32;12]
+    let deep = [0u8;12]
+    let state = [0u8;12]
+    let none = [0u8;1]
+    clues(par,off,pool,mut near,mut deep)
+    assert (near[1] & HAS_PACKAGE) != 0 && (near[8] & HAS_GIT) != 0 && deep[6] == HOLDS_GIT && deep[4] == 0
+    assert clean(par,off,pool,near,deep,none,mut state) == 1
+    assert state[4] == 1 && state[7] == ZONE_INSIDE && state[9] == ZONE_INSIDE && state[6] == ZONE_SHUT
+}

@@ -49,6 +49,8 @@ static struct { // One request for the worker.
 #include "tree.h"
 #include "types.h"
 #include "change.h"
+static void displayName(U id, WCHAR *out, int cap);
+#include "clean.h"
 static void search(void) {
     double t = now();
     db.hits = 0;
@@ -337,6 +339,7 @@ static void updateView(void) {
 }
 #include "selftest.h"
 #include "keeptest.h"
+#include "cleantest.h"
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -673,6 +676,10 @@ unsigned lens_run(void) {
         return bench(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--check"))
         return keepTest(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--clean"))
+        return cleanTest(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--suggest"))
+        return suggest_(argv[2]);
     testing = argc == 3 && !wcscmp(argv[1], L"--smoke");
     if (argc == 2 && !wcscmp(argv[1], L"--million-ui"))
         testing = 2;
