@@ -1,0 +1,13 @@
+Package {
+    name: "lens"
+    version: "0.5.1"
+    entry: "lens.main"
+    ffi: Ffi {
+        symbols: ["lens_*"]
+        windows: Link {
+            c_sources: ["win.c"]
+            libs: ["user32", "shell32", "comctl32", "gdi32", "ole32", "shlwapi", "psapi", "uuid"]
+        }
+    }
+}
+

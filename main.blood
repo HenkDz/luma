@@ -1,0 +1,320 @@
+namespace lens
+
+extern service Win {
+    fn run() -> u32 = "lens_run";
+    fn read_directory(id: u32) -> u32 = "lens_read";
+    fn next_directory(start: u32) -> u32 = "lens_next";
+}
+
+pub fn main() -> u8 {
+    provide { Win } { Win.run().to_u8() }
+}
+
+// Breadth-first walk. Only the OS adapter reads directory metadata.
+// Windows distributes the queue across a bounded worker pool.
+@export("lens_scan")
+pub fn scan() -> u32 needs { Win } {
+    let cursor = 0u32
+    let count = 0u32
+    while true {
+        let id = Win.next_directory(cursor)
+        if id == 4294967295u32 { break }
+        if Win.read_directory(id) == 0 { break }
+        count += 1
+        cursor = id+1
+    }
+    count
+}
+
+// Parents precede children. Bit 31 marks directory entries. Row 0 is the root.
+fn parent(x: u32) -> u64 { (x & 2147483647u32).to_u64() }
+fn folder(x: u32) -> bool { x >= 2147483648u32 }
+
+@export("lens_total")
+pub fn total(par: [u32], mut sizes: [u64], mut files: [u32]) -> u64 {
+    let i = par.len()
+    while i > 1 {
+        i -= 1
+        let p = parent(par[i])
+        if !folder(par[i]) { files[i] = 1 }
+        let n = files[i]
+        let bytes = sizes[i]
+        files[p] += n
+        sizes[p] += bytes
+    }
+    sizes[0]
+}
+
+fn fold(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+fn equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if fold(a[i]) != fold(b[i]) { return false }
+    }
+    true
+}
+fn has(a: [u8], q: [u8]) -> bool {
+    if q.len() == 0 { return true }
+    if a.len() < q.len() { return false }
+    let first = fold(q[0])
+    let last = fold(q[q.len()-1])
+    for i in 0..(a.len()-q.len()+1) {
+        if fold(a[i]) == first && fold(a[i+q.len()-1]) == last && equal(a[i..i+q.len()],q) { return true }
+    }
+    false
+}
+fn ext(a: [u8], q: [u8]) -> bool {
+    let n = a.len()
+    let start = 0u64
+    for i in 0..(q.len()+1) {
+        if i == q.len() || q[i]==44 {
+            let k=i-start
+            if k>0 && n>k && a[n-k-1]==46 && equal(a[n-k..n],q[start..i]) { return true }
+            start=i+1
+        }
+    }
+    false
+}
+fn amount(q: [u8]) -> u64 {
+    let i = 0u64
+    let n = 0u64
+    while i < q.len() && q[i] >= 48 && q[i] <= 57 {
+        if n > 1000000000000000000 { return 0 }
+        n = n*10+(q[i]-48).to_u64()
+        i += 1
+    }
+    let unit = q[i..q.len()]
+    let power = if equal(unit,b"k") || equal(unit,b"kb") { 1u64 }
+        else if equal(unit,b"m") || equal(unit,b"mb") { 2u64 }
+        else if equal(unit,b"g") || equal(unit,b"gb") { 3u64 }
+        else if equal(unit,b"t") || equal(unit,b"tb") { 4u64 }
+        else if unit.len()==0 || equal(unit,b"b") { 0u64 }
+        else { return 0 }
+    for j in 0..power {
+        if n > 18014398509481983 { return 0 }
+        n *= 1024
+    }
+    n
+}
+
+// Wildcards are anchored to the filename. Backtrack only to the latest star.
+fn glob(name: [u8], pattern: [u8]) -> bool {
+    let i=0u64
+    let p=0u64
+    let restart=0u64
+    let last=0u64
+    while i<name.len() {
+        if p<pattern.len() && pattern[p]==42 {
+            p+=1
+            restart=p
+            last=i
+        } else if p<pattern.len() && (pattern[p]==63 || fold(pattern[p])==fold(name[i])) {
+            p+=1
+            i+=1
+        } else if restart>0 {
+            last+=1
+            i=last
+            p=restart
+        } else { return false }
+    }
+    while p<pattern.len() && pattern[p]==42 { p+=1 }
+    p==pattern.len()
+}
+
+fn matches(id: u64, par: [u32], off: [u32], pool: [u8], bytes: u64, term: [u8], kind: u8, limit: u64) -> bool {
+    if kind == 1 { return bytes > limit }
+    if kind == 2 { return bytes < limit }
+    if kind == 3 { return folder(par[id]) }
+    if kind == 4 { return !folder(par[id]) }
+    let n = pool[off[id].to_u64()..off[id+1].to_u64()]
+    if kind == 5 { return !folder(par[id]) && ext(n,term) }
+    if kind == 6 {
+        let i = id
+        while i != 0 {
+            i = parent(par[i])
+            if has(pool[off[i].to_u64()..off[i+1].to_u64()],term) { return true }
+        }
+        return false
+    }
+    if kind == 8 { return glob(n,term) }
+    if kind == 7 { return !has(n,term) }
+    has(n,term)
+}
+
+// Filter the compact ID vector in place. No string allocation in the scan loop.
+@export("lens_query")
+pub fn query(par: [u32], off: [u32], pool: [u8], sizes: [u64], q: [u8], dir: u32, mut out: [u32]) -> u32 {
+    let n = 0u64
+    for i in 1u64..par.len() {
+        if dir == 4294967295u32 || parent(par[i]) == dir.to_u64() {
+            out[n] = i.to_u32()
+            n += 1
+        }
+    }
+    let at = 0u64
+    while at < q.len() {
+        if q[at] == 32 { at += 1; continue }
+        let start = at
+        let stop = 32u8
+        if q[at] == 34 { start += 1; at += 1; stop = 34 }
+        while at < q.len() && q[at] != stop { at += 1 }
+        let t = q[start..at]
+        at += 1
+        let kind = 0u8
+        let skip = 0u64
+        let limit = 0u64
+        if t.len()>5 && std.bytes.starts_with(t,b"size:") && (t[5]==60 || t[5]==62) { skip = 5 }
+        if skip < t.len() && (t[skip] == 62 || t[skip] == 60) {
+            kind = if t[skip] == 62 { 1 } else { 2 }
+            limit = amount(t[skip+1..t.len()])
+        } else if equal(t,b"type:dir") { kind = 3 }
+        else if equal(t,b"type:file") { kind = 4 }
+        else if std.bytes.starts_with(t,b"ext:") { kind = 5; skip = 4 }
+        else if std.bytes.starts_with(t,b"*.") { kind = 5; skip = 2 }
+        else if std.bytes.starts_with(t,b"path:") { kind = 6; skip = 5 }
+        else if std.bytes.starts_with(t,b"-") && t.len()>1 { kind = 7; skip = 1 }
+        if kind==0 || kind==5 && skip==2 {
+            for j in skip..t.len() {
+                if t[j]==42 || t[j]==63 { kind=8; skip=0; break }
+            }
+        }
+        let keep = 0u64
+        for k in 0..n {
+            let id = out[k].to_u64()
+            if matches(id,par,off,pool,sizes[id],t[skip..t.len()],kind,limit) {
+                out[keep] = id.to_u32()
+                keep += 1
+            }
+        }
+        n = keep
+    }
+    n.to_u32()
+}
+
+// Eight stable byte passes, descending. Scratch is shared across queries.
+fn passbyte(keys: [u64], src: [u32], mut dst: [u32], shift: u64) {
+    let bins = [0u64; 256]
+    for i in 0..src.len() {
+        let b = (keys[src[i].to_u64()] >> shift) & 255
+        bins[b] += 1
+    }
+    let n = 0u64
+    for j in 0u64..256u64 {
+        let b = 255-j
+        let count = bins[b]
+        bins[b] = n
+        n += count
+    }
+    for i in 0..src.len() {
+        let b = (keys[src[i].to_u64()] >> shift) & 255
+        dst[bins[b]] = src[i]
+        bins[b] += 1
+    }
+}
+@export("lens_sort")
+pub fn rank(keys: [u64], mut ids: [u32], mut tmp: [u32]) -> u32 {
+    for j in 0u64..4u64 {
+        passbyte(keys,ids,mut tmp,j*16)
+        passbyte(keys,tmp,mut ids,j*16+8)
+    }
+    ids.len().to_u32()
+}
+
+// Split near half the cumulative weight on the longer edge.
+fn tiles(ids: [u32], sizes: [u64], mut rects: [u32], lo: u64, hi: u64, x: u32, y: u32, w: u32, h: u32) {
+    if hi <= lo { return }
+    if hi == lo+1 {
+        rects[lo*4]=x
+        rects[lo*4+1]=y
+        rects[lo*4+2]=x+w
+        rects[lo*4+3]=y+h
+        return
+    }
+    let sum=0u64
+    for i in lo..hi { sum += sizes[ids[i].to_u64()] }
+    let cut=lo+1
+    let part=sizes[ids[lo].to_u64()]
+    while cut+1<hi && part < sum/2 {
+        let more=sizes[ids[cut].to_u64()]
+        if part+more>sum/2 && more>sum-2*part { break }
+        part+=more
+        cut+=1
+    }
+    if sum == 0 { return }
+    let axis=if w>h { w } else { h }
+    let span=(axis.to_f64()*(part.to_f64()/sum.to_f64())).to_u32()
+    if w>h {
+        tiles(ids,sizes,mut rects,lo,cut,x,y,span,h)
+        tiles(ids,sizes,mut rects,cut,hi,x+span,y,w-span,h)
+    } else {
+        tiles(ids,sizes,mut rects,lo,cut,x,y,w,span)
+        tiles(ids,sizes,mut rects,cut,hi,x,y+span,w,h-span)
+    }
+}
+
+@export("lens_map")
+pub fn layout(ids: [u32], sizes: [u64], mut rects: [u32], w: u32, h: u32) -> u32 {
+    tiles(ids,sizes,mut rects,0,ids.len(),0,0,w,h)
+    ids.len().to_u32()
+}
+
+test "filters and rollups" {
+    let p=[2147483648u32,2147483648u32,1u32,0u32]
+    let o=[0u32,1u32,4u32,11u32,15u32]
+    let sizes=[0u64,0u64,2048u64,5u64]
+    let f=[0u32;4]
+    let ids=[0u32;4]
+    assert total(p,mut sizes,mut f)==2053
+    assert sizes[1]==2048 && f[0]==2
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"path:doc ext:pdf >1kb -bar",4294967295u32,mut ids)==1
+    assert ids[0]==2
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"",0u32,mut ids)==2
+    assert ids[0]==1 && ids[1]==3
+}
+test "size ranking and tile proportions" {
+    let ids=[0u32,1u32,2u32]
+    let tmp=[0u32;3]
+    let keys=[1u64,6u64,3u64]
+    assert rank(keys,mut ids,mut tmp)==3
+    assert ids[0]==1 && ids[1]==2 && ids[2]==0
+    let boxes=[0u32;12]
+    assert layout(ids,keys,mut boxes,100,50)==3
+    assert boxes[2]==60 && boxes[3]==50
+}
+
+test "extension sets and exact units" {
+    assert ext(b"draft.JPEG",b"jpg,jpeg,png")
+    assert !ext(b"notjpeg",b"jpg,jpeg,png")
+    assert amount(b"2GB")==2147483648u64
+    assert has(b"Week 34 INVOICE",b"invoice")
+}
+
+test "anchored wildcard" {
+    assert glob(b"IMG_235.JPG",b"img*??.jpg")
+    assert !glob(b"IMG_235.JPG.txt",b"img*??.jpg")
+    assert glob(b"abc",b"*b*")
+    assert glob(b"a",b"a*")
+}
+
+@export("lens_allocated")
+pub fn allocated(par: [u32], mut disk: [u64]) -> u64 {
+    let i = par.len()
+    while i > 1 {
+        i -= 1
+        let size = disk[i]
+        disk[parent(par[i])] += size
+    }
+    disk[0]
+}
+
+test "sparse allocation stays separate from logical size" {
+    let parents = [2147483648u32,2147483648u32,1u32,0u32]
+    let disk = [0u64,0u64,41943040u64,4096u64]
+    let sizes = [0u64,0u64,8796093022208u64,10u64]
+    let files = [0u32;4]
+    assert total(parents,mut sizes,mut files)==8796093022218u64
+    assert allocated(parents,mut disk)==41947136u64
+    assert disk[1]==41943040u64
+}
