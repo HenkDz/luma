@@ -7,6 +7,7 @@
 // seek.h   search and filters  popup.h  menus, palette     actions.h, tools.h  file actions
 // command.h  command list      links.h  shared space       keep.h  saved scans on disk
 // change.h   what changed      trend.h  Changes view       renew.h open, refresh and save
+// clean.h    what may go       tidy.h   Cleanup view       sweep.h checks and recycles
 // shell.h  layout and painting access.h screen readers     control.h  input and commands
 #define UNICODE
 #define _UNICODE
@@ -39,7 +40,7 @@ static int byName(const void *a, const void *b) {
     return c ? c : (int)n - (int)m;
 }
 static struct { // One request for the worker.
-    int hierarchy, scan, order, reverse;
+    int hierarchy, scan, order, reverse, clean;
     U scope;
     int compare;    // Compare with this earlier scan as well.
     WCHAR past[70];
@@ -49,6 +50,8 @@ static struct { // One request for the worker.
 #include "tree.h"
 #include "types.h"
 #include "change.h"
+static void displayName(U id, WCHAR *out, int cap);
+#include "clean.h"
 static void search(void) {
     double t = now();
     db.hits = 0;
@@ -84,6 +87,10 @@ static double wheelAt;
 static void layout(void);
 static void applyScale(void);
 static int indexHeld(void);
+static int sweepHolds(void);
+static int needsClean(void);
+static void resetClean(void);
+static void takeClean(Clean *c);
 #include "theme.h"
 #include "ui.h"
 #include "command.h"
@@ -94,9 +101,13 @@ static int indexHeld(void);
 #include "spectrum.h"
 #include "home.h"
 #include "trend.h"
+#include "tidy.h"
 #include "live.h"
 #include "actions.h"
 #include "popup.h"
+static void cancelPopup(void);
+static void runItem(int i);
+#include "sweep.h"
 #include "access.h"
 #include "shell.h"
 #include "renew.h"
@@ -123,6 +134,8 @@ static DWORD WINAPI work(void *unused) {
     if (job.scan || typesDirty)
         typeIndex();
     search();
+    if (job.clean && db.n)
+        findClean(&nextClean);
     if (job.compare) {
         WCHAR path[700];
         dropChange(&nextChange);
@@ -176,6 +189,7 @@ static void request(int fresh) {
         KillTimer(app, 8);
         carry.on = 0;
         resetTrend();
+        resetClean();
         pastCount = 0;
         liveTouched = 0;
         litFamily = litKind = -1;
@@ -203,6 +217,8 @@ static void request(int fresh) {
             }
         trendDue = 0;
     }
+    job.clean = needsClean();
+    treeLate = 0;
     busy = 1;
     char before[sizeof job.query];
     strcpy(before, job.query);
@@ -249,6 +265,8 @@ static void updateView(void) {
         ZeroMemory(&nextChange, sizeof nextChange);
         mapDirty = 1;
     }
+    if (job.clean)
+        takeClean(&nextClean);
     showTypes();
     if (scanned) {
         if (testing == 1) {
@@ -317,6 +335,8 @@ static void updateView(void) {
     if (tree && !settled)
         mapFollow(focusId);
     listTrend();
+    if (view == V_CLEAN)
+        listTidy();
     if (*job.query)
         SetTimer(app, 7, 1600, NULL);
     if (menuWaits) {
@@ -337,6 +357,7 @@ static void updateView(void) {
 }
 #include "selftest.h"
 #include "keeptest.h"
+#include "cleantest.h"
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -442,6 +463,23 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case ACTION_DONE:
         actionDone();
         return 0;
+    case SWEEP_STEP:
+        if (w && busy) { // A search still reads the index. Its result is already on the way.
+            Sleep(1);
+            PostMessageW(h, m, w, l);
+            return 0;
+        }
+        if (w)
+            sweepDone();
+        redraw();
+        return 0;
+    case WM_CLOSE:
+        if (sweep.phase == S_RUNS) { // Finish the item that is being moved, then close.
+            sweep.closing = 1;
+            run(CMD_SWEEP_STOP, 0);
+            return 0;
+        }
+        break;
     case WM_CREATE:
         app = h;
         dpi = forcedScale ? MulDiv(96, forcedScale, 100) : GetDpiForWindow(h);
@@ -598,7 +636,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == HTCLIENT && (HWND)w == h) {
             U k = KIND(hot);
             int hand = k == K_CMD || k == K_CRUMB || k == K_HEAD || k == K_FAMILY || k == K_TYPE || k == K_ITEM ||
-                       k == K_TILE || k == K_DRIVE || k == K_BRANCH || k == K_CHANGE;
+                       k == K_TILE || k == K_DRIVE || k == K_BRANCH || k == K_CHANGE || k == K_CLEAN || k == K_TICK || k == K_PAGE;
             SetCursor(LoadCursor(NULL, k == K_SPLIT ? IDC_SIZEWE : hand ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -628,6 +666,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         updateView();
         if (testing && !busy && testing == 3)
             renewSmoke();
+        else if (testing && !busy && testing == 4)
+            sweepSmoke();
         else if (testing && !busy)
             smoke();
         return 0;
@@ -673,12 +713,20 @@ unsigned lens_run(void) {
         return bench(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--check"))
         return keepTest(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--clean"))
+        return cleanTest(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--suggest"))
+        return suggest_(argv[2]);
     testing = argc == 3 && !wcscmp(argv[1], L"--smoke");
     if (argc == 2 && !wcscmp(argv[1], L"--million-ui"))
         testing = 2;
     if (argc == 3 && !wcscmp(argv[1], L"--renew")) {
         testing = 3;
         renewTestStart(argv[2]);
+    }
+    if (argc == 3 && !wcscmp(argv[1], L"--sweep")) {
+        testing = 4;
+        sweepTestStart(argv[2]);
     }
     int inTree = FindResourceW(NULL, MAKEINTRESOURCEW(27), RT_RCDATA) != NULL;
     for (; !testing && i < argc && argv[i][0] == '-'; i++) {
@@ -692,6 +740,8 @@ unsigned lens_run(void) {
             still = 1;
         if (!wcscmp(argv[i], L"--data") && i + 1 < argc && !GetFullPathNameW(argv[++i], 500, dataHome, NULL))
             return 12;
+        if (!wcscmp(argv[i], L"--home") && i + 1 < argc)
+            cleanBed = _wcsdup(argv[++i]);
         if (!wcscmp(argv[i], L"--scale") && i + 1 < argc) {
             int percent = _wtoi(argv[++i]);
             forcedScale = max(100, min(400, percent));
@@ -736,7 +786,7 @@ unsigned lens_run(void) {
         return 45;
     neverKeep = testing && testing != 3;
     if (testing)
-        startWith(testing == 2 ? L"." : testing == 3 ? inBed(L"") : argv[2], SCAN_NOW);
+        startWith(testing == 2 ? L"." : testing >= 3 ? inBed(L"") : argv[2], SCAN_NOW);
     else if (i < argc)
         startWith(argv[i], SCAN_NOW);
     else if (keeping() == KEEP_ON && saveCount)

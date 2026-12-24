@@ -120,3 +120,23 @@ screen reader tree all read that registry, so a control cannot exist for the mou
 - **Same map.** The map keeps its layout and only changes color, so places stay where the user knows them.
 - **Honest gaps.** A summary holds the 20,000 largest items. Smaller changes count in their folder and the view says
   so. Stopped scans are never compared, and folders that only one scan could read are left out and counted.
+
+# Cleanup
+
+- **A suggestion is not a verdict.** The list says what, why, how old and how to get it back. Nothing is ticked, and there is no
+  "clean all" button. Two labels are enough: can be recreated, needs a closer look. Doubt always means the second.
+- **Evidence, not names.** `clean.blood` walks the finished index twice: once to note what each folder holds, and once to apply
+  the rules from the top down. A project rule needs its project file or marker. A known cache needs its known location.
+  No file is opened, except a `CACHEDIR.TAG` for its signature.
+- **What is inside counts too.** Git data, disks, private files, documents, databases, photos and source code inside a
+  candidate block it or move it to "needs a closer look", depending on the rule.
+- **Windows cleans Windows.** Its leftovers are shown with their size, and the button opens Windows Settings.
+- **Same map.** Green can be recreated, sun needs a closer look, a cool violet belongs to Windows. The rest is gray. A folder
+  too small to show the suggestion inside it is a little lighter. Icons and words repeat what the colors say.
+- **One way out.** This view only knows the Recycle Bin. Delete and Shift+Delete do nothing here.
+- **Check late.** The review copies the path, the file identity and a digest of every name, size and date below it. Right before each
+  move the disk is read again and compared. Then Windows is asked to recycle, and an object that listens to the operation
+  refuses any delete that would not end in the bin.
+- **One item, one result.** Items move one at a time. A problem with one never stops or hides the others.
+- **Hold still.** While the review is open or items move, no refresh may replace the index.
+- **Cost.** Two bytes per item, plus one bit, and only once the view was opened.
