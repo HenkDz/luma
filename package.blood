@@ -5,8 +5,8 @@ Package {
     ffi: Ffi {
         symbols: ["lens_*"]
         windows: Link {
-            c_sources: ["win.c"]
-            libs: ["user32", "shell32", "comctl32", "gdi32", "ole32", "shlwapi", "psapi", "uuid"]
+            c_sources: ["win.c", "gfx.cpp"]
+            libs: ["user32", "shell32", "comctl32", "gdi32", "ole32", "shlwapi", "psapi", "uuid", "d2d1", "dwrite", "dwmapi", "oleacc", "uxtheme", "imm32"]
         }
     }
 }
