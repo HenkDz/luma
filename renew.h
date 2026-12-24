@@ -161,6 +161,7 @@ static int adopt(void) {
         carry.top = moved(top, ids, hit, count);
         carry.offset = (U)max(0, scrollPos - row * (double)rowHeight());
         U focus = focusId;
+        loseClean();
         clearIndex();
         focusId = focus;
         opened = opens;
@@ -184,7 +185,7 @@ static int adopt(void) {
     return ok;
 }
 // Entry numbers mean nothing in another index. A deletion and its question hold on to theirs.
-static int indexHeld(void) { return acting || batch.ids; }
+static int indexHeld(void) { return acting || batch.ids || sweepHolds(); }
 static int unsettled(void) { return busy || indexHeld() || modal() || pressed || menuWaits; }
 // Take over a finished refresh or start a waiting scan, but never under an open dialog, a drag or a running action.
 static void tryAdopt(void) {

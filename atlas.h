@@ -115,10 +115,18 @@ static void drawTile(const Tile *t) {
     WCHAR name[1024], size[44];
     long long amount = 0;
     int state = showsChange() && t->kind != REST ? changeOf(t->id, &amount) : SAME;
+    const Find *sug = NULL;
+    if (showsClean() && t->kind != REST) {
+        int k = findOf(t->id);
+        sug = k >= 0 ? clean.find + k : NULL;
+        state = SAME;
+    }
     if (t->kind == FRAME) {
         Ink back = contrast ? ink.night : blend(ink.panel, 0xff3a2f6c, .35f + .12f * (t->depth % 3));
         if (state != SAME && !contrast)
             back = blend(back, changeInk(state), .16f);
+        if (sug && !contrast)
+            back = blend(back, cleanInk(sug), .22f);
         gfxRound(b, r, back);
         gfxOutline(b, r, 1, contrast ? ink.line : blend(back, 0xff8d7fd0, .30f));
         displayName(t->id, name, len(name));
@@ -146,7 +154,9 @@ static void drawTile(const Tile *t) {
         }
         return;
     }
-    if (showsChange()) { // Color says how it changed, strength says by how much of its size.
+    if (showsClean())
+        hue = sug ? cleanInk(sug) : 0xff5b5380;
+    else if (showsChange()) { // Color says how it changed, strength says by how much of its size.
         double whole = (double)max(size64(amount), db.disk[t->id]);
         float strong = state == ADDED ? 1 : whole > 0 ? (float)min(1, .35 + size64(amount) / whole) : 0;
         hue = state == SAME || state == UNREAD ? 0xff5b5380 : blend(0xff5b5380, changeInk(state), strong);
@@ -162,6 +172,10 @@ static void drawTile(const Tile *t) {
         gfxRoundFade(b, r, top, bottom);
         if (h > F(12) && w > F(12) && lit)
             gfxFill((Box){b.l + r, b.t, b.r - r, b.t + 1}, blend(top, 0xffffffff, .35f));
+    }
+    if (sug && sug->ticked && w > F(22) && h > F(22)) { // What is ticked carries a check in the corner.
+        gfxRound((Box){b.r - F(20), b.b - F(20), b.r - F(4), b.b - F(4)}, F(4), contrast ? ink.night : 0xff120c22);
+        glyph(b.r - F(12), b.b - F(12), L"\xe73e", type.iconSmall, ink.sun);
     }
     if (w < F(50) || h < F(20))
         return;

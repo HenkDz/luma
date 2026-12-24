@@ -26,7 +26,7 @@ static void layout(void) {
     at.win = (Box){0, 0, w, h};
     at.head = F(108);
     at.foot = (Box){0, h - F(50), w, h};
-    float units = F(150), views = F(w < F(980) ? 192 : 376);
+    float units = F(150), views = F(w < F(980) ? 240 : 474);
     at.search = (Box){m, F(54), w - m - units - views - F(20), F(96)};
     at.bar = (Box){m, at.head + F(6), w - m, at.head + F(44)};
     float top = at.bar.b + F(6), bottom = at.foot.t - F(2);
@@ -39,7 +39,7 @@ static void layout(void) {
             at.types = (Box){right + F(12), top, w - m, bottom};
     } else {
         float left = m;
-        if (view == V_TREE || view == V_DIFF) {
+        if (view != V_MAP) {
             left = floorf(m + (w - 2 * m) * split);
             at.list = (Box){m, top, left - F(6), bottom};
             at.grip = (Box){left - F(6), top, left + F(6), bottom};
@@ -81,7 +81,7 @@ static void showPage(int to) {
     layout();
     if (!testing) {
         SetFocus(page ? app : edit);
-        focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : !page && view == V_DIFF ? KEY(K_LIST, 3) : 0;
+        focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : !page && view == V_DIFF ? KEY(K_LIST, 3) : !page && view == V_CLEAN ? KEY(K_LIST, 4) : 0;
     }
     redraw();
 }
@@ -168,13 +168,13 @@ static void drawSearch(void) {
     if (n)
         button(KEY(K_CMD, CMD_CLEAR), (Box){b.r - F(36), b.t + F(6), b.r - F(6), b.b - F(6)}, L"\xe711", L"Clear search (Esc)", GHOST, -1, 0);
     // Views and units.
-    static const WCHAR *names[] = {L"Tree", L"Map", L"List", L"Changes"}, *icons[] = {L"\xe8b7", L"\xe809", L"\xe8fd", L"\xe81c"};
+    static const WCHAR *names[] = {L"Tree", L"Map", L"List", L"Changes", L"Cleanup"}, *icons[] = {L"\xe8b7", L"\xe809", L"\xe8fd", L"\xe81c", L"\xe74c"};
     float cell = F(at.win.r < F(980) ? 48 : 94), x = b.r + F(10);
-    Box group = {x, b.t, x + 4 * cell, b.b};
+    Box group = {x, b.t, x + 5 * cell, b.b};
     gfxRound(group, F(10), contrast ? ink.night : 0xf21c1739);
     if (contrast)
         gfxOutline(group, F(10), 1, ink.line);
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
         button(KEY(K_CMD, CMD_VIEW_TREE + i), (Box){x + i * cell + F(3), b.t + F(4), x + (i + 1) * cell - F(3), b.b - F(4)},
                icons[i], names[i], GHOST, view == i, 0);
     x = group.r + F(10);
@@ -201,7 +201,7 @@ static void drawBar(void) {
     WCHAR q[1024], t[80], label[100];
     GetWindowTextW(edit, q, len(q));
     float x = at.bar.l, room = at.bar.r - F(190);
-    if (view == V_DIFF || (pastCount && view != V_LIST && !db.stopped && !db.limited)) {
+    if (view == V_DIFF || (pastCount && view != V_LIST && view != V_CLEAN && !db.stopped && !db.limited)) {
         WCHAR day[40], ago[40];
         int i = basePast();
         if (i >= 0) {
@@ -213,6 +213,11 @@ static void drawBar(void) {
             gfxFill((Box){x + F(2), at.bar.t + F(10), x + F(3), at.bar.b - F(10)}, ink.line);
             x += F(12);
         }
+    }
+    if (cleanMarks && view != V_DIFF && view != V_CLEAN && view != V_LIST) {
+        x = chip(KEY(K_CMD, CMD_CLEAN_MARKS), x, L"Cleanup marks", 1, 0);
+        gfxFill((Box){x + F(2), at.bar.t + F(10), x + F(3), at.bar.b - F(10)}, ink.line);
+        x += F(12);
     }
     for (int m = 0; m < 3; m++) {
         static const WCHAR *names[] = {L"Kind", L"Size", L"Date"};
@@ -330,7 +335,7 @@ static void drawFoot(Box win) {
     } acts[] = {{RECYCLE_ITEMS, L"\xe74d", L"Recycle...", 114},
                 {COPY_PATHS, L"\xe8c8", pickedCount > 1 ? L"Copy paths" : L"Copy path", 116},
                 {REVEAL_ITEMS, L"\xe838", L"Show in Explorer", 160}};
-    for (int i = 0; i < 3; i++) {
+    for (int i = view == V_CLEAN; i < 3; i++) { // Cleanup removes through its own review only.
         float bw = F(roomy ? acts[i].w : 40);
         button(KEY(K_CMD, acts[i].cmd), (Box){right - bw, b.t + F(8), right, b.b - F(8)}, acts[i].icon, acts[i].name, PLAIN, -1, !i && root);
         right -= bw + F(6);
@@ -409,7 +414,7 @@ static void drawTip(Box win) {
         return; // Wait for the pointer to rest, so crossing the map stays calm.
     Tile *t = tiles + ARG(hot);
     U id = t->id;
-    WCHAR title[1024], where[CAP], a[44], b[40], line[7][120];
+    WCHAR title[1024], where[CAP], a[44], b[40], line[8][120];
     int rest = t->kind == REST, n = 0, folder = (db.par[id] & DIR) != 0;
     if (rest)
         swprintf(title, len(title), L"%ls smaller items", countText(t->count, a));
@@ -434,6 +439,9 @@ static void drawTip(Box win) {
             dayText(change.past.h.born, b, 40);
             swprintf(line[n++], 120, state == UNREAD ? L"Only one of the two scans could read it" : L"%ls %ls since %ls", stateName(state), a, b);
         }
+        int sug = showsClean() ? findOf(id) : -1;
+        if (sug >= 0)
+            labelOf(clean.find + sug, line[n++], 120);
         dateText(db.when[id], a, 40);
         ageText(db.when[id], b);
         swprintf(line[n++], 120, *a ? L"Changed %ls,  %ls" : L"No date known", b, a);
@@ -467,6 +475,8 @@ static void drawResults(Box win) {
     lightTypes();
     if (view == V_DIFF)
         drawTrend(at.list);
+    else if (view == V_CLEAN)
+        drawTidy(at.list);
     else if (view != V_MAP)
         drawList(at.list); // Before the map, so a screen reader meets the results first.
     if (view != V_LIST) {
@@ -475,11 +485,13 @@ static void drawResults(Box win) {
     }
     if (wide(at.types) > 0 && view == V_DIFF)
         drawLegend(at.types), ringR = 0;
+    else if (wide(at.types) > 0 && view == V_CLEAN)
+        drawTidyLegend(at.types), ringR = 0;
     else if (wide(at.types) > 0)
         drawTypes(at.types, view == V_LIST);
     else
         ringR = 0;
-    if (view == V_TREE || view == V_DIFF) {
+    if (view != V_MAP && view != V_LIST) {
         U key = KEY(K_SPLIT, 0);
         zone(key, at.grip, NULL, AS_GRAPHIC);
         float y = (at.grip.t + at.grip.b) / 2, x = (at.grip.l + at.grip.r) / 2, heat = pressed == key ? 1 : warmth(key);

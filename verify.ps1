@@ -16,8 +16,9 @@ Write-Output "Generated 10,000 test files under $fixture"
 ./LumaBench.exe --bench 1000000
 ./LumaBench.exe --bench $fixture
 # Shared space, saved scans, damaged files and comparisons. Everything stays inside the folder given.
-foreach($test in 'check','renew'){
-  $bed="$fixture-$test"
+foreach($test in 'check','renew','clean','sweep'){
+  # Cleanup never suggests project folders inside AppData, where the temp folder is, so its tests run beside the program.
+  $bed=if($test -in 'clean','sweep'){"$PSScriptRoot/out/$(Split-Path $fixture -Leaf)-$test"}else{"$fixture-$test"}
   [void][IO.Directory]::CreateDirectory($bed)
   $log="$bed.log"
   $p=Start-Process -FilePath "$PWD/LumaBench.exe" -ArgumentList "--$test ""$bed""" -WindowStyle Hidden -PassThru -RedirectStandardOutput $log

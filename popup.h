@@ -13,10 +13,13 @@ static void movePopup(int step) {
     announce(KEY(K_ITEM, pop.cur));
     redraw();
 }
+static void leaveReview(void);
 static void closePopup(void) {
     int was = pop.kind;
     if (!was)
         return;
+    if (was == P_REVIEW)
+        leaveReview();
     pop.kind = P_NONE;
     pop.count = 0;
     hot = pressed = 0;
@@ -222,6 +225,10 @@ static void fillPalette(void) {
         OFFER(CMD_VIEW_MAP, 0, L"\xe740", L"Go to full Map", L"Ctrl+2");
         OFFER(CMD_VIEW_LIST, 0, L"\xe8fd", L"Go to List", L"Ctrl+3");
         OFFER(CMD_VIEW_DIFF, 0, L"\xe81c", L"What changed", L"Ctrl+4");
+        OFFER(CMD_VIEW_CLEAN, 0, L"\xe74c", L"Clean up: caches, build output and leftovers", L"Ctrl+5");
+        OFFER(CMD_CLEAN_MARKS, 0, L"\xe74c", cleanMarks ? L"Hide cleanup marks in tree and map" : L"Show cleanup marks in tree and map", NULL);
+        if (ticks.count)
+            OFFER(CMD_REVIEW, 0, L"\xe74d", L"Review what is ticked for cleanup...", NULL);
         if (pastCount) {
             OFFER(CMD_MARKS, 0, L"\xe81c", marks ? L"Hide changes in tree and map" : L"Show changes in tree and map", NULL);
             OFFER(CMD_SINCE, 0, L"\xe823", L"Compare with an earlier scan...", NULL);
@@ -232,7 +239,7 @@ static void fillPalette(void) {
         OFFER(CMD_SORT, BY_SIZE, L"\xe8cb", L"Sort by size", NULL);
         OFFER(CMD_SORT, BY_NAME, L"\xe8cb", L"Sort by name", NULL);
         OFFER(CMD_SORT, BY_DATE, L"\xe8cb", L"Sort by date modified", NULL);
-        if (some && !rootPicked()) {
+        if (some && !rootPicked() && view != V_CLEAN) {
             swprintf(label, len(label), L"Move %u selected to Recycle Bin...", pickedCount);
             OFFER(RECYCLE_ITEMS, 0, L"\xe74d", label, L"Del");
         }
@@ -315,6 +322,7 @@ static void notice(const WCHAR *title, const WCHAR *body) {
     announce(KEY(K_ITEM, 0));
 }
 
+static void drawSweep(Box win);
 // Drawing ----------------------------------------------------------------------------------
 static float itemHeight(const Item *i) {
     return i->line ? F(9) : i->head ? F(28) : pop.kind == P_PALETTE ? F(38) : F(33);
@@ -393,11 +401,15 @@ static void drawPopup(Box win) {
     popupZone = modal() ? zoneCount : 0;
     if (!pop.kind)
         return;
-    int centered = pop.kind == P_PALETTE || pop.kind == P_CONFIRM || pop.kind == P_NOTICE;
+    int centered = pop.kind == P_PALETTE || pop.kind == P_CONFIRM || pop.kind == P_NOTICE || pop.kind == P_REVIEW;
     if (centered)
         gfxFill(win, contrast ? ink.night : 0x99070512);
     if (pop.kind == P_CONFIRM || pop.kind == P_NOTICE) {
         drawDialog(win);
+        return;
+    }
+    if (pop.kind == P_REVIEW) {
+        drawSweep(win);
         return;
     }
     float head = pop.kind == P_PALETTE ? F(58) : pop.kind == P_PLACE ? F(54) : 0, all = F(12) + head;

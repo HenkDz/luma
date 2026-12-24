@@ -1,5 +1,5 @@
 // The results pane: the folder tree or the flat list. Rows are drawn on demand from db.ids.
-enum { V_TREE, V_MAP, V_LIST, V_DIFF };
+enum { V_TREE, V_MAP, V_LIST, V_DIFF, V_CLEAN };
 static int view, tree, busy;
 static int sortBy = BY_SIZE, reverse;
 static U cursor, anchor;     // Row indexes into db.ids.
@@ -27,8 +27,8 @@ typedef struct {
     int id;
     float l, r;
 } Column;
-enum { C_NAME, C_SIZE, C_SHARE, C_FILES, C_DATE, C_KIND, C_PLACE, C_CHANGE };
-static Column columns[8];
+enum { C_NAME, C_SIZE, C_SHARE, C_FILES, C_DATE, C_KIND, C_PLACE, C_CHANGE, C_CLEAN };
+static Column columns[9];
 static int columnCount;
 static void request(int);
 static void redrawMap(void);
@@ -40,6 +40,11 @@ static void say(const WCHAR *);
 static Ink changeInk(int state);
 static const WCHAR *changeIcon(int state);
 static void signedBytes(long long v, WCHAR *out);
+static int showsClean(void);
+static Ink cleanInk(const Find *f);
+static const WCHAR *briefLabel(const Find *f);
+static const WCHAR *spokenLabel(const Find *f);
+static void loseClean(void);
 
 static float rowHeight(void) { return (float)D(30); }
 static double scrollLimit(void) {
@@ -272,6 +277,8 @@ static void planColumns(Box b) {
             column(C_FILES, F(76), &right);
         if (w > F(420))
             column(C_SHARE, F(122), &right);
+        if (showsClean() && w > F(330))
+            column(C_CLEAN, F(100), &right);
         if (marks && change.ready && w > F(330))
             column(C_CHANGE, F(100), &right);
         column(C_SIZE, F(86), &right);
@@ -287,13 +294,13 @@ static void planColumns(Box b) {
     columns[columnCount++] = (Column){C_NAME, b.l + F(12), right};
 }
 static void drawHeads(Box b) {
-    static const WCHAR *names[] = {L"Name", L"On disk", L"Share", L"Files", L"Modified", L"Kind", L"Folder", L"Change"};
+    static const WCHAR *names[] = {L"Name", L"On disk", L"Share", L"Files", L"Modified", L"Kind", L"Folder", L"Change", L"Cleanup"};
     for (int i = 0; i < columnCount; i++) {
         Column c = columns[i];
         int sort = c.id == C_NAME ? BY_NAME : c.id == C_SIZE ? BY_SIZE : c.id == C_DATE ? BY_DATE : 0;
         const WCHAR *label = c.id == C_SIZE && logical ? L"Size" : names[c.id];
         Box r = {c.l, b.t, c.r, b.b};
-        int right = c.id == C_SIZE || c.id == C_FILES || c.id == C_DATE || c.id == C_CHANGE;
+        int right = c.id == C_SIZE || c.id == C_FILES || c.id == C_DATE || c.id == C_CHANGE || c.id == C_CLEAN;
         WCHAR s[48];
         // The arrow points the way values run down the list.
         int down = c.id == C_NAME ? reverse : !reverse;
@@ -385,6 +392,13 @@ static void drawRow(RowView *v, Box r, int even) {
             else
                 signedBytes(amount, s);
             text(cell, s, type.fineStrong, on(changeInk(state), lit), TEXT_RIGHT);
+            break;
+        }
+        case C_CLEAN: {
+            int k = findOf(id);
+            if (k >= 0)
+                text(cell, briefLabel(clean.find + k), clean.find[k].id == id ? type.fineStrong : type.fine,
+                     on(clean.find[k].id == id ? cleanInk(clean.find + k) : ink.soft, lit), TEXT_RIGHT);
             break;
         }
         case C_SHARE: {

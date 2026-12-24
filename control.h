@@ -1,7 +1,5 @@
 // What controls do, however they were reached: mouse, keyboard, palette or screen reader.
-static void jumpTo(U id) {
-    if (busy || !opened)
-        return;
+static void openTo(U id) {
     focusId = id;
     U p = id ? parentId(id) : 0;
     if (matched) {
@@ -13,14 +11,28 @@ static void jumpTo(U id) {
         }
     } else
         reveal(p);
+}
+static void jumpTo(U id) {
+    if (busy || !opened)
+        return;
+    openTo(id);
     clearPicks();
     request(0);
 }
-static U resultsKey(void) { return view == V_MAP ? KEY(K_MAP, 0) : view == V_DIFF ? KEY(K_LIST, 3) : KEY(K_LIST, 0); }
+// Cleanup hides the tree, so the tree catches up when it is shown again.
+static void pointTo(U id) {
+    if (!opened)
+        return;
+    openTo(id);
+    pickOnly(id);
+    mapFollow(id);
+    treeLate = 1;
+}
+static U resultsKey(void) { return view == V_MAP ? KEY(K_MAP, 0) : view == V_DIFF ? KEY(K_LIST, 3) : view == V_CLEAN ? KEY(K_LIST, 4) : KEY(K_LIST, 0); }
 static void focusResults(void) {
     SetFocus(app);
     focusKey = resultsKey();
-    announce(view == V_MAP ? focusKey : view == V_DIFF ? KEY(K_CHANGE, trendAt) : KEY(K_ROW, cursor));
+    announce(view == V_MAP ? focusKey : view == V_DIFF ? KEY(K_CHANGE, trendAt) : view == V_CLEAN ? KEY(K_CLEAN, tidyAt) : KEY(K_ROW, cursor));
     redraw();
 }
 static void setTitle(void) {
@@ -29,6 +41,7 @@ static void setTitle(void) {
                         : page == 1 ? L"Luma - Choose a drive"
                         : view == V_TREE ? L"Luma - Folder tree"
                         : view == V_DIFF ? L"Luma - Changes"
+                        : view == V_CLEAN ? L"Luma - Cleanup"
                         : view == V_MAP  ? L"Luma - Disk map" : L"Luma - File list");
 }
 static void setView(int to) {
@@ -54,13 +67,17 @@ static void setView(int to) {
         mapPicture = oldPicture = NULL;
         zoom.start = 0;
     }
-    int due = planChange();
+    if (view == V_CLEAN)
+        cleanMarks = 1; // The tree and the map keep the marks until they are turned off.
+    int due = planChange() | needsClean() | (treeLate && view != V_CLEAN);
     if (was != tree)
         scrollPos = 0;
     if (was != tree || due)
         request(0);
     else if (view == V_DIFF)
         listTrend();
+    else if (view == V_CLEAN)
+        listTidy(), showTidyRow();
     redraw();
 }
 static void goUp(void) {
@@ -184,6 +201,58 @@ static void run(U cmd, U arg) {
     case CMD_VIEW_DIFF:
         if (!page)
             setView((int)cmd - CMD_VIEW_TREE);
+        break;
+    case CMD_VIEW_CLEAN:
+        if (page == 1 && !busy) { // Nothing to judge yet. The next scan opens here.
+            view = V_CLEAN;
+            tree = cleanMarks = 1;
+            wcscpy(note, L"Cleanup needs a scan. Choose a drive or a folder and it opens when the scan is done.");
+            announce(KEY(K_FACT, 9));
+            redraw();
+        } else if (!page)
+            setView(V_CLEAN);
+        break;
+    case CMD_CLEAN_MARKS:
+        if (idle) {
+            cleanMarks = !cleanMarks;
+            mapDirty = 1;
+            if (cleanMarks)
+                cleanNow();
+            say(cleanMarks ? L"Showing cleanup marks in the tree and the map" : L"Cleanup marks are hidden");
+        }
+        break;
+    case CMD_REVIEW:
+        openReview();
+        break;
+    case CMD_UNTICK:
+        for (U i = 0; idle && i < clean.n; i++)
+            clean.find[i].ticked = 0;
+        tallyTicks();
+        break;
+    case CMD_TICK_THESE:
+    case CMD_UNTICK_THESE:
+        if (idle)
+            tickPicked(cmd == CMD_TICK_THESE);
+        break;
+    case CMD_WHY_NOT:
+        if (idle && cleanNow()) {
+            WCHAR name[140], why[500];
+            U id = 0;
+            pickedIds(&id, 1);
+            displayName(id, name, len(name));
+            whyNot(id, why, len(why));
+            notice(name, why);
+        }
+        break;
+    case CMD_SWEEP_GO:
+        startSweep();
+        break;
+    case CMD_SWEEP_STOP:
+        InterlockedExchange(&sweep.stop_, 1);
+        sweepItems();
+        break;
+    case CMD_SWEEP_END:
+        cancelPopup();
         break;
     case CMD_MAP_FULL:
         if (!page)
@@ -367,6 +436,11 @@ static void runItem(int i) {
     int kind = pop.kind;
     WCHAR hint[90];
     wcscpy(hint, it.hint);
+    if (kind == P_REVIEW) { // This dialog stays open from the review to the results.
+        run(it.cmd, it.arg);
+        redraw();
+        return;
+    }
     if (it.cmd == CMD_TOKEN) {
         closePopup();
         applyToken(it.arg, hint);
@@ -384,6 +458,10 @@ static void runItem(int i) {
 }
 static void cancelPopup(void) {
     int was = pop.kind;
+    if (was == P_REVIEW && sweep.phase == S_RUNS) { // It ends by itself after this item.
+        run(CMD_SWEEP_STOP, 0);
+        return;
+    }
     closePopup();
     if (was == P_CONFIRM)
         endAction();
@@ -418,6 +496,18 @@ static void activate(U key) {
             pickTrend(arg);
         else if (!trendGone && arg < trendCount && trendId(arg) != ALL)
             oneAction(EXPLORE_TREE, trendId(arg));
+        break;
+    case K_CLEAN:
+        if (arg != tidyAt || (arg < tidyCount && tidy[arg].kind != AT_ITEM))
+            pickTidy(arg);
+        if (arg < tidyCount && (tidy[arg].kind != AT_ITEM || clean.find[tidy[arg].find].id == focusId))
+            enterTidy(arg);
+        break;
+    case K_TICK:
+        tickRow(arg);
+        break;
+    case K_PAGE:
+        openSettings(arg);
         break;
     case K_TILE:
         trendGone = 0;
@@ -499,7 +589,7 @@ static void tabTo(int back) {
         if (zones[i].tab && !zones[i].off && i >= popupZone) {
             SetFocus(app);
             focusKey = zones[i].key;
-            announce(focusKey == KEY(K_LIST, 0) ? KEY(K_ROW, cursor) : focusKey == KEY(K_LIST, 3) ? KEY(K_CHANGE, trendAt) : focusKey);
+            announce(focusKey == KEY(K_LIST, 0) ? KEY(K_ROW, cursor) : focusKey == KEY(K_LIST, 3) ? KEY(K_CHANGE, trendAt) : focusKey == KEY(K_LIST, 4) ? KEY(K_CLEAN, tidyAt) : focusKey);
             redraw();
             return;
         }
@@ -520,6 +610,8 @@ static void moveRows(int vk, int mods) {
 }
 static int popupKey(int vk, int mods) {
     int typing = GetFocus() == field || GetFocus() == edit, dialog = pop.kind == P_CONFIRM || pop.kind == P_NOTICE;
+    if (pop.kind == P_REVIEW)
+        return sweepKey(vk, mods);
     if (vk == VK_ESCAPE) {
         cancelPopup();
         return 1;
@@ -583,6 +675,10 @@ static int pressKey(int vk, int mods, int repeat) {
         tabTo(mods & SHIFT);
         return 1;
     }
+    if (ctrl && vk == '5') {
+        run(CMD_VIEW_CLEAN, 0);
+        return 1;
+    }
     if (page) {
         if (vk == VK_ESCAPE) {
             if (page == 2)
@@ -639,7 +735,7 @@ static int pressKey(int vk, int mods, int repeat) {
             setQuery(L"");
         else if (pickedCount > 1)
             run(CMD_CLEAR_PICKS, 0);
-        else if (view == V_MAP || view == V_DIFF)
+        else if (view == V_MAP || view == V_DIFF || view == V_CLEAN)
             setView(V_TREE);
         return 1;
     }
@@ -677,7 +773,8 @@ static int pressKey(int vk, int mods, int repeat) {
             return 1;
         }
         if (ctrl && vk == 'A') {
-            pickAll();
+            if (view != V_CLEAN) // Ticking everything at once is not a review.
+                pickAll();
             return 1;
         }
         if (mods & ALT && vk == VK_RETURN) {
@@ -719,6 +816,31 @@ static int pressKey(int vk, int mods, int repeat) {
             to += vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -step : vk == VK_NEXT ? step : 0;
             to = vk == VK_HOME ? 0 : vk == VK_END ? (int)trendCount - 1 : max(0, min(to, (int)trendCount - 1));
             pickTrend(to);
+            return 1;
+        }
+    }
+    if (focusKey == KEY(K_LIST, 4) && tidyCount && !ctrl) {
+        TidyRow *r = tidy + tidyAt;
+        int to = tidyAt, step = max(1, (int)(tidyPage() / 66) - 1);
+        switch (vk) {
+        case VK_SPACE:
+            tickRow(tidyAt);
+            return 1;
+        case VK_RETURN:
+            if (!(mods & ALT))
+                enterTidy(tidyAt);
+            return 1;
+        case VK_LEFT:
+        case VK_RIGHT:
+            if (vk == VK_RIGHT && r->kind != AT_ITEM && tidyOpen[r->group] == 2)
+                openTidy(r->group, 0);
+            else if (vk == VK_LEFT && tidyOpen[r->group] != 2)
+                openTidy(r->group, r->kind == AT_HEAD ? 2 : tidyOpen[r->group]);
+            return 1;
+        case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END:
+            to += vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -step : vk == VK_NEXT ? step : 0;
+            to = vk == VK_HOME ? 0 : vk == VK_END ? (int)tidyCount - 1 : max(0, min(to, (int)tidyCount - 1));
+            pickTidy(to);
             return 1;
         }
     }
@@ -866,6 +988,23 @@ static void mouseDown(POINT p, int mods, int twice) {
         else
             pickTrend(ARG(key));
         break;
+    case K_CLEAN:
+        focusKey = KEY(K_LIST, 4);
+        if (busy || ARG(key) >= tidyCount)
+            break;
+        if (tidy[ARG(key)].kind != AT_ITEM || (twice && ARG(key) == tidyAt)) {
+            tidyAt = ARG(key);
+            enterTidy(ARG(key));
+        } else
+            pickTidy(ARG(key));
+        break;
+    case K_TICK:
+        focusKey = KEY(K_LIST, 4);
+        if (!busy && ARG(key) < tidyCount) {
+            tidyAt = ARG(key);
+            tickRow(ARG(key));
+        }
+        break;
     case K_TILE:
         focusKey = KEY(K_MAP, 0);
         if (busy || (int)ARG(key) >= tileCount)
@@ -895,7 +1034,7 @@ static void mouseUp(POINT p) {
     if (GetCapture() == app)
         ReleaseCapture();
     int kind = KIND(key);
-    int waits = kind == K_CMD || kind == K_ITEM || kind == K_CRUMB || kind == K_HEAD || kind == K_FAMILY || kind == K_TYPE;
+    int waits = kind == K_CMD || kind == K_PAGE || kind == K_ITEM || kind == K_CRUMB || kind == K_HEAD || kind == K_FAMILY || kind == K_TYPE;
     if (key && waits && under(p) == key)
         activate(key);
     redraw();
@@ -921,6 +1060,11 @@ static void rightClick(POINT p) {
         menuAt = p;
         menuWaits = trendId(ARG(key)) != ALL;
         pickTrend(ARG(key));
+    } else if (KIND(key) == K_CLEAN && ARG(key) < tidyCount && tidy[ARG(key)].kind == AT_ITEM) {
+        SetFocus(app);
+        focusKey = KEY(K_LIST, 4);
+        pickTidy(ARG(key));
+        selectionMenu(p);
     } else if (KIND(key) == K_TILE && (int)ARG(key) < tileCount) {
         // Select first. The menu opens once the tree has caught up.
         U id = tiles[ARG(key)].id;
@@ -933,6 +1077,10 @@ static void rightClick(POINT p) {
 }
 static void wheel(POINT p, int delta) {
     int lines = delta > 0 ? -1 : 1;
+    if (pop.kind == P_REVIEW) {
+        scrollSweep(-delta / 120.f * F(66));
+        return;
+    }
     if (pop.kind && within(pop.box, p)) {
         pop.top = max(0, min(pop.count - pop.shown, pop.top + lines * 2));
         if (pop.cur >= 0)
@@ -971,6 +1119,8 @@ static void wheel(POINT p, int delta) {
             wheelAt = now(), mapZoom(parentId(mapRoot));
     } else if (within(at.list, p) && view == V_DIFF)
         trendTop = max(0, min(trendTop + 3 * lines, (int)trendCount - trendFit)), redraw();
+    else if (within(at.list, p) && view == V_CLEAN)
+        scrollTidy(tidyScroll - delta / 120.f * 132);
     else if (within(at.list, p))
         scrollTo(scrollPos - delta / 120. * 3 * rowHeight(), 1);
 }

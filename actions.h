@@ -363,6 +363,10 @@ static void performSelection(int command) {
         say(L"A new scan is about to start. Try again when it is done.");
         return;
     }
+    if (view == V_CLEAN && (command == RECYCLE_ITEMS || command == ERASE_ITEMS || command == RECYCLE_CONTENTS || command == NATIVE_MENU)) {
+        say(L"In Cleanup, tick items and choose Review.");
+        return;
+    }
     batch.ids = malloc(n * sizeof(U));
     if (!batch.ids) {
         say(L"Not enough memory for this selection.");
@@ -460,6 +464,7 @@ static void actionDone(void) {
         say(text_);
         resetTrend();
         planChange();
+        loseClean();
         request(0);
         afterRemoval();
         return;
@@ -511,8 +516,22 @@ static void selectionMenu(POINT pt) {
         addItem(COMMAND_HERE, 0, L"\xe756", L"Command Prompt here", NULL);
         if (folder)
             addItem(SCAN_HERE, 0, L"\xe721", L"Scan only this folder", NULL);
-        addItem(NATIVE_MENU, 0, L"\xe712", L"Windows Explorer menu...", NULL);
+        if (view != V_CLEAN)
+            addItem(NATIVE_MENU, 0, L"\xe712", L"Windows Explorer menu...", NULL);
     }
+    if (cleanNow() && !off) {
+        U can = 0, had = 0;
+        for (U i = 0; i < clean.n; i++)
+            if (isPicked(clean.find[i].id) && removable(clean.find + i))
+                can++, had += clean.find[i].ticked;
+        addLine();
+        if (can)
+            addItem(had == can ? CMD_UNTICK_THESE : CMD_TICK_THESE, 0, L"\xe74c", had == can ? L"Remove from cleanup" : L"Add to cleanup", view == V_CLEAN ? L"Space" : NULL);
+        else if (n == 1)
+            addItem(CMD_WHY_NOT, 0, L"\xe946", L"Why is this not in Cleanup?", NULL);
+    }
+    if (view == V_CLEAN) // Only the review removes anything here.
+        return;
     addLine();
     if (folder && n == 1 && hasKids(id))
         addItem(RECYCLE_CONTENTS, 0, L"\xe74d", L"Recycle what is inside...", NULL)->off = off;

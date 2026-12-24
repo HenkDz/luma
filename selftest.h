@@ -59,8 +59,10 @@ static void resizeSmoke(void) {
     for (int s = 0; s < len(scales); s++) {
         dpi = scales[s];
         applyScale();
-        for (int v = 0; v < 4; v++) {
+        for (int v = 0; v < 5; v++) {
             view = v;
+            if (view == V_CLEAN)
+                cleanNow(), listTidy();
             for (int k = 0; k < len(widths); k++) {
                 SetWindowPos(app, NULL, 0, 0, D(widths[k]), D(k & 1 ? 540 : 860), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 layout();
@@ -78,7 +80,7 @@ static void resizeSmoke(void) {
     layout();
     mapDirty = 1;
     drawNow();
-    printf("Layout OK: %d sizes across four views and three scales, all controls named\n", n);
+    printf("Layout OK: %d sizes across five views and three scales, all controls named\n", n);
 }
 static void dialogSmoke(void) {
     WCHAR name[4600];

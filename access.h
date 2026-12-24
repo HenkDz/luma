@@ -55,6 +55,9 @@ static void speak(const Zone *z, WCHAR *out, int cap) {
         U others = namesOf(&db, id) - 1;
         if (others)
             swprintf(out + wcslen(out), cap - wcslen(out), others == 1 ? L", shares its space with 1 other name" : L", shares its space with %u other names", others);
+        int sug = showsClean() ? findOf(id) : -1;
+        if (sug >= 0)
+            swprintf(out + wcslen(out), cap - wcslen(out), L", cleanup: %ls", spokenLabel(clean.find + sug));
         long long amount;
         int state = showsChange() ? changeOf(id, &amount) : SAME;
         if (state != SAME) {
@@ -80,6 +83,8 @@ static U focusNow(void) {
         return KEY(K_DRIVE, selected);
     if (focusKey == KEY(K_LIST, 3))
         return KEY(K_CHANGE, trendAt);
+    if (focusKey == KEY(K_LIST, 4))
+        return KEY(K_CLEAN, tidyAt);
     return focusKey;
 }
 static LONG stateOf(const Zone *z) {
@@ -189,7 +194,7 @@ static HRESULT STDMETHODCALLTYPE aKeys(Acc *a, VARIANT v, BSTR *out) {
     static const struct {
         U cmd;
         const WCHAR *key;
-    } keys[] = {{CMD_VIEW_TREE, L"Ctrl+1"}, {CMD_VIEW_MAP, L"Ctrl+2"}, {CMD_VIEW_LIST, L"Ctrl+3"}, {CMD_VIEW_DIFF, L"Ctrl+4"}, {CMD_PLACE, L"Ctrl+L"},
+    } keys[] = {{CMD_VIEW_TREE, L"Ctrl+1"}, {CMD_VIEW_MAP, L"Ctrl+2"}, {CMD_VIEW_LIST, L"Ctrl+3"}, {CMD_VIEW_DIFF, L"Ctrl+4"}, {CMD_VIEW_CLEAN, L"Ctrl+5"}, {CMD_PLACE, L"Ctrl+L"},
                 {CMD_RESCAN, L"F5"}, {CMD_CLEAR, L"Esc"}, {RECYCLE_ITEMS, L"Delete"}, {COPY_PATHS, L"Ctrl+C"},
                 {REVEAL_ITEMS, L"Ctrl+E"}};
     *out = NULL;
@@ -233,6 +238,8 @@ static HRESULT STDMETHODCALLTYPE aSelect(Acc *a, long flags, VARIANT v) {
         setCursor(ARG(z->key), flags & SELFLAG_ADDSELECTION ? TOGGLE : REPLACE, 0);
     else if (KIND(z->key) == K_CHANGE)
         pickTrend(ARG(z->key));
+    else if (KIND(z->key) == K_CLEAN)
+        pickTidy(ARG(z->key));
     else if (z->tab) {
         SetFocus(app);
         focusKey = z->key;

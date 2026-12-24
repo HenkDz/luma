@@ -346,6 +346,366 @@ static int suggest_(const WCHAR *folder) {
     }
     return 0;
 }
+// Removing. One run over many projects, and something else happens to each between the review and the move.
+static void project(const WCHAR *name, U size) {
+    static const WCHAR *files[] = {L"package.json", L"package-lock.json", L"node_modules\\a\\x.js", L"node_modules\\b\\deep\\y.js"};
+    for (int i = 0; i < 4; i++) {
+        WCHAR s[300];
+        swprintf(s, len(s), L"Del\\%ls\\%ls", name, files[i]);
+        plant(s, i < 2 ? 50 : size + i, 3);
+    }
+}
+static int there(const WCHAR *tail) { return GetFileAttributesW(inBed(tail)) != INVALID_FILE_ATTRIBUTES; }
+static void setDate(const WCHAR *tail, int daysOld) {
+    HANDLE h = CreateFileW(inBed(tail), FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, 0, NULL);
+    Q t = fileClock() - daysOld * 864000000000ull;
+    FILETIME f = {(DWORD)t, (DWORD)(t >> 32)};
+    MUST(h != INVALID_HANDLE_VALUE && SetFileTime(h, NULL, NULL, &f) && CloseHandle(h));
+}
+static void junction(const WCHAR *tail, const WCHAR *to) {
+    WCHAR s[2200];
+    swprintf(s, len(s), L"cmd /c mklink /J \"%ls\" \"%ls\" >nul", inBed(tail), inBed(to));
+    MUST(!_wsystem(s) && (GetFileAttributesW(inBed(tail)) & FILE_ATTRIBUTE_REPARSE_POINT));
+}
+static void lookAgain(void) {
+    dropClean(&clean);
+    scanBed();
+    findClean(&clean);
+    MUST(clean.ready);
+}
+static void tickAll(void) {
+    for (U i = 0; i < clean.n; i++)
+        clean.find[i].ticked = removable(clean.find + i);
+}
+static Toss *tossed(const WCHAR *tail) {
+    const WCHAR *want = inBed(tail);
+    for (U i = 0; i < sweep.n; i++)
+        if (!_wcsicmp(tossPath(sweep.item + i), want))
+            return sweep.item + i;
+    printf("not in the review: %ls\n", tail);
+    MUST(!"in the review");
+    return NULL;
+}
+static void ended(const WCHAR *tail, int state, const WCHAR *because) {
+    Toss *t = tossed(tail);
+    if (t->state != state || (*because && !StrStrIW(t->reason, because)) || there(tail) != (state != T_MOVED))
+        printf("%ls: state %d, %ls\n", tail, t->state, t->reason);
+    MUST(t->state == state && (*because ? StrStrIW(t->reason, because) != NULL : !*t->reason));
+    MUST(there(tail) == (state != T_MOVED));
+}
+static void checkSweep(void) {
+    static const WCHAR *names[] = {L"good", L"added", L"edited", L"dated", L"lost", L"gone", L"link", L"twin", L"proof", L"locked", L"large", L"fine", L"behind\\app"};
+    for (int i = 0; i < len(names); i++)
+        project(names[i], wcscmp(names[i], L"large") ? 5000 : 90000);
+    plant(L"Home\\Downloads\\sweep-setup.exe", 5000, 200);
+    plant(L"Home\\Downloads\\busy-setup.exe", 5000, 200);
+    plant(L"Home\\Downloads\\young-setup.exe", 5000, 200);
+    plant(L"Mine\\precious.txt", 5000, 0);
+    lookAgain();
+    for (U i = 0; i < clean.n; i++)
+        MUST(!clean.find[i].ticked); // Nothing is ticked at the start.
+    MUST(prepareSweep() && !sweep.phase);
+    static const WCHAR *files[] = {L"Home\\Downloads\\sweep-setup.exe", L"Home\\Downloads\\busy-setup.exe", L"Home\\Downloads\\young-setup.exe"};
+    for (int i = 0; i < len(names) + len(files); i++) {
+        WCHAR s[300];
+        swprintf(s, len(s), i < len(names) ? L"Del\\%ls\\node_modules" : L"%ls", i < len(names) ? names[i] : files[i - len(names)]);
+        MUST(suggested(s) != NULL);
+        clean.find[findOf(entry(s))].ticked = 1;
+    }
+    // What may never start.
+    db.stale = 1;
+    MUST(prepareSweep() && !sweep.phase && !sweep.item);
+    db.stale = 0;
+    db.stopped = 1;
+    MUST(prepareSweep() && !sweep.phase);
+    db.stopped = 0;
+    {
+        int k = findOf(entry(L"Del\\good\\node_modules")), m = findOf(entry(L"Del\\fine\\node_modules"));
+        U was = clean.find[m].id;
+        clean.find[m].id = entry(L"Del\\good\\node_modules\\a");
+        MUST(prepareSweep() && !sweep.phase); // Nested.
+        clean.find[m].id = clean.find[k].id;
+        MUST(prepareSweep() && !sweep.phase); // Twice.
+        clean.find[m].id = was;
+    }
+    MUST(!prepareSweep() && sweep.phase == S_REVIEW && sweep.n == len(names) + len(files) && sweepHolds());
+
+    putFile(L"Del\\added\\node_modules\\b\\new.js", 10);
+    putFile(L"Del\\edited\\node_modules\\b\\deep\\y.js", 5004);
+    setDate(L"Del\\edited\\node_modules\\b\\deep\\y.js", 3);
+    setDate(L"Del\\dated\\node_modules\\a\\x.js", 1);
+    MUST(DeleteFileW(inBed(L"Del\\lost\\node_modules\\a\\x.js")));
+    MUST(MoveFileW(inBed(L"Del\\gone\\node_modules"), inBed(L"Del\\gone\\elsewhere")));
+    MUST(MoveFileW(inBed(L"Del\\link\\node_modules"), inBed(L"Del\\link\\real")));
+    junction(L"Del\\link\\node_modules", L"Del\\link\\real");
+    MUST(MoveFileW(inBed(L"Del\\behind"), inBed(L"Del\\moved")));
+    junction(L"Del\\behind", L"Del\\moved");
+    MUST(MoveFileW(inBed(L"Del\\twin\\node_modules"), inBed(L"Del\\twin\\first")));
+    plant(L"Del\\twin\\node_modules\\a\\x.js", 5002, 3); // The same to look at, but another folder.
+    plant(L"Del\\twin\\node_modules\\b\\deep\\y.js", 5003, 3);
+    MUST(DeleteFileW(inBed(L"Del\\proof\\package.json")));
+    setDate(L"Home\\Downloads\\young-setup.exe", 2);
+    HANDLE held = CreateFileW(inBed(L"Del\\locked\\node_modules\\b\\deep\\y.js"), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE held2 = CreateFileW(inBed(L"Home\\Downloads\\busy-setup.exe"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    MUST(held != INVALID_HANDLE_VALUE && held2 != INVALID_HANDLE_VALUE);
+    testBin = 60000;
+    sweep.phase = S_RUNS;
+    runSweep(NULL);
+    testBin = ~0ull;
+    CloseHandle(held);
+    CloseHandle(held2);
+
+    ended(L"Del\\good\\node_modules", T_MOVED, L"");
+    ended(L"Del\\fine\\node_modules", T_MOVED, L"");
+    ended(L"Home\\Downloads\\sweep-setup.exe", T_MOVED, L"");
+    ended(L"Del\\added\\node_modules", T_SKIPPED, L"added");
+    ended(L"Del\\edited\\node_modules", T_SKIPPED, L"changed");
+    ended(L"Del\\dated\\node_modules", T_SKIPPED, L"changed");
+    ended(L"Del\\lost\\node_modules", T_SKIPPED, L"changed");
+    MUST(tossed(L"Del\\gone\\node_modules")->state == T_SKIPPED && StrStrIW(tossed(L"Del\\gone\\node_modules")->reason, L"already gone"));
+    ended(L"Del\\link\\node_modules", T_SKIPPED, L"link");
+    ended(L"Del\\behind\\app\\node_modules", T_SKIPPED, L"link");
+    ended(L"Del\\twin\\node_modules", T_SKIPPED, L"taken its place");
+    ended(L"Del\\proof\\node_modules", T_SKIPPED, L"rule");
+    ended(L"Del\\locked\\node_modules", T_SKIPPED, L"y.js is open");
+    ended(L"Del\\large\\node_modules", T_SKIPPED, L"too large");
+    ended(L"Home\\Downloads\\busy-setup.exe", T_SKIPPED, L"In use");
+    MUST(tossed(files[2])->state == T_SKIPPED && there(files[2]));
+    // Nothing that stayed lost anything, and nothing beside or behind it was touched.
+    MUST(there(L"Del\\locked\\node_modules\\a\\x.js") && there(L"Del\\locked\\node_modules\\b\\deep\\y.js") && there(L"Del\\large\\node_modules\\a\\x.js") &&
+         there(L"Del\\link\\real\\a\\x.js") && there(L"Del\\moved\\app\\node_modules\\a\\x.js") && there(L"Del\\twin\\node_modules\\a\\x.js") &&
+         there(L"Del\\twin\\first\\a\\x.js") && there(L"Del\\good\\package.json") && there(L"Mine\\precious.txt"));
+    endSweep();
+    puts("OK removal: 3 moved to the Recycle Bin; 13 changed, replaced, linked, locked or too large ones skipped whole");
+
+    // Stop keeps the rest.
+    MUST(RemoveDirectoryW(inBed(L"Del\\link\\node_modules")) && RemoveDirectoryW(inBed(L"Del\\behind")));
+    lookAgain();
+    tickAll();
+    MUST(!prepareSweep() && sweep.n > 20);
+    U kept = sweep.n;
+    sweep.phase = S_RUNS;
+    sweep.stop_ = 1;
+    runSweep(NULL);
+    for (U i = 0; i < sweep.n; i++)
+        MUST(sweep.item[i].state == T_SKIPPED && GetFileAttributesW(tossPath(sweep.item + i)) != INVALID_FILE_ATTRIBUTES);
+    // Windows managed files never get a tick, so they are never in a review.
+    for (U i = 0; i < sweep.n; i++)
+        MUST(sweep.item[i].rule < R_MANAGED);
+    // The guard says no when Windows would delete for good, and when the folder was swapped at the last moment.
+    Toss *t = tossed(L"Del\\added\\node_modules");
+    Guard g = {{&guardTable}, t};
+    MUST(gPreDelete(&g.face, 0, NULL) == E_ABORT && g.noBin && !g.swapped);
+    g.noBin = 0;
+    MUST(gPreDelete(&g.face, TSF_DELETE_RECYCLE_IF_POSSIBLE, NULL) == S_OK);
+    t->file.FileId.Identifier[0] ^= 1;
+    MUST(SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)));
+    MUST(FAILED(recycleOne(tossPath(t), &g)) && g.swapped && there(L"Del\\added\\node_modules\\a\\x.js"));
+    CoUninitialize();
+    endSweep();
+    printf("OK stop keeps the other %u items, and the last guard refuses a permanent delete and a swapped folder\n", kept);
+
+    // Once more without any trouble: what was skipped can be taken after a new scan.
+    lookAgain();
+    clean.find[findOf(entry(L"Del\\locked\\node_modules"))].ticked = 1;
+    MUST(!prepareSweep() && sweep.n == 1);
+    sweep.phase = S_RUNS;
+    runSweep(NULL);
+    ended(L"Del\\locked\\node_modules", T_MOVED, L"");
+    endSweep();
+    dropClean(&clean);
+}
+
+// The whole flow in a window: LumaTree --sweep <empty folder>. One phase per finished job.
+static int sweepPhase;
+static void sweepTestStart(const WCHAR *folder) {
+    DWORD n = GetFullPathNameW(folder, len(bed), bed, NULL);
+    MUST(n && n < 300 && PathIsDirectoryW(bed) && PathIsDirectoryEmptyW(bed));
+    swprintf(dataHome, len(dataHome), L"%ls\\data", bed);
+    putFolder(L"");
+    cleanBed = _wcsdup(inBed(L""));
+    cleanLeast = 1;
+    for (int i = 0; i < 9; i++) {
+        WCHAR s[40];
+        swprintf(s, len(s), L"app-%d", i);
+        project(s, 20000 - i * 1000);
+    }
+    plant(L"Del\\.git\\HEAD", 50, 0);
+    plant(L"Home\\Downloads\\old-setup.exe", 30000, 200);
+    plant(L"Windows.old\\Windows\\x.dll", 5000, 200);
+    plant(L"Mine\\letter.docx", 5000, 0);
+}
+static U tidyRow(const WCHAR *tail) {
+    U id = entry(tail);
+    for (U i = 0; i < tidyCount; i++)
+        if (tidy[i].kind == AT_ITEM && clean.find[tidy[i].find].id == id)
+            return i;
+    printf("not listed: %ls\n", tail);
+    MUST(!"listed");
+    return 0;
+}
+static void showAll(void) {
+    drawNow();
+    checkZones();
+}
+static void sweepSmoke(void) {
+    static Q before;
+    LONG_TEXT(s);
+    switch (sweepPhase++) {
+    case 0:
+        MUST(!page && !clean.ready);
+        setView(V_TREE);
+        return;
+    case 1:
+        pressKey('5', CTRL, 0);
+        MUST(view == V_CLEAN && busy); // The worker looks for suggestions.
+        return;
+    case 2: {
+        MUST(clean.ready && clean.n == 11 && !ticks.count);
+        focusResults();
+        MUST(focusKey == KEY(K_LIST, 4));
+        showAll();
+        MUST(findZone(KEY(K_CMD, CMD_REVIEW))->off && !findZone(KEY(K_CMD, RECYCLE_ITEMS)));
+        pressKey(VK_HOME, 0, 0);
+        MUST(tidyAt == 0 && tidy[0].kind == AT_HEAD);
+        pressKey(VK_DOWN, 0, 0);
+        MUST(tidy[tidyAt].kind == AT_ITEM && focusId == clean.find[tidy[tidyAt].find].id && !ticks.count);
+        pressKey(VK_SPACE, 0, 0);
+        MUST(ticks.count == 1);
+        pressKey(VK_SPACE, 0, 0);
+        MUST(!ticks.count);
+        // Neither Delete nor Ctrl+A does anything here.
+        pressKey(VK_DELETE, 0, 0);
+        pressKey(VK_DELETE, SHIFT, 0);
+        pressKey('A', CTRL, 0);
+        performSelection(RECYCLE_ITEMS);
+        performSelection(ERASE_ITEMS);
+        MUST(!modal() && !batch.ids && !ticks.count);
+        U rows = tidyCount; // Five of nine, then the line for the rest.
+        pressKey(VK_HOME, 0, 0);
+        pressKey(VK_LEFT, 0, 0);
+        MUST(tidyCount < rows);
+        pressKey(VK_RIGHT, 0, 0);
+        MUST(tidyCount == rows);
+        openTidy(G_DEPS, 1);
+        MUST(tidyCount == rows + 3);
+        pressKey(VK_HOME, 0, 0);
+        pressKey(VK_SPACE, 0, 0); // The whole category.
+        MUST(ticks.count == 9);
+        tickRow(tidyRow(L"Windows.old")); // Windows keeps this one.
+        MUST(ticks.count == 9);
+        U k = tidyRow(L"Del\\app-8\\node_modules");
+        speak(findZone(KEY(K_LIST, 4)), s, CAP);
+        tickRow(k);
+        MUST(ticks.count == 8);
+        showAll();
+        speak(findZone(KEY(K_CLEAN, 1)), s, CAP);
+        MUST(wcsstr(s, L"npm install") && wcsstr(s, L"Ticked"));
+        // The menu offers the same, and never a delete.
+        pickOnly(entry(L"Del\\app-8\\node_modules"));
+        selectionMenu((POINT){300, 300});
+        int add = 0;
+        for (int i = 0; i < pop.count; i++) {
+            add |= pop.item[i].cmd == CMD_TICK_THESE;
+            MUST(pop.item[i].cmd != RECYCLE_ITEMS && pop.item[i].cmd != ERASE_ITEMS && pop.item[i].cmd != NATIVE_MENU);
+        }
+        MUST(add);
+        cancelPopup();
+        run(CMD_TICK_THESE, 0);
+        MUST(ticks.count == 9);
+        pickOnly(entry(L"Mine"));
+        run(CMD_WHY_NOT, 0);
+        MUST(pop.kind == P_NOTICE);
+        showAll();
+        cancelPopup();
+        wcscpy(s, L"tree and map");
+        setView(V_TREE);
+        return;
+    }
+    case 3: { // Marks stay in the other views.
+        int shown = 0;
+        showAll();
+        for (int i = 0; i < columnCount; i++)
+            shown |= columns[i].id == C_CLEAN;
+        MUST(shown && ticks.count == 9);
+        setView(V_MAP);
+        request(0); // Changing between these views needs no work, so ask for the next phase.
+        return;
+    }
+    case 4:
+        showAll();
+        MUST(tileCount > 0 && showsClean());
+        setView(V_CLEAN);
+        request(0);
+        return;
+    case 5: // Ticks survive a refresh. The file moves every entry to another number.
+        putFile(L"Del\\aaa.txt", 100);
+        refreshNow();
+        return;
+    case 6:
+        if (busy || waiting || refreshing || entry(L"Del\\aaa.txt") == ALL || !clean.ready) {
+            sweepPhase--;
+            if (!busy && !waiting && !refreshing)
+                request(0);
+            return;
+        }
+        MUST(ticks.count == 9 && clean.n == 11);
+        tickRow(tidyRow(L"Home\\Downloads\\old-setup.exe"));
+        MUST(ticks.count == 10);
+        db.stale = 1; // A saved scan may be looked at only.
+        run(CMD_REVIEW, 0);
+        showAll();
+        MUST(!modal() && !sweep.phase && findZone(KEY(K_CMD, CMD_REVIEW))->off);
+        db.stale = 0;
+        run(CMD_REVIEW, 0);
+        MUST(pop.kind == P_REVIEW && sweep.phase == S_REVIEW && sweep.n == 10 && indexHeld());
+        before = sweep.frees;
+        MUST(before == ticks.frees && before > 0);
+        showAll();
+        for (int i = 0; i < 3; i++)
+            pressKey(VK_NEXT, 0, 0);
+        showAll();
+        MUST(pop.item[pop.cur].cmd == CMD_SWEEP_END); // Enter means no.
+        pressKey(VK_RETURN, 0, 0);
+        MUST(!modal() && !sweep.phase && !indexHeld() && there(L"Del\\app-0\\node_modules") && ticks.count == 10);
+        run(CMD_REVIEW, 0);
+        pressKey(VK_ESCAPE, 0, 0);
+        MUST(!modal() && !sweep.phase && there(L"Del\\app-0\\node_modules"));
+        run(CMD_REVIEW, 0);
+        putFile(L"Del\\app-3\\node_modules\\new.js", 10);
+        pressKey(VK_TAB, 0, 0);
+        MUST(pop.item[pop.cur].cmd == CMD_SWEEP_GO);
+        pressKey(VK_RETURN, 0, 0);
+        MUST(sweep.phase == S_RUNS && indexHeld() && pop.kind == P_REVIEW);
+        showAll();
+        return;
+    case 7: { // The results, while the list is made again behind them.
+        MUST(sweep.phase == S_DONE && pop.kind == P_REVIEW);
+        MUST(!there(L"Del\\app-0\\node_modules") && !there(L"Home\\Downloads\\old-setup.exe") && there(L"Del\\app-3\\node_modules\\a\\x.js") && there(L"Mine\\letter.docx"));
+        U moved = 0;
+        for (U i = 0; i < sweep.n; i++)
+            moved += sweep.item[i].state == T_MOVED;
+        MUST(moved == 9 && cleanedItems == 9 && sweep.frees < before && cleanedSpace == sweep.frees);
+        showAll();
+        MUST(clean.ready && clean.n == 2 && ticks.count == 1);
+        pressKey(VK_RETURN, 0, 0);
+        MUST(!modal() && !sweep.phase);
+        tryAdopt();
+        return;
+    }
+    default:
+        if (busy || again || waiting || refreshing || entry(L"Del\\app-3\\node_modules\\new.js") == ALL || !clean.ready) {
+            MUST(sweepPhase++ < 60);
+            if (!busy && !waiting && !refreshing)
+                refreshNow();
+            return;
+        }
+        MUST(clean.n == 2 && entry(L"Del\\app-0\\node_modules") == ALL);
+        showAll();
+        puts("OK window: keys, ticks, marks, refresh, review, removal and results");
+        PostQuitMessage(0);
+    }
+}
 static int cleanTest(const WCHAR *folder) {
     DWORD n = GetFullPathNameW(folder, len(bed), bed, NULL);
     if (!n || n > 300 || !PathIsDirectoryW(bed) || !PathIsDirectoryEmptyW(bed)) {
@@ -357,6 +717,7 @@ static int cleanTest(const WCHAR *folder) {
     cleanBed = _wcsdup(inBed(L""));
     checkRules();
     checkProtected();
+    checkSweep();
     puts("OK all cleanup checks");
     return 0;
 }
