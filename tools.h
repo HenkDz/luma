@@ -104,18 +104,18 @@ static void oneAction(int cmd, U id) {
             return;
         focusId = id;
         reveal((db.par[id] & DIR) ? id : parentId(id));
+        clearPicks();
         SetWindowTextW(edit, L"");
-        mode(1);
-        SetFocus(list);
+        setView(V_TREE);
+        focusResults();
         return;
     }
     if (cmd == TOGGLE_NODE) {
-        item(ListView_GetNextItem(list, -1, LVNI_SELECTED), 0);
+        toggleFolder(id);
         return;
     }
     if (cmd == SCAN_HERE) {
-        SetWindowTextW(pathBox, path);
-        start();
+        startAt(path);
         return;
     }
     acting = 1;
@@ -160,9 +160,9 @@ static void oneAction(int cmd, U id) {
     }
     acting = 0;
     if (!ok)
-        SetWindowTextW(status, L"Windows could not open this item. Press F5 to refresh.");
+        say(L"Windows could not open this item. Press F5 to refresh.");
     else if (cmd == NATIVE_MENU)
-        SetWindowTextW(status, L"Press F5 to refresh after changes made in Windows.");
+        say(L"Press F5 to refresh after changes made in Windows.");
 }
 static int contentsOf(U id) {
     U n = 0;
@@ -180,6 +180,4 @@ static int contentsOf(U id) {
     batch.command = RECYCLE_ITEMS;
     return 1;
 }
-static int rootSelected(void) {
-    return tree && db.hits && db.ids[0] == 0 && ListView_GetItemState(list, 0, LVIS_SELECTED);
-}
+static int rootPicked(void) { return isPicked(0); }

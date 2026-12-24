@@ -8,6 +8,7 @@ typedef struct {
     HRESULT result;
 } Selection;
 static Selection batch;
+static int rootPicked(void);
 #include "tools.h"
 static int byParent(const void *a, const void *b) {
     U x = *(const U *)a, y = *(const U *)b;
@@ -155,45 +156,60 @@ static DWORD WINAPI runBatch(void *ptr) {
     return 0;
 }
 static int testPrompts, batchContent;
+static void endAction(void);
+static void startBatch(void);
+// Ask once for the whole batch. Item 0 is "No"; it has the focus, and Esc and Enter both choose it.
 static int confirmBatch(Selection *s) {
-    WCHAR preview[4096], path[CAP];
-    int permanent = s->command == ERASE_ITEMS;
-    int off = swprintf(preview, len(preview), L"%ls %u selected item%ls%ls?\n\n",
-                       permanent ? L"Permanently delete" : L"Move", s->count,
-                       s->count == 1 ? L"" : L"s", permanent ? L"" : L" to the Recycle Bin");
-    if (s->command == RECYCLE_ITEMS && s->count && batchContent)
-        off = swprintf(preview, len(preview),
-                       L"Recycle all %u indexed children, including filtered items? The selected "
-                       L"folder itself will stay.\n\n",
-                       s->count);
+    static WCHAR path[CAP];
+    WCHAR title[160], body[3600], size[40], n[40];
+    int permanent = s->command == ERASE_ITEMS, off = 0;
     U shown = 0;
+    Q total = 0;
     for (U i = 0; i < s->count; i++) {
         if (!validTarget(s->ids[i], path, !permanent)) {
-            MessageBoxW(app,
-                        L"One or more paths changed, contain a link or are unsupported. Recycle "
-                        L"Bin requires a local fixed drive. No items were submitted.",
-                        L"Check selection", MB_OK | MB_ICONWARNING);
+            notice(L"Check the selection",
+                   L"At least one path has changed, contains a link or is not supported. The Recycle Bin "
+                   L"needs a local fixed drive. Nothing was changed. Press F5 to rescan, then try again.");
             return 0;
         }
-        if (shown < 8 && off < 3000) {
-            PathCompactPathExW(preview + off, path, 95, 0);
-            off += wcslen(preview + off);
-            preview[off++] = '\n';
+        total += metric()[s->ids[i]];
+        if (shown < 6 && off < 3000) {
+            if (PathCompactPathExW(body + off, path, 68, 0))
+                off += (int)wcslen(body + off);
+            body[off++] = '\n';
             shown++;
         }
     }
+    body[off] = 0;
+    bytes(total, size);
     if (shown < s->count)
-        off += swprintf(preview + off, len(preview) - off, L"... and %u more\n", s->count - shown);
-    swprintf(preview + off, len(preview) - off,
-             L"\nFolders include ALL contents, even hidden or filtered items. Nested selections "
-             L"are counted once.%ls",
-             permanent ? L"\n\nThis bypasses the Recycle Bin and cannot be undone." : L"");
+        swprintf(body + off, len(body) - off, L"and %ls more", countText(s->count - shown, n));
+    else if (off)
+        body[off - 1] = 0;
+    countText(s->count, n);
+    if (batchContent)
+        swprintf(title, len(title), L"Recycle all %ls items inside this folder?", n);
+    else
+        swprintf(title, len(title), permanent ? L"Permanently delete %ls item%ls?" : L"Move %ls item%ls to the Recycle Bin?",
+                 n, s->count == 1 ? L"" : L"s");
+    openPopup(P_CONFIRM, (Box){0});
+    lstrcpynW(pop.title, title, len(pop.title));
+    lstrcpynW(pop.body, body, len(pop.body));
+    swprintf(pop.note, len(pop.note), L"%ls. %lsFolders include everything in them now, even items that are hidden, "
+             L"filtered or new since the scan.%ls", size,
+             batchContent ? L"The folder itself stays. Items hidden by a filter are included. " : L"",
+             permanent ? L" This skips the Recycle Bin and cannot be undone." : L"");
+    pop.danger = permanent;
+    addItem(CMD_NO, 0, NULL, L"No, keep", NULL);
+    swprintf(body, 60, permanent ? L"Delete permanently" : L"Yes, recycle");
+    addItem(CMD_YES, 0, NULL, body, NULL)->danger = permanent;
+    pop.cur = 0;
+    announce(KEY(K_ITEM, 0));
     if (testing) {
         testPrompts++;
         return 0;
     }
-    return MessageBoxW(app, preview, permanent ? L"Delete permanently?" : L"Move to Recycle Bin?",
-                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+    return 1;
 }
 static void endAction(void) {
     free(batch.ids);
@@ -201,34 +217,30 @@ static void endAction(void) {
     acting = 0;
 }
 static void performSelection(int command) {
-    if (acting || busy || page)
+    if (acting || busy || page || modal())
         return;
-    U n = ListView_GetSelectedCount(list);
+    U n = pickedCount;
     if (!n)
         return;
-    if ((command == RECYCLE_ITEMS || command == ERASE_ITEMS || command == RECYCLE_CONTENTS) &&
-        rootSelected()) {
-        SetWindowTextW(status, L"The scan root is protected. Select items below it.");
+    if ((command == RECYCLE_ITEMS || command == ERASE_ITEMS || command == RECYCLE_CONTENTS) && rootPicked()) {
+        say(L"The scan root is protected. Select items below it.");
         return;
     }
     batch.ids = malloc(n * sizeof(U));
     if (!batch.ids) {
-        SetWindowTextW(status, L"Unable to allocate selection.");
+        say(L"Not enough memory for this selection.");
         return;
     }
-    acting = 1;
     batch.command = command;
     batchContent = command == RECYCLE_CONTENTS;
-    for (int i = -1; (i = ListView_GetNextItem(list, i, LVNI_SELECTED)) >= 0 && batch.count < n;)
-        if ((U)i < db.hits)
-            batch.ids[batch.count++] = db.ids[i];
+    batch.count = pickedIds(batch.ids, n);
     if (batch.count != n) {
         endAction();
         return;
     }
     if (command == COPY_PATHS) {
-        SetWindowTextW(status, copyPaths(batch.ids, n) ? L"Selected paths copied."
-                                                       : L"Unable to copy paths.");
+        int ok = copyPaths(batch.ids, n);
+        say(!ok ? L"The clipboard is busy. Try again." : n == 1 ? L"Path copied" : L"Paths copied");
         endAction();
         return;
     }
@@ -239,142 +251,116 @@ static void performSelection(int command) {
             oneAction(command, id);
         return;
     }
-    if (command == RECYCLE_CONTENTS &&
-        (n != 1 || !(db.par[batch.ids[0]] & DIR) || !contentsOf(batch.ids[0]))) {
-        SetWindowTextW(status, L"No indexed contents available.");
+    if (command == RECYCLE_CONTENTS && (n != 1 || !(db.par[batch.ids[0]] & DIR) || !contentsOf(batch.ids[0]))) {
+        say(L"This folder has no indexed contents.");
         endAction();
         return;
     }
     if (command == REVEAL_ITEMS) {
         if (FAILED(revealItems(batch.ids, n)))
-            SetWindowTextW(status, L"Explorer could not show every item.");
+            say(L"Explorer could not show every item. Press F5 to rescan.");
         endAction();
         return;
     }
     batch.count = reduceSelection(batch.ids, batch.count);
-    if (!batch.count || !confirmBatch(&batch) || testing) {
-        endAction();
+    if (batch.count && confirmBatch(&batch))
+        return; // startBatch or endAction follows the answer.
+    endAction();
+}
+static void startBatch(void) {
+    if (!batch.count || acting)
         return;
-    }
+    acting = 1;
     EnableWindow(app, FALSE);
-    SetWindowTextW(status, L"Processing selection in Windows...");
+    say(batch.command == ERASE_ITEMS ? L"Deleting..." : L"Moving to the Recycle Bin...");
     HANDLE thread = CreateThread(NULL, 0, runBatch, &batch, 0, NULL);
     if (thread)
         CloseHandle(thread);
     else {
         EnableWindow(app, TRUE);
         endAction();
-        SetWindowTextW(status, L"Could not start deletion.");
+        say(L"Could not start. Nothing was changed.");
     }
 }
 static void actionDone(void) {
     EnableWindow(app, TRUE);
-    if (FAILED(batch.result) || batch.skipped) {
-        WCHAR text[350];
-        swprintf(text, len(text),
-                 L"%u of %u selected paths remain or could not be verified.\nWindows reported "
-                 L"0x%08X. The scan will refresh.",
+    SetForegroundWindow(app);
+    int failed = FAILED(batch.result) || batch.skipped;
+    WCHAR text_[400], size[40];
+    Q total = 0;
+    for (U i = 0; i < batch.count; i++)
+        total += metric()[batch.ids[i]];
+    bytes(total, size);
+    if (failed)
+        swprintf(text_, len(text_),
+                 L"%u of %u selected paths are still there or could not be checked. Windows reported 0x%08X. "
+                 L"Luma is scanning again to show what is left.",
                  batch.skipped, batch.count, (unsigned)batch.result);
-        MessageBoxW(app, text, L"Operation incomplete", MB_OK | MB_ICONWARNING);
-    }
-    int refresh = FAILED(batch.result) || batch.skipped || !pruneItems(batch.ids, batch.count);
+    else
+        swprintf(text_, len(text_), batch.command == ERASE_ITEMS ? L"Deleted %ls permanently" : L"Moved %ls to the Recycle Bin", size);
+    int refresh = failed || !pruneItems(batch.ids, batch.count);
     endAction();
     if (!refresh) {
-        typesDirty = 1;
+        clearPicks();
+        mapDirty = typesDirty = 1;
+        while (bit(removed, mapRoot))
+            mapRoot = parentId(mapRoot);
+        say(text_);
         request(0);
         return;
     }
     wcscpy(nextPath, db.root);
-    SetWindowTextW(pathBox, nextPath);
     request(1);
+    if (failed)
+        notice(L"Not everything was moved", text_);
 }
+// The right-click menu. pt is in client pixels, or -1,-1 for the keyboard.
 static void selectionMenu(POINT pt) {
-    if (busy || page || acting)
+    if (busy || page || acting || !pickedCount)
         return;
     if (pt.x == -1 && pt.y == -1) {
-        int row = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
-        RECT r;
-        if (row < 0 || !ListView_GetItemRect(list, row, &r, LVIR_BOUNDS))
+        Zone *z = findZone(KEY(K_ROW, cursor));
+        if (!z)
             return;
-        pt = (POINT){r.left + D(65), r.bottom};
-        ClientToScreen(list, &pt);
-    } else {
-        LVHITTESTINFO hit = {.pt = pt};
-        ScreenToClient(list, &hit.pt);
-        int row = ListView_SubItemHitTest(list, &hit);
-        if (row < 0 || (U)row >= db.hits)
-            return;
-        if (!ListView_GetItemState(list, row, LVIS_SELECTED)) {
-            ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-            ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED,
-                                  LVIS_SELECTED | LVIS_FOCUSED);
-        }
+        pt = (POINT){(LONG)z->box.l + D(60), (LONG)z->box.b - D(4)};
     }
-    U n = ListView_GetSelectedCount(list);
-    if (!n)
-        return;
-    HMENU menu = CreatePopupMenu();
-    WCHAR title[80];
-    swprintf(title, len(title), L"%u selected", n);
-    AppendMenuW(menu, MF_GRAYED, 0, title);
-    U row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
-    if (row >= db.hits) {
-        DestroyMenu(menu);
-        return;
-    }
-    U id = db.ids[row];
-    int folder = (db.par[id] & DIR) != 0;
+    U n = pickedCount, id = 0;
+    pickedIds(&id, 1);
+    int folder = (db.par[id] & DIR) != 0, off = rootPicked();
+    WCHAR head[300], size[40];
+    openPopup(P_MENU, (Box){(float)pt.x, (float)pt.y - F(4), (float)pt.x, (float)pt.y - F(4)});
+    bytes(pickedBytes, size);
     if (n == 1) {
-        if (tree && folder && hasKids(id))
-            AppendMenuW(menu, MF_STRING, TOGGLE_NODE,
-                        expanded(id) ? L"Collapse\tEnter" : L"Expand\tEnter");
+        WCHAR name[200];
+        displayName(id, name, len(name));
+        swprintf(head, len(head), L"%ls,  %ls", name, size);
+    } else
+        swprintf(head, len(head), L"%u selected,  %ls", n, size);
+    addHead(head);
+    if (n == 1) {
+        if (folder && tree && hasKids(id))
+            addItem(TOGGLE_NODE, 0, expanded(id) ? L"\xe70e" : L"\xe70d", expanded(id) ? L"Collapse" : L"Expand", L"Enter");
         if (!tree)
-            AppendMenuW(menu, MF_STRING, EXPLORE_TREE, L"Show in folder tree");
-        AppendMenuW(menu, MF_STRING, OPEN_FOLDER,
-                    folder ? L"Open folder" : L"Open containing folder");
+            addItem(EXPLORE_TREE, 0, L"\xe8b7", L"Show in folder tree", NULL);
+        addItem(OPEN_FOLDER, 0, L"\xe838", folder ? L"Open folder" : L"Open containing folder", NULL);
     }
-    AppendMenuW(menu, MF_STRING, REVEAL_ITEMS, L"Select in Explorer\tCtrl+E");
-    AppendMenuW(menu, MF_STRING, COPY_PATHS, n > 1 ? L"Copy paths\tCtrl+C" : L"Copy path\tCtrl+C");
+    addItem(REVEAL_ITEMS, 0, L"\xe8a7", L"Select in Explorer", L"Ctrl+E");
+    addItem(COPY_PATHS, 0, L"\xe8c8", n > 1 ? L"Copy paths" : L"Copy path", L"Ctrl+C");
     if (n == 1) {
-        AppendMenuW(menu, MF_STRING, PROPS, L"Properties\tAlt+Enter");
-        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(menu, MF_STRING, PS_HERE, L"PowerShell here");
-        AppendMenuW(menu, MF_STRING, COMMAND_HERE, L"Command Prompt here");
+        addItem(PROPS, 0, L"\xe946", L"Properties", L"Alt+Enter");
+        addLine();
+        addItem(PS_HERE, 0, L"\xe756", L"PowerShell here", NULL);
+        addItem(COMMAND_HERE, 0, L"\xe756", L"Command Prompt here", NULL);
         if (folder)
-            AppendMenuW(menu, MF_STRING, SCAN_HERE, L"Scan this folder as root");
-        AppendMenuW(menu, MF_STRING, NATIVE_MENU, L"Windows Explorer menu...");
+            addItem(SCAN_HERE, 0, L"\xe721", L"Scan only this folder", NULL);
+        addItem(NATIVE_MENU, 0, L"\xe712", L"Windows Explorer menu...", NULL);
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    UINT style = rootSelected() ? MF_GRAYED : MF_STRING;
+    addLine();
     if (folder && n == 1 && hasKids(id))
-        AppendMenuW(menu, style, RECYCLE_CONTENTS, L"Recycle indexed contents...");
-    AppendMenuW(menu, style, RECYCLE_ITEMS, L"Move to Recycle Bin\tDel");
-    AppendMenuW(menu, style, ERASE_ITEMS, L"Delete permanently...\tShift+Del");
-    acting = 1;
-    int command =
-        testing ? GetMenuItemID(menu, GetMenuItemCount(menu) - 1)
-                : TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, app, NULL);
-    acting = 0;
-    DestroyMenu(menu);
-    if (command)
-        performSelection(command);
-}
-static LRESULT CALLBACK listProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR key, DWORD_PTR data) {
-    if (!page && !busy) {
-        if (m == WM_RBUTTONDOWN) {
-            SetFocus(h);
-            return 0;
-        }
-        if (m == WM_RBUTTONUP) {
-            POINT pt = {(short)LOWORD(l), (short)HIWORD(l)};
-            ClientToScreen(h, &pt);
-            selectionMenu(pt);
-            return 0;
-        }
-        if (m == WM_CONTEXTMENU) {
-            selectionMenu((POINT){(short)LOWORD(l), (short)HIWORD(l)});
-            return 0;
-        }
-    }
-    return DefSubclassProc(h, m, w, l);
+        addItem(RECYCLE_CONTENTS, 0, L"\xe74d", L"Recycle what is inside...", NULL)->off = off;
+    addItem(RECYCLE_ITEMS, 0, L"\xe74d", L"Move to Recycle Bin...", L"Del")->off = off;
+    addLine();
+    Item *last = addItem(ERASE_ITEMS, 0, L"\xe711", L"Delete permanently...", L"Shift+Del");
+    last->off = off;
+    last->danger = 1;
 }

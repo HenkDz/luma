@@ -1,0 +1,851 @@
+// What controls do, however they were reached: mouse, keyboard, palette or screen reader.
+static void jumpTo(U id) {
+    if (busy || !opened)
+        return;
+    focusId = id;
+    U p = id ? parentId(id) : 0;
+    if (matched) {
+        for (;;) {
+            folded[p >> 3] &= ~(1u << (p & 7));
+            if (!p)
+                break;
+            p = parentId(p);
+        }
+    } else
+        reveal(p);
+    clearPicks();
+    request(0);
+}
+static void focusResults(void) {
+    SetFocus(app);
+    focusKey = view == V_MAP ? KEY(K_MAP, 0) : KEY(K_LIST, 0);
+    announce(view == V_MAP ? focusKey : KEY(K_ROW, cursor));
+    redraw();
+}
+static void setTitle(void) {
+    SetWindowTextW(app, page == 2   ? L"Luma - Scanning"
+                        : page == 1 ? L"Luma - Choose a drive"
+                        : view == V_TREE ? L"Luma - Folder tree"
+                        : view == V_MAP  ? L"Luma - Disk map" : L"Luma - File list");
+}
+static void setView(int to) {
+    if (view == to)
+        return;
+    int was = tree;
+    view = to;
+    tree = view != V_LIST;
+    mapDirty = 1;
+    if (tree && sortBy == BY_DATE && was != tree)
+        sortBy = BY_SIZE, reverse = 0;
+    setTitle();
+    layout();
+    // Focus stays on something that still exists.
+    if (KIND(focusKey) == K_LIST || KIND(focusKey) == K_MAP)
+        focusKey = view == V_MAP ? KEY(K_MAP, 0) : KEY(K_LIST, 0);
+    if (was != tree) {
+        scrollPos = 0;
+        request(0);
+    }
+    redraw();
+}
+static void goUp(void) {
+    if (busy || !tree || !focusId)
+        return;
+    jumpTo(parentId(focusId));
+}
+static void startAt(const WCHAR *raw) {
+    static WCHAR path[CAP], trimmed[CAP];
+    lstrcpynW(trimmed, raw, CAP);
+    PathUnquoteSpacesW(trimmed);
+    DWORD n = GetFullPathNameW(trimmed, CAP, path, NULL);
+    if (!*trimmed || !n || n >= CAP - 16 || !PathIsDirectoryW(path)) {
+        WCHAR brief[120];
+        PathCompactPathExW(brief, trimmed, 70, 0);
+        swprintf(note, len(note), L"\x201c%ls\x201d is not a folder Luma can open. Check the path or pick a drive.", brief);
+        if (page != 1)
+            showPage(1);
+        announce(KEY(K_FACT, 9));
+        redraw();
+        return;
+    }
+    *note = 0;
+    if (wcscmp(nextPath, path))
+        SetWindowTextW(edit, L"");
+    wcscpy(nextPath, path);
+    if (n < len(rootsSeen[0])) {
+        int i = 0;
+        while (i < rootsCount && _wcsicmp(rootsSeen[i], path))
+            i++;
+        if (i == rootsCount)
+            i = rootsCount < len(rootsSeen) ? rootsCount++ : rootsCount - 1;
+        memmove(rootsSeen + 1, rootsSeen, i * sizeof *rootsSeen);
+        wcscpy(rootsSeen[0], path);
+    }
+    request(1);
+}
+static void choose(void) {
+    IFileOpenDialog *d = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&d)))
+        return;
+    d->lpVtbl->SetOptions(d, FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT);
+    if (SUCCEEDED(d->lpVtbl->Show(d, app))) {
+        IShellItem *s;
+        if (SUCCEEDED(d->lpVtbl->GetResult(d, &s))) {
+            PWSTR p = NULL;
+            if (SUCCEEDED(s->lpVtbl->GetDisplayName(s, SIGDN_FILESYSPATH, &p))) {
+                startAt(p);
+                CoTaskMemFree(p);
+            }
+            s->lpVtbl->Release(s);
+        }
+    }
+    d->lpVtbl->Release(d);
+}
+static void openHealth(Box anchor) {
+    PROCESS_MEMORY_COUNTERS_EX m = {0};
+    WCHAR a[40], b[40], c[40], took[40], s[1200];
+    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m);
+    swprintf(took, len(took), scanMs < 1000 ? L"%.0f ms" : L"%.1f s", scanMs < 1000 ? scanMs : scanMs / 1000);
+    int n = swprintf(s, len(s), L"%ls files in %ls folders\n%ls to scan,  %.1f ms for the last search\n%.0f MiB of memory in use",
+                     countText(db.files[0], a), countText(folderCount, b), took, queryMs, m.PrivateUsage / 1048576.);
+    if (db.links)
+        n += swprintf(s + n, len(s) - n, L"\n\n%ls links and cloud placeholders were skipped, so nothing is counted twice.", countText(db.links, c));
+    if (db.errors)
+        n += swprintf(s + n, len(s) - n, L"\n\n%ls locations could not be read. Windows usually blocks these without admin rights. Their size is missing from the totals.", countText(db.errors, c));
+    if (stop)
+        n += swprintf(s + n, len(s) - n, L"\n\nYou stopped this scan early. Press F5 to scan everything.");
+    if (db.limited)
+        swprintf(s + n, len(s) - n, L"\n\nLuma ran out of room for the index. Scan a smaller folder.");
+    openPopup(P_HEALTH, anchor);
+    lstrcpynW(pop.body, s, len(pop.body));
+}
+static Box boxOf(U key) {
+    Zone *z = findZone(key);
+    return z ? z->box : (Box){F(100), F(100), F(100), F(100)};
+}
+static void run(U cmd, U arg) {
+    int idle = !busy && !page && db.n;
+    if (cmd > CMD_SELECTION) {
+        performSelection((int)cmd);
+        return;
+    }
+    switch (cmd) {
+    case CMD_VIEW_TREE:
+    case CMD_VIEW_MAP:
+    case CMD_VIEW_LIST:
+        if (!page)
+            setView((int)cmd - CMD_VIEW_TREE);
+        break;
+    case CMD_MAP_FULL:
+        if (!page)
+            setView(view == V_MAP ? V_TREE : V_MAP);
+        break;
+    case CMD_PLACE:
+        if (idle)
+            openPlace(boxOf(KEY(K_CMD, CMD_PLACE)));
+        break;
+    case CMD_HOME:
+        if (!busy)
+            showPage(1), setTitle();
+        break;
+    case CMD_BACK:
+        if (!busy && db.n)
+            showPage(0), setTitle();
+        break;
+    case CMD_BROWSE:
+        if (!busy)
+            choose();
+        break;
+    case CMD_RESCAN:
+        if (!busy && db.n)
+            startAt(db.root);
+        break;
+    case CMD_STOP:
+        if (busy && job.scan) {
+            InterlockedExchange(&stop, 1);
+            rescan = 0;
+        }
+        break;
+    case CMD_UNITS:
+        if (idle) {
+            logical = !logical;
+            mapDirty = typesDirty = 1;
+            say(logical ? L"Showing logical file sizes" : L"Showing space used on disk");
+            request(0);
+        }
+        break;
+    case CMD_CLEAR:
+        setQuery(L"");
+        SetFocus(edit);
+        break;
+    case CMD_FILTER_KIND:
+    case CMD_FILTER_SIZE:
+    case CMD_FILTER_AGE:
+        if (!page)
+            openFilter((int)cmd, boxOf(KEY(K_CMD, cmd)));
+        break;
+    case CMD_QUICK:
+        if (idle && arg < len(quick))
+            openQuick((int)arg);
+        break;
+    case CMD_TERM:
+        if (arg >= 1000 && arg - 1000 < kindCount) {
+            WCHAR ext[40];
+            swprintf(ext, 40, L"ext:%hs", kinds[arg - 1000].ext);
+            acceptTerm(ext);
+        } else if (arg < len(terms))
+            acceptTerm(terms[arg].term);
+        SetFocus(edit);
+        break;
+    case CMD_RECENT:
+        if (!page && arg < (U)recentCount) {
+            WCHAR q[256];
+            wcscpy(q, recent[arg]);
+            setQuery(q);
+        }
+        break;
+    case CMD_SEARCH_FOR: {
+        WCHAR q[200];
+        GetWindowTextW(field, q, len(q));
+        setView(V_LIST);
+        setQuery(q);
+        break;
+    }
+    case CMD_PALETTE:
+        openPalette();
+        break;
+    case CMD_HEALTH:
+        if (idle)
+            openHealth(boxOf(KEY(K_CMD, CMD_HEALTH)));
+        break;
+    case CMD_SCAN_PATH:
+        if (!busy && arg < (U)rootsCount) {
+            WCHAR p[len(rootsSeen[0])];
+            wcscpy(p, rootsSeen[arg]);
+            startAt(p);
+        }
+        break;
+    case CMD_SCAN_DRIVE:
+        if (!busy && (int)arg < driveCount)
+            startAt(drives[arg].root);
+        break;
+    case CMD_SELECT_ALL:
+        pickAll();
+        break;
+    case CMD_CLEAR_PICKS:
+        if (idle && db.hits)
+            setCursor(cursor, REPLACE, 1);
+        break;
+    case CMD_FOLD_ALL:
+        if (idle && tree && !matched) {
+            memset(opened, 0, (db.n + 7) / 8);
+            mark(opened, 0);
+            focusId = scrollPos = 0;
+            request(0);
+        }
+        break;
+    case CMD_SORT:
+        if (idle) {
+            reverse = sortBy == (int)arg ? !reverse : 0;
+            sortBy = (int)arg;
+            request(0);
+        }
+        break;
+    case CMD_FOCUS_SEARCH:
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+        break;
+    case CMD_YES:
+        startBatch();
+        break;
+    case CMD_NO:
+        endAction();
+        break;
+    case CMD_MIN:
+        ShowWindow(app, SW_MINIMIZE);
+        break;
+    case CMD_MAX:
+        ShowWindow(app, IsZoomed(app) ? SW_RESTORE : SW_MAXIMIZE);
+        break;
+    case CMD_CLOSE:
+        PostMessageW(app, WM_CLOSE, 0, 0);
+        break;
+    }
+}
+// Close first, then act, so that a command can open the next popup.
+static void runItem(int i) {
+    if (!usable(i))
+        return;
+    Item it = pop.item[i];
+    int kind = pop.kind;
+    WCHAR hint[90];
+    wcscpy(hint, it.hint);
+    if (it.cmd == CMD_TOKEN) {
+        closePopup();
+        applyToken(it.arg, hint);
+        return;
+    }
+    if (it.cmd == CMD_SEARCH_FOR) { // Reads the palette text before it goes away.
+        run(it.cmd, it.arg);
+        closePopup();
+        return;
+    }
+    closePopup();
+    if (kind == P_MENU || kind == P_PALETTE)
+        SetFocus(app);
+    run(it.cmd, it.arg);
+}
+static void cancelPopup(void) {
+    int was = pop.kind;
+    closePopup();
+    if (was == P_CONFIRM)
+        endAction();
+}
+static void activate(U key) {
+    U arg = ARG(key);
+    switch (KIND(key)) {
+    case K_CMD:
+        if (page == 1 && arg == CMD_SCAN_DRIVE)
+            run(CMD_SCAN_DRIVE, selected);
+        else
+            run(arg & 0xffff, arg >> 16 ? (arg >> 16) - 1 : 0);
+        break;
+    case K_ITEM:
+        runItem((int)arg);
+        break;
+    case K_ROW:
+        if (busy || arg >= db.hits)
+            break;
+        if (tree)
+            toggleFolder(db.ids[arg]);
+        else if (db.par[db.ids[arg]] & DIR)
+            oneAction(EXPLORE_TREE, db.ids[arg]);
+        else { // Never run a file. Show it in Explorer.
+            U id = db.ids[arg];
+            if (FAILED(revealItems(&id, 1)))
+                say(L"This file is no longer there. Press F5 to rescan.");
+        }
+        break;
+    case K_TILE:
+        if (!busy && (int)arg < tileCount)
+            jumpTo(tiles[arg].id);
+        break;
+    case K_CRUMB:
+        if (!busy && arg < db.n) {
+            U id = arg;
+            mapZoom(id);
+            jumpTo(id);
+        }
+        break;
+    case K_HEAD:
+        if (page == 2) {
+            liveAscending = !liveAscending;
+            liveScroll = 0;
+        } else
+            run(CMD_SORT, arg);
+        break;
+    case K_FAMILY:
+        if (!busy && arg < FAMILIES) {
+            WCHAR t[40];
+            swprintf(t, 40, L"kind:%hs", families[arg].term);
+            toggleToken(t);
+        }
+        break;
+    case K_TYPE:
+        if (!busy && arg < kindCount) {
+            WCHAR t[40];
+            swprintf(t, 40, L"ext:%hs", kinds[arg].ext);
+            toggleToken(t);
+        }
+        break;
+    case K_DRIVE:
+        if ((int)arg < driveCount) {
+            selected = (int)arg;
+            *note = 0;
+        }
+        break;
+    case K_BRANCH:
+        AcquireSRWLockExclusive(&gate);
+        if (arg < discovered) {
+            liveTouched = 1;
+            branches[arg].open ^= 1;
+        }
+        ReleaseSRWLockExclusive(&gate);
+        break;
+    }
+    redraw();
+}
+
+// Keyboard ---------------------------------------------------------------------------------
+enum { CTRL = 1, SHIFT = 2, ALT = 4 };
+static void tabTo(int back) {
+    if (!zoneCount)
+        return;
+    int inEdit = GetFocus() == edit, n = zoneCount, i = -1;
+    if (!inEdit)
+        for (int k = popupZone; k < n; k++)
+            if (zones[k].key == focusKey)
+                i = k;
+    // The search box is a stop between the title row and the view switch.
+    int gate_ = -1;
+    for (int k = 0; !page && k < n; k++)
+        if (zones[k].key == KEY(K_CMD, CMD_RESCAN))
+            gate_ = k;
+    if (inEdit)
+        i = back ? gate_ + 1 : gate_;
+    for (int step = 0; step < n; step++) {
+        if (!inEdit && !page && !modal() && ((!back && i == gate_) || (back && i == gate_ + 1))) {
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            return;
+        }
+        i += back ? -1 : 1;
+        i = (i + n) % n;
+        inEdit = 0;
+        if (zones[i].tab && !zones[i].off && i >= popupZone) {
+            SetFocus(app);
+            focusKey = zones[i].key;
+            announce(KIND(focusKey) == K_LIST && !page ? KEY(K_ROW, cursor) : focusKey);
+            redraw();
+            return;
+        }
+    }
+}
+static void moveRows(int vk, int mods) {
+    if (busy || !db.hits)
+        return;
+    int page_ = max(1, (int)(tall(listBody) / rowHeight()) - 1);
+    long long to = cursor;
+    to += vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -page_ : vk == VK_NEXT ? page_ : 0;
+    if (vk == VK_HOME)
+        to = 0;
+    if (vk == VK_END)
+        to = db.hits - 1;
+    to = max(0, min(to, (long long)db.hits - 1));
+    setCursor((U)to, mods & SHIFT ? RANGE : mods & CTRL ? MOVE_ONLY : REPLACE, 1);
+}
+static int popupKey(int vk, int mods) {
+    int typing = GetFocus() == field || GetFocus() == edit, dialog = pop.kind == P_CONFIRM || pop.kind == P_NOTICE;
+    if (vk == VK_ESCAPE) {
+        cancelPopup();
+        return 1;
+    }
+    if (vk == VK_DOWN || vk == VK_UP || (dialog && (vk == VK_LEFT || vk == VK_RIGHT)) || (vk == VK_TAB && pop.kind != P_SUGGEST)) {
+        if (pop.kind == P_SUGGEST && vk == VK_UP && pop.cur <= 1) {
+            pop.cur = -1;
+            redraw();
+        } else if (vk == VK_TAB)
+            movePopup(mods & SHIFT ? -1 : 1);
+        else
+            movePopup(vk == VK_DOWN || vk == VK_LEFT ? 1 : -1);
+        return 1;
+    }
+    if (vk == VK_TAB && pop.kind == P_SUGGEST && pop.count) {
+        int i = 0;
+        while (i < pop.count && !usable(i))
+            i++;
+        runItem(pop.cur >= 0 ? pop.cur : i);
+        return 1;
+    }
+    if (vk == VK_RETURN || (vk == VK_SPACE && !typing)) {
+        if (pop.kind == P_PLACE && pop.cur < 0) {
+            WCHAR path[CAP];
+            GetWindowTextW(field, path, CAP);
+            closePopup();
+            startAt(path);
+        } else if (usable(pop.cur))
+            runItem(pop.cur);
+        else if (pop.kind == P_SUGGEST) {
+            closePopup();
+            return 0;
+        } else if (pop.kind == P_HEALTH)
+            closePopup();
+        return 1;
+    }
+    if (typing && pop.kind != P_SUGGEST)
+        return 0; // Text editing keys.
+    return pop.kind != P_SUGGEST;
+}
+// Returns 1 when the key was used.
+static int pressKey(int vk, int mods, int repeat) {
+    HWND f = GetFocus();
+    int ctrl = mods & CTRL, results = !page && !busy, old = keyboardUsed;
+    if (vk != VK_CONTROL && vk != VK_SHIFT && vk != VK_MENU)
+        keyboardUsed = 1;
+    if (!old)
+        redraw();
+    if (acting)
+        return 1;
+    if (ctrl && vk == 'K') {
+        if (pop.kind == P_PALETTE)
+            closePopup();
+        else if (!modal())
+            openPalette();
+        return 1;
+    }
+    if (pop.kind && popupKey(vk, mods))
+        return 1;
+    if (vk == VK_TAB && !ctrl) {
+        tabTo(mods & SHIFT);
+        return 1;
+    }
+    if (page) {
+        if (vk == VK_ESCAPE) {
+            if (page == 2)
+                run(CMD_STOP, 0);
+            else if (db.n)
+                run(CMD_BACK, 0);
+            return 1;
+        }
+        if (page == 1 && focusKey == KEY(K_LIST, 1) && vk >= VK_LEFT && vk <= VK_DOWN) {
+            moveDrive(vk);
+            return 1;
+        }
+        if (page == 1 && !mods && vk >= 'A' && vk <= 'Z')
+            for (int i = 0; i < driveCount; i++)
+                if (drives[i].root[0] == vk) {
+                    selected = i;
+                    announce(KEY(K_DRIVE, i));
+                    redraw();
+                    return 1;
+                }
+        if (page == 1 && vk >= VK_LEFT && vk <= VK_DOWN) {
+            focusKey = KEY(K_LIST, 1);
+            redraw();
+            return 1;
+        }
+        if (vk == VK_RETURN || vk == VK_SPACE) {
+            if (KIND(focusKey) == K_LIST && page == 1)
+                run(CMD_SCAN_DRIVE, selected);
+            else if (focusKey)
+                activate(focusKey);
+            return 1;
+        }
+        return 0;
+    }
+    if (ctrl && vk >= '1' && vk <= '3') {
+        run(CMD_VIEW_TREE + vk - '1', 0);
+        return 1;
+    }
+    if (ctrl && (vk == 'F' || vk == 'L')) {
+        run(vk == 'F' ? CMD_FOCUS_SEARCH : CMD_PLACE, 0);
+        return 1;
+    }
+    if (vk == VK_F5) {
+        run(CMD_RESCAN, 0);
+        return 1;
+    }
+    if (vk == VK_F11) {
+        run(CMD_MAP_FULL, 0);
+        return 1;
+    }
+    if (vk == VK_ESCAPE) {
+        WCHAR q[4];
+        if (GetWindowTextW(edit, q, 4))
+            setQuery(L"");
+        else if (pickedCount > 1)
+            run(CMD_CLEAR_PICKS, 0);
+        else if (view == V_MAP)
+            setView(V_TREE);
+        return 1;
+    }
+    if (f == edit) {
+        if (vk == VK_DOWN) {
+            WCHAR q[4];
+            if (!GetWindowTextW(edit, q, 4) && pop.kind != P_SUGGEST && mods & ALT)
+                suggest();
+            else {
+                remember();
+                focusResults();
+            }
+            return 1;
+        }
+        if (vk == VK_RETURN) {
+            remember();
+            focusResults();
+            return 1;
+        }
+        return 0;
+    }
+    int list = focusKey == KEY(K_LIST, 0), map = focusKey == KEY(K_MAP, 0);
+    if (results && (list || map || KIND(focusKey) != K_CMD || (vk == VK_DELETE && pickedCount))) {
+        if (vk == VK_DELETE) {
+            if (!repeat)
+                performSelection(mods & SHIFT ? ERASE_ITEMS : RECYCLE_ITEMS);
+            return 1;
+        }
+        if (ctrl && vk == 'E') {
+            performSelection(REVEAL_ITEMS);
+            return 1;
+        }
+        if (ctrl && vk == 'C') {
+            performSelection(COPY_PATHS);
+            return 1;
+        }
+        if (ctrl && vk == 'A') {
+            pickAll();
+            return 1;
+        }
+        if (mods & ALT && vk == VK_RETURN) {
+            performSelection(PROPS);
+            return 1;
+        }
+        if (vk == VK_APPS || (vk == VK_F10 && mods & SHIFT)) {
+            selectionMenu((POINT){-1, -1});
+            return 1;
+        }
+    }
+    if (!results)
+        return 0;
+    if (map) {
+        if (vk >= VK_LEFT && vk <= VK_DOWN) {
+            mapStep(vk);
+            return 1;
+        }
+        if ((vk == VK_RETURN || vk == VK_OEM_PLUS || vk == VK_ADD) && (db.par[focusId] & DIR)) {
+            mapZoom(focusId);
+            return 1;
+        }
+        if (vk == VK_BACK || vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+            U up = parentId(mapRoot);
+            focusId = mapRoot;
+            mapZoom(up);
+            jumpTo(focusId);
+            return 1;
+        }
+    }
+    if (list && cursor < db.hits) {
+        U id = db.ids[cursor];
+        switch (vk) {
+        case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END:
+            if (vk == VK_UP && !cursor && !mods)
+                run(CMD_FOCUS_SEARCH, 0);
+            else
+                moveRows(vk, mods);
+            return 1;
+        case VK_SPACE:
+            setCursor(cursor, TOGGLE, 1);
+            return 1;
+        case VK_RETURN:
+            activate(KEY(K_ROW, cursor));
+            return 1;
+        case VK_BACK:
+            goUp();
+            return 1;
+        case VK_LEFT:
+        case VK_RIGHT:
+            if (!tree)
+                return 1;
+            if (hasKids(id) && !!expanded(id) != (vk == VK_RIGHT))
+                toggleFolder(id);
+            else if (vk == VK_LEFT)
+                goUp();
+            else if (cursor + 1 < db.hits && parentId(db.ids[cursor + 1]) == id)
+                setCursor(cursor + 1, REPLACE, 1);
+            return 1;
+        }
+    }
+    if ((vk == VK_RETURN || vk == VK_SPACE) && focusKey && !list && !map) {
+        activate(focusKey);
+        return 1;
+    }
+    if (KIND(focusKey) == K_CRUMB && vk == VK_BACK) {
+        goUp();
+        return 1;
+    }
+    return 0;
+}
+
+// Mouse ------------------------------------------------------------------------------------
+static float grabbed; // Distance from the thumb's top, or from the divider.
+static void setHot(U key) {
+    if (key == hot)
+        return;
+    hot = key;
+    hotGlide = (Glide){.from = 0, .to = 1, .start = now(), .ms = 110};
+    tipAt = now();
+    if (KIND(key) == K_CMD || KIND(key) == K_TILE)
+        SetTimer(app, 5, KIND(key) == K_CMD ? 500 : 260, NULL);
+    if (KIND(key) == K_ITEM && pop.kind && usable((int)ARG(key)))
+        pop.cur = (int)ARG(key);
+    redraw();
+}
+static U under(POINT p) {
+    U key = zoneAt(p);
+    if (!modal() && !page && !(KIND(key) == K_ITEM || KIND(key) == K_POPUP)) {
+        U part = ringAt(p);
+        if (part)
+            return part;
+        if (key == KEY(K_MAP, 0) && !busy && tileAt(p) >= 0)
+            return KEY(K_TILE, tileAt(p));
+    }
+    return key;
+}
+static void mouseMove(POINT p, int buttons) {
+    mouse = p;
+    if (buttons & MK_LBUTTON && KIND(pressed) == K_SCROLL) {
+        double room = tall(listBody) - tall(thumb);
+        drift = (Glide){0};
+        if (room > 1)
+            scrollPos = max(0, min(1, (p.y - grabbed - listBody.t) / room)) * scrollLimit();
+        redraw();
+        return;
+    }
+    if (buttons & MK_LBUTTON && KIND(pressed) == K_SPLIT) {
+        float m = F(16);
+        split = max(.24f, min(.76f, (p.x - grabbed - m) / (at.win.r - 2 * m)));
+        layout();
+        redraw();
+        return;
+    }
+    TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE, app, 0};
+    if (!driven) // Posted moves have no real pointer to track.
+        TrackMouseEvent(&track);
+    U was = hot;
+    setHot(under(p));
+    if (KIND(hot) == K_TILE && hot == was)
+        redraw(); // The detail card follows the pointer.
+}
+static void mouseDown(POINT p, int mods, int twice) {
+    keyboardUsed = 0;
+    U key = under(p);
+    if (pop.kind && KIND(key) != K_ITEM && KIND(key) != K_POPUP) {
+        int was = pop.kind;
+        cancelPopup();
+        if (was != P_SUGGEST)
+            return;
+    }
+    if (KIND(key) != K_ITEM && KIND(key) != K_POPUP)
+        SetFocus(app);
+    if (KIND(key) == K_TILE)
+        zoom.start = 0; // A click cuts the camera move short.
+    pressed = key;
+    SetCapture(app);
+    Zone *z = findZone(key);
+    if (z && z->tab)
+        focusKey = key;
+    switch (KIND(key)) {
+    case K_SCROLL:
+        grabbed = within(thumb, p) || p.y == thumb.t ? p.y - thumb.t : tall(thumb) / 2;
+        mouseMove(p, MK_LBUTTON);
+        break;
+    case K_SPLIT:
+        grabbed = p.x - (at.grip.l + at.grip.r) / 2;
+        break;
+    case K_ROW: {
+        focusKey = KEY(K_LIST, 0);
+        U row = ARG(key);
+        if (busy || row >= db.hits)
+            break;
+        U id = db.ids[row];
+        float x = columns[columnCount - 1].l + min(tree ? depthOf(id) : 0, 60) * F(18);
+        int chevron = tree && hasKids(id) && p.x < x + F(20) && p.x >= x - F(6);
+        if (twice && !chevron && !(mods & (CTRL | SHIFT))) {
+            activate(key);
+            break;
+        }
+        setCursor(row, mods & SHIFT ? RANGE : mods & CTRL ? TOGGLE : REPLACE, 1);
+        if (chevron && !(mods & (CTRL | SHIFT)))
+            toggleFolder(id);
+        break;
+    }
+    case K_TILE:
+        focusKey = KEY(K_MAP, 0);
+        if (busy || (int)ARG(key) >= tileCount)
+            break;
+        if (twice && (db.par[tiles[ARG(key)].id] & DIR)) {
+            U id = tiles[ARG(key)].id;
+            mapZoom(id);
+            jumpTo(id);
+        } else
+            activate(key);
+        break;
+    case K_DRIVE:
+        focusKey = KEY(K_LIST, 1);
+        activate(key);
+        if (twice)
+            run(CMD_SCAN_DRIVE, selected);
+        break;
+    case K_BRANCH:
+        activate(key);
+        break;
+    }
+    redraw();
+}
+static void mouseUp(POINT p) {
+    U key = pressed;
+    pressed = 0;
+    if (GetCapture() == app)
+        ReleaseCapture();
+    int kind = KIND(key);
+    int waits = kind == K_CMD || kind == K_ITEM || kind == K_CRUMB || kind == K_HEAD || kind == K_FAMILY || kind == K_TYPE;
+    if (key && waits && under(p) == key)
+        activate(key);
+    redraw();
+}
+static void rightClick(POINT p) {
+    if (modal()) {
+        cancelPopup();
+        return;
+    }
+    keyboardUsed = 0;
+    if (page || busy)
+        return;
+    U key = under(p);
+    if (KIND(key) == K_ROW && ARG(key) < db.hits) {
+        SetFocus(app);
+        focusKey = KEY(K_LIST, 0);
+        if (!isPicked(db.ids[ARG(key)]))
+            setCursor(ARG(key), REPLACE, 1);
+        selectionMenu(p);
+    } else if (KIND(key) == K_TILE && (int)ARG(key) < tileCount) {
+        // Select first. The menu opens once the tree has caught up.
+        U id = tiles[ARG(key)].id;
+        SetFocus(app);
+        focusKey = KEY(K_MAP, 0);
+        menuAt = p;
+        menuWaits = 1;
+        jumpTo(id);
+    }
+}
+static void wheel(POINT p, int delta) {
+    int lines = delta > 0 ? -1 : 1;
+    if (pop.kind && within(pop.box, p)) {
+        pop.top = max(0, min(pop.count - pop.shown, pop.top + lines * 2));
+        if (pop.cur >= 0)
+            pop.cur = max(pop.top, min(pop.cur, pop.top + pop.shown - 1));
+        redraw();
+        return;
+    }
+    if (modal())
+        return;
+    if (page == 1) {
+        driveTop += lines;
+        int first = driveTop * driveColumns; // Bring the choice along so it stays visible.
+        if (selected < first && first < driveCount)
+            selected = first;
+        redraw();
+        return;
+    }
+    if (page == 2) {
+        if (lines < 0 || liveMore)
+            liveScroll = max(0, liveScroll + 3 * lines);
+        redraw();
+        return;
+    }
+    if (within(typeArea, p) && wide(at.types) > 0)
+        typeOffset = max(0, typeOffset + lines), redraw();
+    else if (within(at.map, p) && !busy) {
+        int i = tileAt(p);
+        if (delta > 0 && i >= 0) {
+            U id = tiles[i].id, step = (db.par[id] & DIR) ? id : parentId(id);
+            // One folder per notch, toward the pointer.
+            while (step != mapRoot && parentId(step) != mapRoot && step)
+                step = parentId(step);
+            if (step != mapRoot && now() - wheelAt > 160)
+                wheelAt = now(), mapZoom(step);
+        } else if (delta < 0 && mapRoot && now() - wheelAt > 160)
+            wheelAt = now(), mapZoom(parentId(mapRoot));
+    } else if (within(at.list, p))
+        scrollTo(scrollPos - delta / 120. * 3 * rowHeight(), 1);
+}
