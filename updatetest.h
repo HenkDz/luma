@@ -2,13 +2,13 @@
 // it. A published Luma.exe has none of these options, and inspect_exe.py fails the build if one shows up there.
 #ifdef LUMA_TEST
 static WCHAR rigClass[40];
-// port=N,tls=1,full=1,stop=N,hidden=1,quick=1,timeout=SECONDS,act=N
+// port=N,tls=1,full=1,stop=N,hidden=1,quick=1,timeout=SECONDS,act=N,view=N
 static void readRig(const WCHAR *s) {
     struct {
         const WCHAR *name;
         int *to;
     } all[] = {{L"port=", &rig.port}, {L"tls=", &rig.tls}, {L"full=", &rig.full}, {L"stop=", &rig.stop}, {L"hidden=", &rig.hidden},
-               {L"quick=", &rig.quick}, {L"timeout=", &rig.timeout}, {L"act=", &rig.act}, {L"plain=", &rig.plain}};
+               {L"quick=", &rig.quick}, {L"timeout=", &rig.timeout}, {L"act=", &rig.act}, {L"plain=", &rig.plain}, {L"view=", &rig.view}};
     for (int i = 0; i < len(all); i++) {
         const WCHAR *at = wcsstr(s, all[i].name);
         if (at)
@@ -40,6 +40,8 @@ static void autopilot(void) {
         if (!busy && !refreshing && (taking.homeless ? ticks > 20 : 1)) {
             char root[900] = "";
             WideCharToMultiByte(CP_UTF8, 0, page ? L"-" : db.root, -1, root, sizeof root, NULL, NULL);
+            if (view == V_DIFF) // The history has to be there again as well.
+                rigSays("bars %d\n", trail.ready && trailFits() && change.ready ? trail.n : -1);
             rigSays("new %ls view=%d root=%s homeless=%d keep=%d\n", versionText(up.own, v), view, root, taking.homeless, keeping());
             if (!taking.homeless)
                 DestroyWindow(app);
@@ -70,6 +72,10 @@ static void autopilot(void) {
     if (!step) {
         if (busy || refreshing)
             return;
+        if (rig.view && view != rig.view) {
+            setView(rig.view);
+            return;
+        }
         step = 1;
         run(CMD_UPDATE_CHECK, 0);
         return;

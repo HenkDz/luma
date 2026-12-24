@@ -1,0 +1,63 @@
+/// The history of one item across the saved summaries.
+namespace lens
+
+/// Where a path number is in a summary, or all ones.
+@export("lens_seek")
+pub fn seek_key(keys: [u64], key: u64) -> u32 {
+    for i in 0u64..keys.len() { if keys[i] == key { return i.to_u32() } }
+    4294967295
+}
+
+/// Finds the pair of neighboring scans between which most of the change since `from` happened.
+/// Sizes run from the oldest scan to now. Scans that say nothing about the item have known = 0 and are
+/// passed over, so the pair may lie further apart. Returns 0 when there is nothing to add: no change, or only
+/// one step. 1: more than half of the change came in one step. 2: it came in several, `pair` is the largest.
+/// 3: that step is larger than the whole change, because some of it was undone again.
+@export("lens_leap")
+pub fn leap(sizes: [u64], known: [u8], from: u32, mut pair: [u32]) -> u32 {
+    let start = from.to_u64()
+    if start >= sizes.len() || known[start] == 0 { return 0 }
+    let end = start
+    for i in start+1..sizes.len() { if known[i] != 0 { end = i } }
+    let up = sizes[end] > sizes[start]
+    let total = if up { sizes[end]-sizes[start] } else { sizes[start]-sizes[end] }
+    let best = 0u64
+    let steps = 0u64
+    let last = start
+    for i in start+1..end+1 {
+        if known[i] == 0 { continue }
+        steps += 1
+        let same = if up { sizes[i] > sizes[last] } else { sizes[i] < sizes[last] }
+        let size = if !same { 0u64 } else if up { sizes[i]-sizes[last] } else { sizes[last]-sizes[i] }
+        if size > best {
+            best = size
+            pair[0] = last.to_u32()
+            pair[1] = i.to_u32()
+        }
+        last = i
+    }
+    if total == 0 || steps < 2 { return 0 }
+    if best > total { 3 } else if best > total/2 { 1 } else { 2 }
+}
+
+test "an item is found by its path number" {
+    assert seek_key([7u64,9u64,4u64],4) == 2 && seek_key([7u64,9u64],5) == 4294967295
+}
+test "the step that explains a change" {
+    let pair = [0u32;2]
+    let all = [1u8;5]
+    // Most of it in one step.
+    assert leap([10u64,20u64,21u64,35u64,39u64],all,1,mut pair) == 1 && pair[0] == 2 && pair[1] == 3
+    // Shrinking works the same way.
+    assert leap([90u64,80u64,30u64,29u64,28u64],all,0,mut pair) == 1 && pair[0] == 1 && pair[1] == 2
+    // Even growth has a largest step, but it does not explain the rest.
+    assert leap([0u64,10u64,20u64,31u64,41u64],all,0,mut pair) == 2 && pair[0] == 2
+    // Up by 50 and down by 40.
+    assert leap([10u64,60u64,20u64,20u64,20u64],all,0,mut pair) == 3 && pair[1] == 1
+    // An unreadable scan widens the span instead of looking like a drop.
+    assert leap([10u64,11u64,0u64,50u64,50u64],[1u8,1u8,0u8,1u8,1u8],0,mut pair) == 1 && pair[0] == 1 && pair[1] == 3
+    // Nothing to say.
+    assert leap([5u64,5u64,5u64,5u64,5u64],all,0,mut pair) == 0
+    assert leap([1u64,2u64,3u64,4u64,9u64],all,3,mut pair) == 0
+    assert leap([1u64,2u64],[0u8,1u8],0,mut pair) == 0
+}

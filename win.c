@@ -7,6 +7,7 @@
 // seek.h   search and filters  popup.h  menus, palette     actions.h, tools.h  file actions
 // command.h  command list      links.h  shared space       keep.h  saved scans on disk
 // change.h   what changed      trend.h  Changes view       renew.h open, refresh and save
+// trail.h    sizes over time   history.h  chart of saved scans
 // wire.h     GitHub by HTTPS     release.h  checks what came     update.h  installs a new version
 // offer.h    updates on screen
 // clean.h    what may go       tidy.h   Cleanup view       sweep.h checks and recycles
@@ -48,6 +49,7 @@ static struct { // One request for the worker.
     int hierarchy, scan, order, reverse, clean;
     U scope;
     int compare;    // Compare with this earlier scan as well.
+    int trail;      // Read all summaries for the history, see trail.h.
     WCHAR past[70];
     char query[4096];
 } job;
@@ -55,6 +57,7 @@ static struct { // One request for the worker.
 #include "tree.h"
 #include "types.h"
 #include "change.h"
+#include "trail.h"
 static void displayName(U id, WCHAR *out, int cap);
 #include "clean.h"
 static void search(void) {
@@ -105,6 +108,7 @@ static void takeClean(Clean *c);
 #include "seek.h"
 #include "spectrum.h"
 #include "home.h"
+#include "history.h"
 #include "trend.h"
 #include "tidy.h"
 #include "live.h"
@@ -153,6 +157,8 @@ static DWORD WINAPI work(void *unused) {
         else
             nextChange.failed = 1;
     }
+    if (job.trail)
+        loadTrail(&nextTrail);
     PostMessageW(app, DONE, 0, 0);
     return 0;
 }
@@ -184,7 +190,7 @@ static void request(int fresh) {
     if (!kind && !db.n)
         return;
     job.scan = kind;
-    job.compare = 0;
+    job.compare = job.trail = 0;
     queued = 0;
     if (kind)
         rescan = 0;
@@ -225,6 +231,10 @@ static void request(int fresh) {
                 job.compare = 1;
             }
         trendDue = 0;
+    }
+    if (!job.scan && needsTrail()) {
+        planTrail(&nextTrail);
+        job.trail = 1;
     }
     job.clean = needsClean();
     treeLate = 0;
@@ -274,7 +284,16 @@ static void updateView(void) {
         dropChange(&change);
         change = nextChange;
         ZeroMemory(&nextChange, sizeof nextChange);
+        listTrend(); // The old rows point into the old comparison, and another request may follow at once.
         mapDirty = 1;
+    }
+    if (job.trail) {
+        dropTrail(&trail);
+        trail = nextTrail;
+        ZeroMemory(&nextTrail, sizeof nextTrail);
+        trailLoads++;
+        if (!pastCount) // Deleted while they were being read.
+            dropTrail(&trail);
     }
     if (job.clean)
         takeClean(&nextClean);
@@ -319,7 +338,7 @@ static void updateView(void) {
     cursor = anchor = row;
     if (db.hits) {
         focusId = db.ids[row];
-        if (!pickedCount && (tree || had || scanned))
+        if (!pickedCount && !lost.depth && (tree || had || scanned))
             pickOnly(focusId);
         if (scanned && tree) {
             // Start on the folder that matters and show it whole.
@@ -371,6 +390,7 @@ static void updateView(void) {
 #include "selftest.h"
 #include "keeptest.h"
 #include "cleantest.h"
+#include "trailtest.h"
 #include "updatetest.h"
 
 // The system draws hint text too dark for this background, so draw it here.
@@ -446,8 +466,9 @@ static LRESULT hitFrame(HWND h, WPARAM w, LPARAM l) {
     }
     if (p.y < frameThickness() && !IsZoomed(h))
         return HTTOP;
-    float band = page ? F(46) : at.head;
-    if (p.y < band && !modal() && !zoneAt(p) && !(!page && within(at.search, p)))
+    // Also around an open dialog. Somebody may want to look at what is behind the window before answering.
+    float band = page ? F(120) : at.head;
+    if (p.y < band && dragsAt(p) && (modal() || page || !within(at.search, p)))
         return HTCAPTION;
     return HTCLIENT;
 }
@@ -539,7 +560,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             redraw();
             return 0;
         }
-        if (pop.kind)
+        if (pop.kind && !modal()) // A menu closes. A dialog waits for its answer.
             cancelPopup();
         break;
     case WM_NCLBUTTONUP:
@@ -650,7 +671,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == HTCLIENT && (HWND)w == h) {
             U k = KIND(hot);
             int hand = k == K_CMD || k == K_CRUMB || k == K_HEAD || k == K_FAMILY || k == K_TYPE || k == K_ITEM ||
-                       k == K_TILE || k == K_DRIVE || k == K_BRANCH || k == K_CHANGE || k == K_CLEAN || k == K_TICK || k == K_PAGE;
+                       k == K_TILE || k == K_DRIVE || k == K_BRANCH || k == K_CHANGE || k == K_BAR || k == K_CLEAN || k == K_TICK || k == K_PAGE;
             SetCursor(LoadCursor(NULL, k == K_SPLIT ? IDC_SIZEWE : hand ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -690,6 +711,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             renewSmoke();
         else if (testing && !busy && testing == 4)
             sweepSmoke();
+        else if (testing && !busy && testing == 5)
+            historySmoke();
         else if (testing && !busy)
             smoke();
         return 0;
@@ -755,6 +778,10 @@ unsigned lens_run(void) {
     if (argc == 3 && !wcscmp(argv[1], L"--sweep")) {
         testing = 4;
         sweepTestStart(argv[2]);
+    }
+    if (argc == 3 && !wcscmp(argv[1], L"--history")) {
+        testing = 5;
+        historyTestStart(argv[2]);
     }
 #ifdef LUMA_TEST
     if (argc == 3 && !wcscmp(argv[1], L"--answers"))
@@ -846,7 +873,7 @@ unsigned lens_run(void) {
     setTitle();
     if (testing == 1 && (page != 1 || db.n || busy))
         return 45;
-    neverKeep = testing && testing != 3;
+    neverKeep = testing && testing != 3 && testing != 5;
     if (testing)
         startWith(testing == 2 ? L"." : testing >= 3 ? inBed(L"") : argv[2], SCAN_NOW);
     else if (taking.old) { // The saved scan opens before this version takes over. Without one there is nothing to prove but the window.

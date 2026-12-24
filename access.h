@@ -85,6 +85,8 @@ static U focusNow(void) {
         return KEY(K_CHANGE, trendAt);
     if (focusKey == KEY(K_LIST, 4))
         return KEY(K_CLEAN, tidyAt);
+    if (focusKey == KEY(K_LIST, 5) && historyBase >= 0)
+        return KEY(K_BAR, historyBase);
     return focusKey;
 }
 static LONG stateOf(const Zone *z) {
@@ -240,6 +242,8 @@ static HRESULT STDMETHODCALLTYPE aSelect(Acc *a, long flags, VARIANT v) {
         pickTrend(ARG(z->key));
     else if (KIND(z->key) == K_CLEAN)
         pickTidy(ARG(z->key));
+    else if (KIND(z->key) == K_BAR)
+        pickBar((int)ARG(z->key));
     else if (z->tab) {
         SetFocus(app);
         focusKey = z->key;

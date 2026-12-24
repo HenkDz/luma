@@ -112,7 +112,7 @@ screen reader tree all read that registry, so a control cannot exist for the mou
 
 ## Changes
 
-- **A sentence first.** The headline answers "where did my space go" with the largest change. The list gives the rest.
+- **A sentence first.** The headline answers "what happened to this" for the selected item or the whole location. The list gives the rest.
 - **One row per cause.** A folder whose content mostly grew is one row. If the change sits in one or two items, the row
   is that item. No byte is listed twice.
 - **Four marks.** Grew is ember, new is sun, shrank is sky and gone is violet. Each also has its own
@@ -123,7 +123,8 @@ screen reader tree all read that registry, so a control cannot exist for the mou
 
 # Cleanup
 
-- **A suggestion is not a verdict.** The list says what, why, how old and how to get it back. Nothing is ticked, and there is no
+- **A suggestion is not a verdict.** The list says what, why, how old and how to get it back. Since 0.9.1 what can be recreated is
+  selected when the view opens, because the owner asked for it. The review with every path still comes first, "closer look" is never selected by itself, and there is no
   "clean all" button. Two labels are enough: can be recreated, needs a closer look. Doubt always means the second.
 - **Evidence, not names.** `clean.blood` walks the finished index twice: once to note what each folder holds, and once to apply
   the rules from the top down. A project rule needs its project file or marker. A known cache needs its known location.
@@ -189,3 +190,19 @@ SmartScreen, or a signature whose public key is built into Luma. Both need a key
 
 Tests need made-up releases, but a switch for another address in the published program would be a way in. So the test switches exist only
 in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe holds any of them.
+
+# History
+
+- **When, not only how much.** The chart shows in which week the space went. The second line says it in words, and only names
+  one step when that step is more than half of the change.
+- **A bar is a control.** Choosing a scan in the chart and in the menu is the same choice. Bars are evenly spaced, because scans
+  are not regular and a true time axis would push the recent ones together.
+- **Nothing new is stored.** The chart reads the summaries that were already kept, so earlier scans show up at once. The file
+  format did not change.
+- **Unknown is not zero.** A folder that could not be read gets stripes and a question mark. An item below the floor of a
+  summary is "small", and the headline then says "about" or "new or grew". Neither is ever drawn as a drop. The search for the largest
+  step passes over what is not known.
+- **Small changes stay visible.** When the largest difference is under a tenth of the total, the bars show differences.
+- **What is gone keeps its past.** Selecting something that was deleted shows its bars up to the day it went.
+- **No forecast.** A handful of scans at odd times cannot say when a drive will be full, so Luma does not guess.
+- **Cost.** Up to twelve summaries are read when the view opens, about 10 ms on the worker for the largest ones. Scanning does nothing extra.
