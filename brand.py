@@ -1,6 +1,6 @@
 """Attach a Windows manifest and a multi-resolution application icon."""
 from ctypes import WinDLL, c_void_p, c_wchar_p, c_int, c_uint, c_ushort, WinError
-from struct import pack
+from struct import pack, unpack_from
 from pathlib import Path
 import sys
 import math
@@ -57,5 +57,23 @@ def stamp(path):
         end(handle,1)
         raise
     if not end(handle,0):raise WinError()
-for arg in sys.argv[1:]:stamp(Path(arg))
+def harden(path):
+    """Load every DLL from System32 only, so a file planted next to a portable EXE is never picked up."""
+    data=bytearray(path.read_bytes())
+    pe=unpack_from('<I',data,60)[0]
+    sections,optional=unpack_from('<H',data,pe+6)[0],unpack_from('<H',data,pe+20)[0]
+    if unpack_from('<H',data,pe+24)[0]!=0x20b:raise ValueError('not a 64-bit EXE')
+    rva=unpack_from('<I',data,pe+24+112+10*8)[0]
+    for i in range(sections):
+        size,start,raw,at=unpack_from('<IIII',data,pe+24+optional+40*i+8)
+        if rva and start<=rva<start+max(size,raw):
+            config=at+rva-start
+            if unpack_from('<I',data,config)[0]<80:break
+            data[config+78:config+80]=pack('<H',0x800) # DependentLoadFlags: LOAD_LIBRARY_SEARCH_SYSTEM32
+            path.write_bytes(data)
+            return
+    raise ValueError('no load configuration')
+for arg in sys.argv[1:]:
+    stamp(Path(arg))
+    harden(Path(arg))
 

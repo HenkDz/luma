@@ -196,6 +196,13 @@ static void smoke(void) {
         GetWindowTextW(edit, q, 80);
         check(!wcscmp(q, L"invoice kind:image") && !db.hits, 56);
         drawNow(); // The empty state.
+        WCHAR quotes[1023];
+        for (int i = 0; i < 1022; i++)
+            quotes[i] = '"';
+        quotes[1022] = 0;
+        setQuery(quotes);
+        toggleToken(L"kind:video"); // Each empty pair grows by a space. This must stay inside the buffer.
+        check(GetWindowTextLengthW(edit) >= 1022, 61);
         setQuery(L"");
         break;
     }

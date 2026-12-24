@@ -66,7 +66,7 @@ static void setQuery(const WCHAR *q) {
 }
 // Turn one filter on or off. Filters of one group replace each other; plain words stay.
 static void toggleToken(const WCHAR *token) {
-    WCHAR q[1024], out[1100] = L"";
+    WCHAR q[1024], out[2 * 1024 + 48] = L""; // Room for a space after every character.
     GetWindowTextW(edit, q, len(q));
     int was = hasToken(q, token), group = tokenClass(token, (int)wcslen(token)), n;
     const WCHAR *at = q, *s;
