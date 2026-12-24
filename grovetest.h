@@ -442,6 +442,82 @@ static void checkSlim(void) {
     endFell();
     puts("OK slim: only what a tool makes again, never a folder with a tracked file, junctions are safe");
 }
+// A program that differs from one worktree to the next, or whose name Windows cannot spell. Each time plain Git runs it.
+static void touchOld(const WCHAR *tail) { // The same text with another date, so Git has to compare it through the filter.
+    static int minutes;
+    HANDLE f = CreateFileW(inBed(tail), FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    ULARGE_INTEGER t = {.QuadPart = 133000000000000000ull + 600000000ull * ++minutes};
+    FILETIME ft = {t.LowPart, t.HighPart};
+    MUST(f != INVALID_HANDLE_VALUE && SetFileTime(f, NULL, NULL, &ft));
+    CloseHandle(f);
+}
+static void ranOnce(const WCHAR *tree_, const WCHAR *file) { // The control.
+    touchOld(file);
+    DeleteFileW(inBed(L"ran"));
+    DO(tree_, L"--no-optional-locks", L"status");
+    MUST(there(L"ran") && DeleteFileW(inBed(L"ran")));
+}
+static void checkSneaky(const char *script) {
+    char text_[2400];
+    WCHAR late[900];
+    wcscpy(late, inBed(L"late.cfg"));
+    for (WCHAR *p = late; *p; p++)
+        if (*p == '\\')
+            *p = '/';
+    sprout(L"main", L"evil2", L"evil2");
+    writeText(L"evil2\\.gitattributes", "*.txt filter=late\n");
+    MUST(DO(L"evil2", L"add", L".") && DO(L"evil2", L"commit", L"-q", L"-m", L"Attributes") && DO(L"evil2", L"push", L"-q", L"origin", L"evil2"));
+    sprintf(text_, "[filter \"late\"]\n\tclean = \"sh '%s'\"\n", script);
+    writeText(L"late.cfg", text_);
+    MUST(DO(L"main", L"config", L"includeIf.gitdir:**/worktrees/evil2.path", late));
+    ranOnce(L"evil2", L"evil2\\a.txt");
+    scanBed();
+    lookAll();
+    judgedAs(L"evil2", T_SAFE, WAY_REMOVE, 0);
+    MUST(!there(L"ran"));
+    writeText(L"evil2\\b.txt", "changed\n"); // The preview compares it.
+    lookAll();
+    Tree *t = judgedAs(L"evil2", T_LOOK, WAY_FORCE, F_CHANGED);
+    const Edit *e = (const Edit *)changeOf_(t, C_TRACKED, L"b.txt");
+    Peek *p = e ? peekFile(t, e) : NULL;
+    MUST(p != NULL);
+    readFile_(p);
+    MUST(p->lines && !there(L"ran"));
+    freePeek(p);
+    MUST(DO(L"evil2", L"checkout", L"-q", L"--", L"b.txt"));
+    ranOnce(L"evil2", L"evil2\\a.txt");
+    // A name that is no UTF-8 cannot be switched off, so Git must not touch that worktree at all.
+    writeText(L"evil2\\.gitattributes", "*.txt filter=b\xe9" "d\n");
+    MUST(DO(L"evil2", L"commit", L"-q", L"-a", L"-m", L"Bytes") && DO(L"evil2", L"push", L"-q", L"origin", L"evil2"));
+    char odd[2400];
+    sprintf(odd, "[filter \"b\xe9" "d\"]\n\tclean = \"sh '%s'\"\n", script);
+    writeText(L"late.cfg", odd);
+    ranOnce(L"evil2", L"evil2\\a.txt");
+    lookAll();
+    t = treeAt(L"evil2");
+    MUST(t && groupOfTree(t) == T_LOOK && !wayOf(t) && (t->facts & F_BROKE) && !there(L"ran"));
+    // The settings of the worktree turn bad between the question and the removal.
+    writeText(L"late.cfg", text_);
+    writeText(L"evil2\\.gitattributes", "*.txt filter=late\n");
+    MUST(DO(L"evil2", L"commit", L"-q", L"-a", L"-m", L"Again") && DO(L"evil2", L"push", L"-q", L"origin", L"evil2"));
+    ranOnce(L"evil2", L"evil2\\a.txt");
+    lookAll();
+    judgedAs(L"evil2", T_SAFE, WAY_REMOVE, 0);
+    ASK(AX_REMOVE, L"evil2");
+    writeText(L"late.cfg", odd);
+    runFell(NULL);
+    MUST(fell.cut[0].state != X_DONE && there(L"evil2\\a.txt") && !there(L"ran"));
+    endFell();
+    // And the normal removal, for which Git looks into the worktree by itself.
+    writeText(L"late.cfg", text_);
+    lookAll();
+    ASK(AX_REMOVE, L"evil2");
+    runFell(NULL);
+    cutEnded(0, X_DONE, L"");
+    endFell();
+    MUST(!there(L"ran") && !there(L"evil2") && hasBranch(L"main", L"evil2"));
+    puts("OK hostile settings of one worktree, and names that are no text: nothing ran");
+}
 static void checkHostile(void) { // Each of these would leave a file behind if it ever ran.
     WCHAR mark_[900];
     char u[900], text_[1200];
@@ -467,6 +543,9 @@ static void checkHostile(void) { // Each of these would leave a file behind if i
     MUST(DO(L"evil", L"add", L".") && DO(L"evil", L"commit", L"-q", L"-m", L"Attributes") && DO(L"evil", L"push", L"-q", L"origin", L"evil"));
     static const WCHAR *names[] = {L"core.fsmonitor", L"filter.bad.clean", L"filter.bad.smudge", L"filter.bad.process", L"diff.external", L"diff.bad.textconv", L"diff.bad.command",
                                    L"core.pager", L"gpg.program", L"core.sshCommand", L"credential.helper"};
+    WCHAR plain[900];
+    wcscpy(plain, inBed(L"plain.cfg"));
+    MUST(CopyFileW(inBed(L"main\\.git\\config"), plain, 0));
     for (int i = 0; i < len(names); i++)
         MUST(DO(L"main", L"config", names[i], quoted));
     MUST(DO(L"main", L"config", L"filter.bad.required", L"true") && DO(L"main", L"config", L"core.hooksPath", hooks) && DO(L"main", L"config", L"log.showSignature", L"true"));
@@ -483,6 +562,10 @@ static void checkHostile(void) { // Each of these would leave a file behind if i
     endFell();
     MUST(!there(L"ran") && !there(L"evil"));
     puts("OK hostile settings: no hook, monitor, filter, diff program or pager ran");
+    char script[900];
+    WideCharToMultiByte(CP_UTF8, 0, run_, -1, script, sizeof script, NULL, NULL);
+    MUST(CopyFileW(plain, inBed(L"main\\.git\\config"), 0)); // From here on only the new trick is at work.
+    checkSneaky(script);
 }
 static void checkOdds(void) {
     // Git takes the folders for somebody else's. Plain Git refuses, and Luma still reads them without changing a setting.

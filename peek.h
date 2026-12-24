@@ -305,12 +305,12 @@ static void readFile_(Peek *p) {
         readWhole(p);
         return;
     }
-    if (!*p->id && existsIn(p->admin, L"config.worktree")) { // Settings of its own may name further filters.
+    if (!*p->id) { // Seen from the worktree the settings may name further filters.
         int bad = 0;
         free(p->config);
         p->config = quietFilters(p->admin, &p->stop_, &bad);
         if (bad) {
-            wcscpy(p->blank, L"Its own Git settings could not be read, so Luma does not compare it.");
+            wcscpy(p->blank, L"Its Git settings could not be read, or name a program that Luma cannot switch off. So Luma does not compare it.");
             return;
         }
     }

@@ -951,13 +951,11 @@ static void lookTree(Tree *t, const Uses *uses, volatile LONG *cancel) {
         return;
     }
     t->made |= MADE_PLACE;
-    Ask a = {.folder = t->admin, .work = t->path, .config = t->repo->config, .cancel = cancel, .wait = 120000, .most = 256 << 20};
-    if (existsIn(t->admin, L"config.worktree")) { // Settings of its own may name further filters.
-        int bad = 0;
-        a.config = own = quietFilters(t->admin, cancel, &bad);
-        if (bad)
-            broke(t, L"Its own Git settings could not be read");
-    }
+    Ask a = {.folder = t->admin, .work = t->path, .cancel = cancel, .wait = 120000, .most = 256 << 20};
+    int bad = 0;
+    a.config = own = quietFilters(t->admin, cancel, &bad);
+    if (bad)
+        broke(t, cancel && *cancel ? L"Stopped" : L"Its Git settings could not be read, or name a program that Luma cannot switch off");
     lookAtNotes(t);
     if (!walkTree(&w, t->path, cancel))
         broke(t, cancel && *cancel ? L"Stopped" : L"There was not enough memory to check it");
@@ -996,14 +994,18 @@ static void lookTree(Tree *t, const Uses *uses, volatile LONG *cancel) {
                 free(to);
             }
         }
-        if (GIT(&a, &r, L"status", L"--porcelain=v2", L"-z", L"--branch", L"--untracked-files=all", L"--ignored=matching", L"--find-renames", L"--ignore-submodules=dirty")) {
+        if (bad)
+            ; // Then Git does not get to look into it.
+        else if (GIT(&a, &r, L"status", L"--porcelain=v2", L"-z", L"--branch", L"--untracked-files=all", L"--ignored=matching", L"--find-renames", L"--ignore-submodules=dirty")) {
             t->mark = mixIn(0xcbf29ce484222325ull, r.out, r.n);
             readStatus(t, &w, &r);
             t->made |= MADE_STATUS;
         } else
             gitSaid(&r, t->note, *t->note ? 0 : len(t->note)), broke(t, L"Git could not compare it");
         freeReply(&r);
-        if (GIT(&a, &r, L"ls-files", L"-v", L"-s", L"-z")) {
+        if (bad)
+            ;
+        else if (GIT(&a, &r, L"ls-files", L"-v", L"-s", L"-z")) {
             readFiles(t, &w, &r);
             t->made |= MADE_FILES;
         } else
@@ -1046,32 +1048,45 @@ static struct {
     int noGit;
     double from, ms;
 } grove;
+// Switches off every filter program that the settings name, as seen from this very Git folder: a condition such as includeIf
+// can add settings for one worktree only. When *failed is set, no command may look into the checkout.
 static WCHAR *quietFilters(const WCHAR *folder, volatile LONG *cancel, int *failed) {
-    Ask a = {.folder = folder, .cancel = cancel, .wait = 20000, .most = 1 << 20};
-    Reply r;
+    static const char *last_[] = {".clean", ".smudge", ".process", ".required"};
+    Ask a = {.folder = folder, .cancel = cancel, .wait = 20000, .most = 4 << 20};
+    Reply r = {0};
     WCHAR *out = NULL;
-    int ok = GIT(&a, &r, L"config", L"--name-only", L"-z", L"--get-regexp", L"^filter\\..*\\.(clean|smudge|process|required)$");
-    *failed = !ok && !(r.started && r.code == 1 && !r.n && !r.late); // 1: there are none.
-    if (ok) {
-        size_t used = 0, room_ = r.n + 20 * (r.n / 8 + 2);
-        if ((out = malloc(room_ * sizeof(WCHAR)))) {
-            for (const char *s = r.out; s < r.out + r.n; s += strlen(s) + 1) {
-                WCHAR *w = widen(s, strlen(s));
-                size_t n = w ? wcslen(w) : 0;
-                if (n && used + n + 10 < room_) {
-                    wcscpy(out + used, w);
-                    used += n + 1;
-                    wcscpy(out + used, n > 9 && !_wcsicmp(w + n - 9, L".required") ? L"false" : L"-");
-                    used += wcslen(out + used) + 1;
-                } else
-                    *failed = 1;
-                free(w);
-            }
-            out[used] = 0;
-        } else
+    size_t used = 0, room_ = 0;
+    *failed = !folder || !GIT(&a, &r, L"config", L"--list", L"--name-only", L"-z");
+    for (const char *s = r.out; !*failed && s < r.out + r.n; s += strlen(s) + 1) {
+        size_t n = strlen(s);
+        int kind = -1;
+        for (int i = 0; i < len(last_); i++)
+            if (n > strlen(last_[i]) && !_strnicmp(s, "filter.", 7) && !_stricmp(s + n - strlen(last_[i]), last_[i]))
+                kind = i;
+        if (kind < 0)
+            continue;
+        // Git must get back exactly the bytes it gave. A name that Windows cannot spell could not be switched off.
+        int wide_ = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+        if (wide_ <= 1) {
             *failed = 1;
+            break;
+        }
+        if (used + wide_ + 10 > room_) {
+            WCHAR *more_ = realloc(out, (room_ = 2 * room_ + wide_ + 200) * sizeof(WCHAR));
+            if (!more_) {
+                *failed = 1;
+                break;
+            }
+            out = more_;
+        }
+        used += MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, out + used, wide_);
+        wcscpy(out + used, kind == 3 ? L"false" : L"-");
+        used += wcslen(out + used) + 1;
+        out[used] = 0;
     }
     freeReply(&r);
+    if (*failed)
+        free(out), out = NULL;
     return out;
 }
 // From a .git folder, a .git file or a worktrees folder to the shared Git folder. NULL when it has no worktrees.

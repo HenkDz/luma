@@ -252,7 +252,14 @@ static void removeTree(Cut *c, int kind) {
         cutDone(c, X_SKIPPED, L"It holds a link that Luma could not take off safely");
     } else {
         Reply r;
-        Ask a = {.folder = was->repo->folder, .config = was->repo->config}; // No time limit. Stopping halfway would leave half a folder.
+        int bad = 0; // Git looks into the worktree by itself before it removes it, so its filters have to be off here too.
+        WCHAR *quiet_ = quietFilters(was->admin, NULL, &bad);
+        if (bad) {
+            putBack(&joints, 1);
+            cutDone(c, X_SKIPPED, L"Its Git settings could not be read, or name a program that Luma cannot switch off");
+            goto done;
+        }
+        Ask a = {.folder = was->repo->folder, .config = quiet_}; // No time limit. Stopping halfway would leave half a folder.
         const WCHAR *arg[8] = {L"worktree", L"remove"};
         int n = 2;
         if (kind == AX_FORCE)
@@ -276,7 +283,9 @@ static void removeTree(Cut *c, int kind) {
             cutDone(c, X_FAILED, left ? L"Only part of it could be deleted. Git no longer lists it, but files are left in the folder" : L"The folder is gone, but Git still lists it");
         putBack(&joints, left && existsIn(was->path, L".git"));
         freeReply(&r);
+        free(quiet_);
     }
+done:
     free(native);
     free(path);
 }
@@ -302,8 +311,15 @@ static void dropEntry(Cut *c) { // For a folder that is gone. Only this entry go
         return;
     }
     Reply r;
-    Ask a = {.folder = was->repo->folder, .config = was->repo->config};
-    WCHAR *path = forGit(was->path);
+    int bad = 0; // The folder could come back at the last moment. Then Git would look into it.
+    WCHAR *quiet_ = quietFilters(was->admin, NULL, &bad), *path = forGit(was->path);
+    if (bad) {
+        cutDone(c, X_SKIPPED, L"Its Git settings could not be read, or name a program that Luma cannot switch off");
+        free(quiet_);
+        free(path);
+        return;
+    }
+    Ask a = {.folder = was->repo->folder, .config = quiet_};
     if (!path || !GIT(&a, &r, L"worktree", L"remove", L"--", path)) {
         WCHAR said_[200] = L"There is not enough memory";
         if (path)
@@ -316,6 +332,7 @@ static void dropEntry(Cut *c) { // For a folder that is gone. Only this entry go
         cutDone(c, X_DONE, L"");
     if (path)
         freeReply(&r);
+    free(quiet_);
     free(path);
 }
 static int listsNone(const Tree *t, const WCHAR *path, int others) { // No tracked file in this folder, or none that Git would see as new.
