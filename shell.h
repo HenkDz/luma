@@ -371,8 +371,22 @@ static void drawFoot(Box win) {
             if (PathCompactPathExW(brief, path_, 80, 0))
                 swprintf(line, len(line), L"%ls shared by %u names (hard links),  counted at %ls", a, names_, brief);
         }
-    } else
-        swprintf(line, len(line), L"%ls on disk,  %ls logical,  %lschanged %ls", a, z, more, n);
+    } else {
+        static U askedId = ALL, askedCount;
+        static Q askedBorn, elsewhere;
+        if (folder && (askedId != id || askedCount != removedCount || askedBorn != db.born)) {
+            elsewhere = sharedElsewhere(&db, id);
+            askedId = id;
+            askedCount = removedCount;
+            askedBorn = db.born;
+        }
+        int k = swprintf(line, len(line), L"%ls on disk,  ", a);
+        if (folder && elsewhere) {
+            bytes(elsewhere, a);
+            k += swprintf(line + k, len(line) - k, L"%ls more counted at other names of the same files,  ", a);
+        }
+        swprintf(line + k, len(line) - k, L"%ls logical,  %lschanged %ls", z, more, n);
+    }
     text((Box){x + F(28), b.t + F(25), right - F(8), b.t + F(43)}, line, type.fine, ink.soft, TEXT_LEFT);
     zone(KEY(K_FACT, 4), (Box){x, b.t, right, b.b}, keep(line), AS_TEXT);
 }

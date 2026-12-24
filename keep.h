@@ -1,4 +1,4 @@
-// Saved scans. Each location has one full scan, <key>.luma, and up to twelve lengths summaries of earlier
+// Saved scans. Each location has one full scan, <key>.luma, and up to twelve small summaries of earlier
 // scans, <key>-<time>.past. They hold names, sizes and dates, never file contents. A file is written
 // next to its place and swapped in, so it is always whole. Reading trusts nothing: a damaged, older or
 // crafted file is refused by the checksums or by saved.blood, and Luma scans the location instead.

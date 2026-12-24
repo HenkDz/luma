@@ -162,10 +162,12 @@ static void typeIndex(void) {
 static void showTypes(void) {
     if (!typesFresh)
         return;
-    Kind *old = kinds;
+    free(kinds);
     kinds = freshKinds;
-    freshKinds = old;
+    freshKinds = NULL;
     kindCount = freshKindCount;
+    Kind *less = realloc(kinds, sizeof(Kind) * (kindCount + 1)); // Most of the table is empty.
+    kinds = less ? less : kinds;
     memcpy(familyBytes, freshFamilyBytes, sizeof familyBytes);
     typesFresh = 0;
 }

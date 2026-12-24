@@ -24,7 +24,7 @@ typedef struct {
     int lines;
     Q most, sum[HIDDEN]; // Largest row, and the total by state.
     long long net;
-    U unread, head;
+    U unread;
 } Change;
 static Change change, nextChange; // The worker fills nextChange. The window swaps it in when idle.
 static struct {
@@ -129,15 +129,6 @@ static void explain(Change *c) {
     free(stack);
     qsort(c->line, c->lines, sizeof(Line), byAmount);
     c->most = c->lines ? size64(c->line[0].amount) : 0;
-    // The headline names the deepest folder that explains most of the difference.
-    for (U at = 0, go = 1; go;) {
-        go = 0;
-        c->head = at;
-        for (U k = c->step[at].first; k != ALL && !go; k = c->step[k].next)
-            if (c->step[k].folder && c->step[k].id != ALL && (c->step[k].delta > 0) == (c->net > 0) &&
-                size64(c->step[k].delta) >= size64(c->net) * .6)
-                at = k, go = 1;
-    }
 }
 // Fills c from its summary and the index on screen.
 static void compareWith(Change *c) {

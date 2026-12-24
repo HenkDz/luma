@@ -252,13 +252,16 @@ static int confirmBatch(Selection *s) {
     openPopup(P_CONFIRM, (Box){0});
     lstrcpynW(pop.title, title, len(pop.title));
     lstrcpynW(pop.body, body, len(pop.body));
-    WCHAR kept[160] = L"", left[40];
+    WCHAR kept[260], left[40];
     if (s->stays) {
         bytes(s->stays, left);
-        swprintf(kept, len(kept), L" Another %ls stays in use, because the same files have other names (hard links).", left);
-    }
-    swprintf(pop.note, len(pop.note), L"%ls on disk.%ls%ls %lsFolders include everything in them now, even items that are hidden, "
-             L"filtered or new since the scan.%ls", size, kept,
+        swprintf(kept, len(kept), s->frees ? L"%ls on disk. Another %ls stays in use, because the same files have other names (hard links)."
+                                           : L"This frees no space.%.0ls %ls stays in use, because the same files have other names (hard links).",
+                 size, left);
+    } else
+        swprintf(kept, len(kept), L"%ls on disk.", size);
+    swprintf(pop.note, len(pop.note), L"%ls%ls %lsFolders include everything in them now, even items that are hidden, "
+             L"filtered or new since the scan.%ls", kept,
              db.stale ? L" This list comes from a saved scan and may be out of date." : L"",
              batchContent ? L"The folder itself stays. Items hidden by a filter are included. " : L"",
              permanent ? L" This skips the Recycle Bin and cannot be undone." : L"");
@@ -399,6 +402,8 @@ static void selectionMenu(POINT pt) {
     if (n == 1) {
         WCHAR name[200];
         displayName(id, name, len(name));
+        if (ownerOf(&db, id) != id)
+            wcscpy(size, L"shares its space");
         swprintf(head, len(head), L"%ls,  %ls", name, size);
     } else
         swprintf(head, len(head), L"%u selected,  %ls", n, size);

@@ -1,5 +1,8 @@
 // Hidden tests for shared space, saved scans and comparisons: LumaBench --check <empty folder>.
 // They use real files, real hard links and the real save folder code, inside the folder given.
+// Long buffers come from the heap, because static ones would count in the memory of every Luma window.
+#define LONG_TEXT(name) static WCHAR *name; if (!name) name = malloc(CAP * sizeof(WCHAR))
+#define SPARE_INDEX(name) static Index *name; if (!name) name = calloc(1, sizeof(Index))
 static WCHAR bed[500];
 static int step_;
 #define MUST(x) must(x, #x, __LINE__)
@@ -40,7 +43,7 @@ static void scanBed(void) {
     MUST(db.key && !db.stopped && !db.limited && !db.errors && indexSpans(&db));
 }
 static U entry(const WCHAR *tail) {
-    static WCHAR path[CAP];
+    LONG_TEXT(path);
     const WCHAR *want = inBed(tail);
     for (U i = 0; i < db.n; i++)
         if (full(i, path) && !_wcsicmp(path, want))
@@ -80,6 +83,8 @@ static void checkLinks(void) {
             MUST(sum == db.disk[f]);
         }
     Q stays, frees = reclaim(&a, 1, &stays);
+    MUST(!frees && stays == space);
+    frees = reclaim(&c, 1, &stays); // A name whose space counts elsewhere explains itself too.
     MUST(!frees && stays == space);
     U links = entry(L"links"), both[] = {links, c};
     frees = reclaim(&links, 1, &stays);
@@ -146,23 +151,23 @@ static int same(const Index *a, const Index *b) {
            !memcmp(a->files, b->files, n * 4);
 }
 static int opens(const WCHAR *path, const Place *p) {
-    static Index x;
-    wcscpy(x.root, db.root);
-    int ok = readScan(path, p, &x);
+    SPARE_INDEX(x);
+    wcscpy(x->root, db.root);
+    int ok = readScan(path, p, x);
     if (ok) { // Whatever is accepted must be safe to use.
-        static WCHAR out[CAP];
-        MUST(indexSpans(&x) && x.off[x.n] == x.used);
-        for (U i = 0; i < x.n; i++) {
+        LONG_TEXT(out);
+        MUST(indexSpans(x) && x->off[x->n] == x->used);
+        for (U i = 0; i < x->n; i++) {
             U steps = 0;
-            for (U j = x.files[i]; !(x.par[i] & DIR) && j && j != i; j = x.files[j])
-                MUST(j < x.n && ++steps < x.n);
-            MUST(!i || (x.par[i] & ~DIR) < i);
-            fullIn(&x, i, out);
-            MUST(!wcsstr(out + wcslen(x.root), L"\\..") && !wcschr(out + 3, ':'));
+            for (U j = x->files[i]; !(x->par[i] & DIR) && j && j != i; j = x->files[j])
+                MUST(j < x->n && ++steps < x->n);
+            MUST(!i || (x->par[i] & ~DIR) < i);
+            fullIn(x, i, out);
+            MUST(!wcsstr(out + wcslen(x->root), L"\\..") && !wcschr(out + 3, ':'));
         }
     } else
-        MUST(!x.n && !x.par && !x.pool);
-    reset(&x);
+        MUST(!x->n && !x->par && !x->pool);
+    reset(x);
     return ok;
 }
 static U dice(void) {
@@ -172,7 +177,7 @@ static U dice(void) {
 }
 static void checkSaving(void) {
     static volatile LONG no;
-    static Index back;
+    SPARE_INDEX(back);
     WCHAR path[700];
     DWORD n;
     scanBed();
@@ -193,9 +198,9 @@ static void checkSaving(void) {
     Place *p = malloc(sizeof *p);
     MUST(locate(db.root, p));
     savedName(path);
-    wcscpy(back.root, db.root);
-    MUST(readScan(path, p, &back) && same(&db, &back));
-    reset(&back);
+    wcscpy(back->root, db.root);
+    MUST(readScan(path, p, back) && same(&db, back));
+    reset(back);
     // Partial scans are never saved.
     db.stopped = 1;
     MUST(!saveIndex(&db, NULL, &no));
@@ -209,9 +214,9 @@ static void checkSaving(void) {
     U gone = entry(L"links");
     Q was = db.disk[0], stays, frees = reclaim(&gone, 1, &stays);
     MUST(pruneItems(&gone, 1) && saveIndex(&db, removed, &no));
-    wcscpy(back.root, db.root);
-    MUST(readScan(path, p, &back) && back.n == db.n - removedCount && back.disk[0] == was - frees && back.files[0] == db.files[0]);
-    reset(&back);
+    wcscpy(back->root, db.root);
+    MUST(readScan(path, p, back) && back->n == db.n - removedCount && back->disk[0] == was - frees && back->files[0] == db.files[0]);
+    reset(back);
     puts("OK saving: off writes nothing, private folder, exact copy, partial scans refused");
 
     // Damage. Cut the file at many places and flip bits everywhere.
@@ -314,14 +319,14 @@ static DWORD WINAPI racer(void *index) {
     return 0;
 }
 static void checkTwo(void) {
-    static Index later;
+    SPARE_INDEX(later);
     WCHAR path[700];
     int reads = 0;
-    memcpy(&later, &db, sizeof later);
-    later.born += 100;
+    memcpy(later, &db, sizeof *later);
+    later->born += 100;
     racing = 2;
     CloseHandle(CreateThread(NULL, 0, racer, &db, 0, NULL));
-    CloseHandle(CreateThread(NULL, 0, racer, &later, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, racer, later, 0, NULL));
     savedName(path);
     Place *p = malloc(sizeof *p);
     MUST(locate(db.root, p));
@@ -334,7 +339,7 @@ static void checkTwo(void) {
     }
     Saved s[1];
     MUST(reads > 0 && opens(path, p));
-    MUST(listSaved(L"*.luma", "LUMASCAN", db.key, s, 1, 0) == 1 && s->h.born == later.born);
+    MUST(listSaved(L"*.luma", "LUMASCAN", db.key, s, 1, 0) == 1 && s->h.born == later->born);
     WCHAR temp[700];
     WIN32_FIND_DATAW d;
     MUST(scansPath(temp, 700, L"*.tmp") && FindFirstFileW(temp, &d) == INVALID_HANDLE_VALUE);
@@ -522,7 +527,7 @@ static U idAt(const WCHAR *tail) {
     return id;
 }
 static void isAt(U id, const WCHAR *tail) {
-    static WCHAR path[CAP];
+    LONG_TEXT(path);
     if (!full(id, path) || _wcsicmp(path, inBed(tail)))
         printf("expected %ls, found %ls\n", tail, path);
     MUST(!_wcsicmp(path, inBed(tail)));
@@ -549,7 +554,7 @@ static void renewWaits(void) {
 }
 static void renewSmoke(void) {
     static double top;
-    static WCHAR topPath[CAP];
+    LONG_TEXT(topPath);
     static U count;
     long long d;
     MUST(!carry.on);
@@ -602,7 +607,7 @@ static void renewSmoke(void) {
         isAt(mapRoot, L"dir-60");
         MUST(isPicked(idAt(L"dir-40\\file-3.txt")) && isPicked(idAt(L"dir-60\\file-1.txt")));
         MUST(expanded(idAt(L"dir-40")) && expanded(idAt(L"dir-60")) && !expanded(idAt(L"dir-41")));
-        static WCHAR path[CAP];
+        LONG_TEXT(path);
         full(db.ids[(U)(scrollPos / rowHeight())], path);
         MUST(!wcscmp(path, topPath) && fabs(fmod(scrollPos, rowHeight()) - fmod(top, rowHeight())) < 1);
         drawNow();

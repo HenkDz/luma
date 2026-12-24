@@ -1,3 +1,47 @@
+static Q fileBytes(const WCHAR *path) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    return GetFileAttributesExW(path, GetFileExInfoStandard, &d) ? (Q)d.nFileSizeHigh << 32 | d.nFileSizeLow : 0;
+}
+// Saves, opens and compares this index in a temporary folder that is removed again.
+static int benchSaving(void) {
+    static volatile LONG no;
+    Index *back = calloc(1, sizeof *back);
+    WCHAR scan[700], past[700];
+    Place *p = calloc(1, sizeof *p);
+    DWORD k = GetTempPathW(500, dataHome);
+    if (!p || !back || !k || k > 400 || !locate(dataHome, p))
+        return 9;
+    swprintf(dataHome + k, 60, L"Luma-bench-%lu", GetCurrentProcessId());
+    db.key = p->key;
+    db.born = fileClock();
+    GetTempPathW(500, db.root);
+    double t = now();
+    int ok = writeScan(&db, NULL, p, scan, &no), more = writePast(&db, NULL, p, past, &no);
+    double saved = now() - t;
+    wcscpy(back->root, db.root);
+    t = now();
+    ok = ok && more && readScan(scan, p, back) && indexSpans(back);
+    double opened_ = now() - t;
+    ok = ok && back->n == db.n && back->disk[0] == db.disk[0] && back->size[0] == db.size[0];
+    printf("save_ms=%.1f open_ms=%.1f scan_bytes=%llu summary_bytes=%llu\n", saved, opened_, fileBytes(scan), fileBytes(past));
+    t = now();
+    ok = ok && readPast(past, db.key, &change.past);
+    if (ok)
+        compareWith(&change);
+    printf("compare_ms=%.1f lines=%d\n", now() - t, change.lines);
+    ok = ok && change.ready && !change.lines && !change.net;
+    dropChange(&change);
+    reset(back);
+    DeleteFileW(scan);
+    DeleteFileW(past);
+    if (homeOf(scan, len(scan), L"\\Scans"))
+        RemoveDirectoryW(scan);
+    RemoveDirectoryW(dataHome);
+    *dataHome = 0;
+    free(p);
+    free(back);
+    return ok ? 0 : 9;
+}
 // Benchmarks without a window. A number builds that many synthetic files; a folder is scanned for real.
 static int bench(const WCHAR *arg) {
     double t = now();
@@ -82,5 +126,5 @@ static int bench(const WCHAR *arg) {
     GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m);
     printf("private_MiB=%.2f working_MiB=%.2f peak_working_MiB=%.2f\n", m.PrivateUsage / 1048576.,
            m.WorkingSetSize / 1048576., m.PeakWorkingSetSize / 1048576.);
-    return db.limited ? 8 : 0;
+    return db.limited ? 8 : benchSaving();
 }

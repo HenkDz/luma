@@ -142,13 +142,23 @@ static Q reclaim(const U *ids, U count, Q *kept) {
     for (U k = 0; k < count; k++)
         mark(set, ids[k]);
     coverBelow(set);
-    for (U i = 1; i < db.n; i++)
-        if (bit(set, i) && !(db.par[i] & DIR) && !bit(removed, i) && db.disk[i]) {
+    for (U i = 1; i < db.n; i++) {
+        if (!bit(set, i) || (db.par[i] & DIR) || bit(removed, i))
+            continue;
+        if (db.disk[i]) {
             if (db.files[i] && otherName(i, set))
                 *kept += db.disk[i];
             else
                 sum += db.disk[i];
+        } else if (db.files[i]) { // Its space counts at another name. If that one stays, count it once here.
+            U owner = ownerOf(&db, i), first = i;
+            for (U j = db.files[i]; j && j != i; j = db.files[j])
+                if (j < first && bit(set, j))
+                    first = j;
+            if (first == i && !bit(set, owner))
+                *kept += db.disk[owner];
         }
+    }
     free(set);
     return sum;
 }

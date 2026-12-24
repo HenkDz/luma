@@ -388,7 +388,7 @@ static void drawRow(RowView *v, Box r, int even) {
             break;
         }
         case C_SHARE: {
-            float part = id && metric()[parentId(id)] ? (float)((double)metric()[id] / metric()[parentId(id)]) : 1;
+            float part = !id ? 1 : metric()[parentId(id)] ? (float)((double)metric()[id] / metric()[parentId(id)]) : 0;
             meter((Box){c.l + F(16), y - F(3), c.l + F(72), y + F(3)}, metric()[id] ? part : 0,
                   on(ink.ember, lit));
             swprintf(s, 40, part < .0995f ? L"%.1f%%" : L"%.0f%%", part * 100);

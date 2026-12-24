@@ -113,6 +113,34 @@ static U ownerOf(const Index *x, U id) {
                 return j;
     return id;
 }
+// Space that a folder's files use but that counts at names outside it. Each file once.
+static Q sharedElsewhere(const Index *x, U folder) {
+    BYTE *in = x->shared ? calloc((x->n + 7) / 8, 1) : NULL;
+    Q sum = 0;
+    if (!in)
+        return 0;
+    in[folder >> 3] |= 1u << (folder & 7);
+    for (U i = folder + 1; i < x->n; i++) {
+        U p = x->par[i] & ~DIR;
+        if (!(in[p >> 3] >> (p & 7) & 1))
+            continue;
+        in[i >> 3] |= 1u << (i & 7);
+        if ((x->par[i] & DIR) || !x->files[i] || x->disk[i])
+            continue;
+        U owner = ownerOf(x, i), first = i;
+        for (U j = x->files[i]; j && j != i; j = x->files[j]) // The lowest name inside speaks for the file.
+            if (j < first && (in[j >> 3] >> (j & 7) & 1))
+                first = j;
+        // IDs follow their parents, so an owner with a lower ID is already marked if it is inside.
+        U up = owner;
+        while (up > folder)
+            up = x->par[up] & ~DIR;
+        if (first == i && up != folder)
+            sum += x->disk[owner];
+    }
+    free(in);
+    return sum;
+}
 // Windows updates a listing only for the name that a program used. When names disagree, ask the file.
 static U settleNames(Index *x) {
     static WCHAR path[CAP], native[CAP + 16];

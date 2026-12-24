@@ -130,17 +130,25 @@ static void pickTrend(U row) {
         redraw();
     }
 }
+// The largest change in words: "Downloads is up 12 GiB since 17 Dec".
 static void trendHeadline(WCHAR *out, int cap) {
-    WCHAR name[300], size[40], day[40];
-    const Step *s = change.step + change.head;
+    WCHAR path[1024], size[40], day[40];
     dayText(change.past.h.born, day, 40);
-    if (!change.net) {
-        swprintf(out, cap, L"Same total as %ls", day);
+    if (!change.lines) {
+        swprintf(out, cap, L"Nothing changed since %ls", day);
         return;
     }
-    displayName(s->id == ALL ? 0 : s->id, name, 160);
-    bytes(size64(change.head ? s->delta : change.net), size);
-    swprintf(out, cap, L"%ls is %ls %ls since %ls", name, change.net > 0 ? L"up" : L"down", size, day);
+    const Line *v = change.line;
+    int state = change.step[v->step].state;
+    pathThen(v->step, path, len(path));
+    if (!*path)
+        displayName(0, path, len(path));
+    WCHAR *cut = wcsrchr(path, '\\'), *name = cut && cut[1] ? cut + 1 : path;
+    bytes(size64(v->amount), size);
+    if (!v->rest && (state == GONE || state == ADDED))
+        swprintf(out, cap, state == GONE ? L"%.160ls is gone, %ls less since %ls" : L"%.160ls is new, %ls more since %ls", name, size, day);
+    else
+        swprintf(out, cap, L"%.160ls is %ls %ls since %ls", name, v->amount > 0 ? L"up" : L"down", size, day);
 }
 static const WCHAR *stateName(int s) {
     static const WCHAR *names[] = {L"same", L"grew", L"shrank", L"new", L"gone", L"not readable", L""};

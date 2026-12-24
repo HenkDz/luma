@@ -48,6 +48,12 @@ static void setView(int to) {
     trendGone = 0;
     if (view == V_DIFF)
         listPasts();
+    if (view == V_LIST) { // No map here, so give its pictures back.
+        pictureFree(mapPicture);
+        pictureFree(oldPicture);
+        mapPicture = oldPicture = NULL;
+        zoom.start = 0;
+    }
     int due = planChange();
     if (was != tree)
         scrollPos = 0;
