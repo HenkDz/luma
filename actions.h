@@ -2,8 +2,18 @@
 enum { REVEAL_ITEMS = 301, RECYCLE_ITEMS, ERASE_ITEMS, ACTION_DONE = WM_APP + 12 };
 static int acting;
 static U testGroups, testItems;
+typedef struct { // One item as it was when the user was asked.
+    size_t path; // Where its path starts in Selection.text.
+    Q size;
+    U when;
+    int folder;
+} Target;
 typedef struct {
     U *ids, count, skipped;
+    Target *target; // Deleting reads only these copies, never the index.
+    WCHAR *text;    // The scanned location, then every path.
+    Q key;
+    int stale;
     int command;
     HRESULT result;
     Q frees, stays; // Space that goes with these items, and space that other names keep.
@@ -13,6 +23,7 @@ static int rootPicked(void);
 static void stopSaver(void);
 static void afterRemoval(void);
 static void renewSoon(void);
+static void tryAdopt(void);
 #include "tools.h"
 static int byParent(const void *a, const void *b) {
     U x = *(const U *)a, y = *(const U *)b;
@@ -83,16 +94,16 @@ static HRESULT revealItems(U *ids, U n) {
     return result;
 }
 // A saved scan may be out of date. A file must still have the size and date that the user is looking at.
-static int sameAsSaved(U id, const WCHAR *path) {
+static int sameAsSaved(const Target *t, const WCHAR *path) {
     WIN32_FILE_ATTRIBUTE_DATA d;
-    if (db.par[id] & DIR)
+    if (t->folder)
         return 1; // The dialog says that a folder goes with everything in it now.
     return GetFileAttributesExW(path, GetFileExInfoStandard, &d) &&
-           ((Q)d.nFileSizeHigh << 32 | d.nFileSizeLow) == db.size[id] &&
-           minutesOf((Q)d.ftLastWriteTime.dwHighDateTime << 32 | d.ftLastWriteTime.dwLowDateTime) == db.when[id];
+           ((Q)d.nFileSizeHigh << 32 | d.nFileSizeLow) == t->size &&
+           minutesOf((Q)d.ftLastWriteTime.dwHighDateTime << 32 | d.ftLastWriteTime.dwLowDateTime) == t->when;
 }
 // The drive letter may lead to another disk by now.
-static int samePlace(void) { return !db.key || identify(db.root) == db.key; }
+static int samePlace(const WCHAR *root, Q key) { return !key || identify(root) == key; }
 // A file with more names than this scan knows. Removing the known ones frees nothing.
 static int linkedOutside(U id, const WCHAR *path) {
     BY_HANDLE_FILE_INFORMATION info;
@@ -106,9 +117,8 @@ static int linkedOutside(U id, const WCHAR *path) {
     return more;
 }
 // Avoid shell path normalization, root deletion, and traversal through replaced junctions.
-static int validTarget(U id, WCHAR *path, int recycle) {
-    if (!id || id >= db.n || !full(id, path) || !iswalpha(path[0]) || path[1] != ':' ||
-        path[2] != '\\')
+static int validPath(WCHAR *path, const Target *t, int stale, int recycle) {
+    if (!iswalpha(path[0]) || path[1] != ':' || path[2] != '\\' || !path[3])
         return 0;
     WCHAR drive[] = {path[0], ':', '\\', 0};
     if (recycle && GetDriveTypeW(drive) != DRIVE_FIXED)
@@ -125,20 +135,71 @@ static int validTarget(U id, WCHAR *path, int recycle) {
         if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
             return 0;
         if (!save) {
-            if (!!(attr & FILE_ATTRIBUTE_DIRECTORY) != !!(db.par[id] & DIR))
+            if (!!(attr & FILE_ATTRIBUTE_DIRECTORY) != t->folder)
                 return 0;
-            return !db.stale || sameAsSaved(id, path);
+            return !stale || sameAsSaved(t, path);
         }
     }
 }
+static Target targetOf(U id) { return (Target){0, db.size[id], db.when[id], (db.par[id] & DIR) != 0}; }
+static int validTarget(U id, WCHAR *path, int recycle) {
+    if (!id || id >= db.n || !full(id, path))
+        return 0;
+    Target t = targetOf(id);
+    return validPath(path, &t, db.stale, recycle);
+}
+static void thaw(Selection *s) {
+    free(s->target);
+    free(s->text);
+    s->target = NULL;
+    s->text = NULL;
+}
+// Copies what the user is asked about. From here on nothing depends on the index or its entry numbers.
+static int freeze(Selection *s) {
+    WCHAR *path = malloc(CAP * sizeof(WCHAR));
+    size_t used = wcslen(db.root) + 1, room_ = used + 65536;
+    thaw(s);
+    s->target = malloc((s->count + 1ull) * sizeof(Target));
+    s->text = malloc(room_ * sizeof(WCHAR));
+    int ok = path && s->target && s->text;
+    if (ok)
+        wcscpy(s->text, db.root);
+    for (U i = 0; ok && i < s->count; i++) {
+        U id = s->ids[i];
+        if (!(ok = id && id < db.n && full(id, path)))
+            break;
+        size_t n = wcslen(path) + 1;
+        if (used + n > room_) {
+            room_ = (used + n) * 2;
+            WCHAR *more = realloc(s->text, room_ * sizeof(WCHAR));
+            if (!(ok = more != NULL))
+                break;
+            s->text = more;
+        }
+        wmemcpy(s->text + used, path, n);
+        s->target[i] = targetOf(id);
+        s->target[i].path = used;
+        used += n;
+    }
+    s->key = db.key;
+    s->stale = db.stale;
+    free(path);
+    if (!ok)
+        thaw(s);
+    return ok;
+}
 static HRESULT deleteBatch(Selection *s) {
     IFileOperation *op = NULL;
+    if (!s->target) {
+        s->skipped = s->count;
+        return E_INVALIDARG;
+    }
     HRESULT hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_INPROC_SERVER,
                                   &IID_IFileOperation, (void **)&op);
     if (FAILED(hr))
         return hr;
     int recycle = s->command == RECYCLE_ITEMS;
-    if (!samePlace()) {
+    if (!samePlace(s->text, s->key)) {
         op->lpVtbl->Release(op);
         s->skipped = s->count;
         return E_INVALIDARG;
@@ -153,7 +214,8 @@ static HRESULT deleteBatch(Selection *s) {
     WCHAR path[CAP];
     for (U i = 0; i < s->count && SUCCEEDED(hr); i++) {
         IShellItem *item = NULL;
-        if (!validTarget(s->ids[i], path, recycle)) {
+        wcscpy(path, s->text + s->target[i].path);
+        if (!validPath(path, s->target + i, s->stale, recycle)) {
             hr = E_INVALIDARG;
             break;
         }
@@ -171,7 +233,7 @@ static HRESULT deleteBatch(Selection *s) {
     }
     op->lpVtbl->Release(op);
     for (U i = 0; i < s->count; i++) {
-        if (full(s->ids[i], path) && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesW(s->text + s->target[i].path) == INVALID_FILE_ATTRIBUTES) {
             DWORD e = GetLastError();
             if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
                 continue;
@@ -212,7 +274,7 @@ static int confirmBatch(Selection *s) {
     U shown = 0;
     Q outside = 0;
     s->frees = reclaim(s->ids, s->count, &s->stays);
-    if (!samePlace()) {
+    if (!samePlace(db.root, db.key)) {
         notice(L"This location has changed", L"The path now leads to another disk or folder than the one Luma scanned. Nothing was changed. "
                L"Scan it again, then try again.");
         return 0;
@@ -234,6 +296,10 @@ static int confirmBatch(Selection *s) {
             body[off++] = '\n';
             shown++;
         }
+    }
+    if (!freeze(s)) {
+        notice(L"Not enough memory", L"This selection is too large to delete at once. Nothing was changed. Select less and try again.");
+        return 0;
     }
     body[off] = 0;
     s->frees -= min(s->frees, outside);
@@ -278,6 +344,7 @@ static int confirmBatch(Selection *s) {
     return 1;
 }
 static void endAction(void) {
+    thaw(&batch);
     free(batch.ids);
     batch = (Selection){0};
     acting = 0;
@@ -290,6 +357,10 @@ static void performSelection(int command) {
         return;
     if ((command == RECYCLE_ITEMS || command == ERASE_ITEMS || command == RECYCLE_CONTENTS) && rootPicked()) {
         say(L"The scan root is protected. Select items below it.");
+        return;
+    }
+    if (rescan && (command == RECYCLE_ITEMS || command == ERASE_ITEMS || command == RECYCLE_CONTENTS)) {
+        say(L"A new scan is about to start. Try again when it is done.");
         return;
     }
     batch.ids = malloc(n * sizeof(U));
@@ -336,6 +407,11 @@ static void performSelection(int command) {
 static void startBatch(void) {
     if (!batch.count || acting)
         return;
+    if (busy || rescan) {
+        endAction();
+        say(L"Luma is still working on the list. Nothing was changed. Try again.");
+        return;
+    }
     acting = 1;
     EnableWindow(app, FALSE);
     say(batch.command == ERASE_ITEMS ? L"Deleting..." : L"Moving to the Recycle Bin...");
@@ -365,6 +441,15 @@ static void actionDone(void) {
     else
         swprintf(text_, len(text_), batch.command == ERASE_ITEMS ? L"Deleted %ls permanently" : L"Moved %ls to the Recycle Bin", size);
     stopSaver(); // It reads the arrays that change now.
+    if (rescan) { // A new scan has been waiting for this and shows what is left.
+        endAction();
+        if (failed)
+            notice(L"Not everything was moved", text_);
+        else
+            say(text_);
+        tryAdopt();
+        return;
+    }
     int refresh = failed || !pruneItems(batch.ids, batch.count);
     endAction();
     if (!refresh) {

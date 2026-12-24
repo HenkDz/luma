@@ -537,8 +537,6 @@ static int keepTest(const WCHAR *folder) {
     return 0;
 }
 
-// The same in a real window: LumaTree --renew <empty folder>. A saved scan opens, the drive has changed,
-// and the refresh must not lose the user's place. Runs one phase per finished job.
 static U idAt(const WCHAR *tail) {
     U id = entry(tail);
     MUST(id != ALL);
@@ -550,6 +548,67 @@ static void isAt(U id, const WCHAR *tail) {
         printf("expected %ls, found %ls\n", tail, path);
     MUST(!_wcsicmp(path, inBed(tail)));
 }
+// Turning saving off must hold in this window even when the choice cannot be written.
+static void checkRefusedChoice(void) {
+    WCHAR path[700];
+    static volatile LONG no;
+    MUST(homeOf(path, 700, L"\\settings.txt") && setKeeping(1) && keeping() == KEEP_ON);
+    MUST(SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY));
+    chooseKeeping(0);
+    MUST(keeping() == KEEP_OFF && !saveIndex(&db, NULL, &no) && !filesIn());
+    MUST(pop.kind == P_NOTICE && wcsstr(pop.body, L"after a restart") != NULL);
+    MUST(SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL));
+    MUST(keeping() == KEEP_OFF); // The file still says on.
+    cancelPopup();
+    chooseKeeping(1);
+    MUST(keeping() == KEEP_ON && !modal());
+    stopSaver();
+    // Without the lock, another window could still be putting a scan in place. An event of the same name takes the lock away.
+    HANDLE other = CreateEventW(NULL, FALSE, FALSE, L"Local\\Luma-saved-scans");
+    if (other && GetLastError() != ERROR_ALREADY_EXISTS)
+        MUST(!lockHome(NULL) && !setKeeping(0));
+    else
+        puts("Another Luma window holds the lock, so its loss is not tested");
+    if (other)
+        CloseHandle(other);
+    MUST(setKeeping(0) && deleteSaved());
+    cancelPopup();
+    puts("OK saving stays off in this window when the choice cannot be written");
+}
+// A new scan may wait behind a refresh. It must not replace the index under a deletion or its dialog.
+static void checkHeldIndex(void) {
+    U id = idAt(L"dir-02"), n = db.n;
+    int asked_ = testPrompts;
+    MUST(!busy && !refreshing && !page);
+    wcscpy(nextPath, db.root);
+    rescan = SCAN_NOW; // As request() leaves it while a refresh runs.
+    batch.ids = malloc(sizeof(U));
+    batch.ids[0] = id;
+    batch.count = 1;
+    acting = 1;
+    renewed(RENEW_STOPPED);
+    MUST(!busy && !page && db.n == n && rescan == SCAN_NOW);
+    isAt(id, L"dir-02");
+    tryAdopt();
+    request(SCAN_NOW);
+    MUST(!busy && db.n == n && rescan == SCAN_NOW);
+    acting = 0; // The dialog alone holds it too.
+    tryAdopt();
+    MUST(!busy && db.n == n);
+    endAction();
+    notice(L"Test", L"Test");
+    tryAdopt();
+    MUST(!busy && db.n == n);
+    cancelPopup();
+    pickOnly(id);
+    performSelection(RECYCLE_ITEMS); // Nothing new may start while a scan waits.
+    MUST(!modal() && !batch.ids && testPrompts == asked_);
+    tryAdopt();
+    MUST(busy && !rescan);
+}
+
+// The same in a real window: LumaTree --renew <empty folder>. A saved scan opens, the drive has changed,
+// and the refresh must not lose the user's place. Runs one phase per finished job.
 static void renewTestStart(const WCHAR *folder) {
     DWORD n = GetFullPathNameW(folder, len(bed), bed, NULL);
     MUST(n && n < 300 && PathIsDirectoryW(bed) && PathIsDirectoryEmptyW(bed));
@@ -710,6 +769,15 @@ static void renewSmoke(void) {
         startSaver();
         MUST(!filesIn()); // Off: neither the refresh nor the saver wrote anything.
         puts("OK window: open, refresh, compare, marks, off and delete");
+        if (!getenv("LUMA_ONLY_CHOICE"))
+            checkHeldIndex();
+        phase = 100;
+        if (busy)
+            return;
+    case 100:
+        MUST(!rescan && !db.stale && db.n > 1);
+        puts("OK a waiting scan leaves the index alone until deletion and dialogs are over");
+        checkRefusedChoice();
         PostQuitMessage(0);
     }
 }

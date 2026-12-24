@@ -74,7 +74,8 @@ static void search(void) {
 #define SWITCH_MODE (WM_APP + 5)
 #define ACTIVATE (WM_APP + 6)
 #define DRIVE_KEY (WM_APP + 40) // Test hook for keys with modifiers, only with --driven.
-static int queued, rescan, driven;
+static int queued, driven;
+static int rescan; // A new scan was asked for and has not begun. It waits while indexHeld().
 static int refreshing, waiting; // A refresh runs, or has ended and is not shown yet. See renew.h.
 static WCHAR nextPath[CAP];
 static POINT menuAt;
@@ -82,6 +83,7 @@ static int menuWaits;
 static double wheelAt;
 static void layout(void);
 static void applyScale(void);
+static int indexHeld(void);
 #include "theme.h"
 #include "ui.h"
 #include "command.h"
@@ -150,7 +152,13 @@ static void request(int fresh) {
             InterlockedExchange(&stop, 1);
         return;
     }
-    int kind = refreshing ? NO_SCAN : rescan;
+    int held = rescan && !refreshing && indexHeld();
+    if (held) { // tryAdopt() comes back here.
+        SetTimer(app, 8, 100, NULL);
+        if (fresh)
+            return;
+    }
+    int kind = refreshing || held ? NO_SCAN : rescan;
     if (!kind && !db.n)
         return;
     job.scan = kind;
