@@ -15,12 +15,13 @@ for($i=0;$i -lt 100;$i++){
 Write-Output "Generated 10,000 test files under $fixture"
 ./LumaBench.exe --bench 1000000
 ./LumaBench.exe --bench $fixture
+# Keep the log outside the fixture, or the scan counts it as an extra file.
+$log="$fixture.log"
 foreach($name in 'LumaFile','LumaTree'){
   foreach($arg in @("--smoke ""$fixture""","--million-ui")){
-    $p=Start-Process -FilePath "$PWD/$name.exe" -ArgumentList $arg -WindowStyle Hidden -PassThru -RedirectStandardOutput "$fixture/$name.txt"
+    $p=Start-Process -FilePath "$PWD/$name.exe" -ArgumentList $arg -WindowStyle Hidden -PassThru -RedirectStandardOutput $log
     if(!$p.WaitForExit(30000) -or $p.ExitCode -ne 0){throw "Failed $name $arg $($p.ExitCode)"}
-    Get-Content "$fixture/$name.txt"
-    Remove-Item -LiteralPath "$fixture/$name.txt"
+    Get-Content $log
+    Remove-Item -LiteralPath $log
   }
 }
-
