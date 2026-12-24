@@ -81,11 +81,6 @@ static void span(uint32_t *p, int n, Ink c, unsigned coverage) {
 }
 
 // Surfaces --------------------------------------------------------------------------------
-static void applyClip() {
-    HRGN region = CreateRectRgn(clip.l, clip.t, maxi(clip.l, clip.r), maxi(clip.t, clip.b));
-    SelectClipRgn(target->text->GetMemoryDC(), region);
-    DeleteObject(region);
-}
 static int makeSurface(Picture *p, HDC dc, int w, int h) {
     if (p->text && p->w == w && p->h == h)
         return 1;
@@ -128,13 +123,11 @@ int gfxBegin(HDC dc, int w, int h, const RECT *dirty) {
     screenDC = dc;
     clip = {maxi(0, dirty->left), maxi(0, dirty->top), mini(w, dirty->right), mini(h, dirty->bottom)};
     clipDepth = 0;
-    applyClip();
     return 1;
 }
 void gfxEnd(void) {
     Clip c = clipDepth ? clips[0] : clip;
     HDC mem = screen.text->GetMemoryDC();
-    SelectClipRgn(mem, nullptr);
     GdiFlush();
     BitBlt(screenDC, c.l, c.t, c.r - c.l, c.b - c.t, mem, c.l, c.t, SRCCOPY);
     target = nullptr;
@@ -179,13 +172,11 @@ void gfxPushClip(Box b) {
         clips[clipDepth] = clip;
     clipDepth++;
     clip = inside(b);
-    applyClip();
 }
 void gfxPopClip(void) {
     clipDepth--;
     if (clipDepth < 16)
         clip = clips[clipDepth];
-    applyClip();
 }
 
 // Shapes ----------------------------------------------------------------------------------
@@ -278,7 +269,7 @@ void gfxShadow(Box b, float radius, float spread, Ink c) {
             float dx = Rounded::maxf(b.l + radius - x, x - b.r + radius),
                   dy = Rounded::maxf(b.t + radius - y, y - b.b + radius);
             if (dx < 0 && dy < 0 && x > b.l + radius && x < b.r - radius) {
-                x = mini((int)(b.r - radius), r.r) - 1;
+                x = maxi(x, mini((int)(b.r - radius), r.r) - 1); // Never step back: the edge may be fractional.
                 continue;
             }
             dx = Rounded::maxf(dx, 0);
@@ -410,16 +401,28 @@ void gfxGlow(float cx, float cy, float rx, float ry, Box area, Ink c, float powe
 }
 void gfxTerrain(Box b, const float *tops, Ink top, Ink bottom, float depth) {
     Clip r = inside(b);
-    int left = snap(b.l);
+    int left = snap(b.l), n = snap(b.r) - left, reach = maxi(1, (int)(depth * .5f));
+    // The light follows a smoothed ridge line, or every notch in it would draw a streak down the slope.
+    float *soft = (float *)malloc((size_t)maxi(1, n) * sizeof(float)), sum = 0;
+    if (!soft)
+        return;
+    for (int x = -reach; x < n + reach; x++) {
+        sum += tops[mini(n - 1, maxi(0, x))];
+        if (x >= reach) {
+            soft[x - reach] = sum / (2 * reach + 1);
+            sum -= tops[maxi(0, x - 2 * reach)];
+        }
+    }
     for (int y = r.t; y < r.b; y++) {
         uint32_t *px = row(y);
         for (int x = r.l; x < r.r; x++) {
-            float d = y + 1 - tops[x - left];
+            float d = y + 1 - tops[x - left], shade = y + 1 - soft[x - left] + depth * .15f;
             if (d > 0)
-                px[x] = over(px[x], mix(top, bottom, (d + (hash(x, y) & 7) * .5f) / depth),
+                px[x] = over(px[x], mix(top, bottom, clampf((shade + (hash(x, y) & 7) * .5f) / depth, 0, 1)),
                              (unsigned)(fminf(d, 1) * 256));
         }
     }
+    free(soft);
 }
 void pictureDraw(const Picture *p, Box to, const Box *from, float opacity) {
     if (!p || opacity <= 0)
@@ -497,7 +500,33 @@ class Renderer : public IDWriteTextRenderer {
     STDMETHOD(DrawGlyphRun)
     (void *, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode, const DWRITE_GLYPH_RUN *run,
      const DWRITE_GLYPH_RUN_DESCRIPTION *, IUnknown *) {
-        return target->text->DrawGlyphRun(x, y, mode, run, params, ink, nullptr);
+        float em = run->fontEmSize, end = x + em;
+        for (UINT32 i = 0; i < run->glyphCount; i++)
+            end += run->glyphAdvances ? run->glyphAdvances[i] : em;
+        Clip all = {maxi(0, (int)(x - em)), maxi(0, (int)(y - 1.5f * em)), mini(target->w, (int)end + 1),
+                    mini(target->h, (int)(y + .7f * em) + 1)};
+        if (all.l >= all.r || all.t >= all.b)
+            return S_OK;
+        if (all.l >= clip.l && all.r <= clip.r && all.t >= clip.t && all.b <= clip.b)
+            return target->text->DrawGlyphRun(x, y, mode, run, params, ink, nullptr);
+        // DirectWrite ignores the clip region of the DC, so put back what lies outside our clip.
+        int w = all.r - all.l, h = all.b - all.t;
+        uint32_t *kept = (uint32_t *)malloc((size_t)w * h * 4);
+        if (!kept)
+            return S_OK;
+        GdiFlush();
+        for (int i = 0; i < h; i++)
+            memcpy(kept + (size_t)i * w, row(all.t + i) + all.l, (size_t)w * 4);
+        HRESULT hr = target->text->DrawGlyphRun(x, y, mode, run, params, ink, nullptr);
+        GdiFlush();
+        for (int i = 0; i < h; i++) {
+            int inRow = all.t + i >= clip.t && all.t + i < clip.b;
+            int l = inRow ? mini(maxi(clip.l, all.l), all.r) : all.r, r = inRow ? maxi(mini(clip.r, all.r), l) : all.r;
+            memcpy(row(all.t + i) + all.l, kept + (size_t)i * w, (size_t)(l - all.l) * 4);
+            memcpy(row(all.t + i) + r, kept + (size_t)i * w + (r - all.l), (size_t)(all.r - r) * 4);
+        }
+        free(kept);
+        return hr;
     }
     STDMETHOD(DrawUnderline)(void *, FLOAT, FLOAT, const DWRITE_UNDERLINE *, IUnknown *) { return S_OK; }
     STDMETHOD(DrawStrikethrough)(void *, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH *, IUnknown *) {
@@ -560,6 +589,13 @@ static IDWriteTextLayout *lay(const WCHAR *s, int n, int font, float w, float h)
         n = (int)wcslen(s);
     if (n && font < fontCount)
         writer->CreateTextLayout(s, n, fonts[font].format, w, h, &t);
+    if (t && fonts[font].face == FACE_DISPLAY) { // Sitka's default figures dip below the line.
+        static IDWriteTypography *lining;
+        if (!lining && SUCCEEDED(writer->CreateTypography(&lining)))
+            lining->AddFontFeature({DWRITE_FONT_FEATURE_TAG_LINING_FIGURES, 1});
+        if (lining)
+            t->SetTypography(lining, {0, (UINT32)n});
+    }
     return t;
 }
 static void show(IDWriteTextLayout *t, float x, float y, Ink c) {
