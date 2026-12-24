@@ -6,9 +6,13 @@ typedef struct {
     U *ids, count, skipped;
     int command;
     HRESULT result;
+    Q frees, stays; // Space that goes with these items, and space that other names keep.
 } Selection;
 static Selection batch;
 static int rootPicked(void);
+static void stopSaver(void);
+static void afterRemoval(void);
+static void renewSoon(void);
 #include "tools.h"
 static int byParent(const void *a, const void *b) {
     U x = *(const U *)a, y = *(const U *)b;
@@ -78,6 +82,29 @@ static HRESULT revealItems(U *ids, U n) {
     }
     return result;
 }
+// A saved scan may be out of date. A file must still have the size and date that the user is looking at.
+static int sameAsSaved(U id, const WCHAR *path) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (db.par[id] & DIR)
+        return 1; // The dialog says that a folder goes with everything in it now.
+    return GetFileAttributesExW(path, GetFileExInfoStandard, &d) &&
+           ((Q)d.nFileSizeHigh << 32 | d.nFileSizeLow) == db.size[id] &&
+           minutesOf((Q)d.ftLastWriteTime.dwHighDateTime << 32 | d.ftLastWriteTime.dwLowDateTime) == db.when[id];
+}
+// The drive letter may lead to another disk by now.
+static int samePlace(void) { return !db.key || identify(db.root) == db.key; }
+// A file with more names than this scan knows. Removing the known ones frees nothing.
+static int linkedOutside(U id, const WCHAR *path) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (db.par[id] & DIR)
+        return 0;
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    int more = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &info) && info.nNumberOfLinks > namesOf(&db, id);
+    if (h != INVALID_HANDLE_VALUE)
+        CloseHandle(h);
+    return more;
+}
 // Avoid shell path normalization, root deletion, and traversal through replaced junctions.
 static int validTarget(U id, WCHAR *path, int recycle) {
     if (!id || id >= db.n || !full(id, path) || !iswalpha(path[0]) || path[1] != ':' ||
@@ -97,8 +124,11 @@ static int validTarget(U id, WCHAR *path, int recycle) {
         *p = save;
         if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
             return 0;
-        if (!save)
-            return !!(attr & FILE_ATTRIBUTE_DIRECTORY) == !!(db.par[id] & DIR);
+        if (!save) {
+            if (!!(attr & FILE_ATTRIBUTE_DIRECTORY) != !!(db.par[id] & DIR))
+                return 0;
+            return !db.stale || sameAsSaved(id, path);
+        }
     }
 }
 static HRESULT deleteBatch(Selection *s) {
@@ -108,6 +138,11 @@ static HRESULT deleteBatch(Selection *s) {
     if (FAILED(hr))
         return hr;
     int recycle = s->command == RECYCLE_ITEMS;
+    if (!samePlace()) {
+        op->lpVtbl->Release(op);
+        s->skipped = s->count;
+        return E_INVALIDARG;
+    }
     DWORD flags =
         FOF_NOERRORUI | FOF_NOCONFIRMATION | FOF_NO_CONNECTED_ELEMENTS | FOFX_EARLYFAILURE;
     if (recycle)
@@ -155,6 +190,17 @@ static DWORD WINAPI runBatch(void *ptr) {
     PostMessageW(app, ACTION_DONE, 0, 0);
     return 0;
 }
+// Whether a name of this file, known to the scan, is not selected itself.
+static int nameLeft(const Selection *s, U id) {
+    for (U j = db.files[id]; j && j != id; j = db.files[j]) {
+        U k = 0;
+        while (k < s->count && s->ids[k] != j)
+            k++;
+        if (k == s->count)
+            return 1;
+    }
+    return 0;
+}
 static int testPrompts, batchContent;
 static void endAction(void);
 static void startBatch(void);
@@ -164,15 +210,24 @@ static int confirmBatch(Selection *s) {
     WCHAR title[160], body[3600], size[40], n[40];
     int permanent = s->command == ERASE_ITEMS, off = 0;
     U shown = 0;
-    Q total = 0;
+    Q outside = 0;
+    s->frees = reclaim(s->ids, s->count, &s->stays);
+    if (!samePlace()) {
+        notice(L"This location has changed", L"The path now leads to another disk or folder than the one Luma scanned. Nothing was changed. "
+               L"Scan it again, then try again.");
+        return 0;
+    }
     for (U i = 0; i < s->count; i++) {
         if (!validTarget(s->ids[i], path, !permanent)) {
             notice(L"Check the selection",
-                   L"At least one path has changed, contains a link or is not supported. The Recycle Bin "
-                   L"needs a local fixed drive. Nothing was changed. Press F5 to rescan, then try again.");
+                   db.stale ? L"At least one item is no longer what this saved scan shows, or its path contains a link or is not "
+                              L"supported. Nothing was changed. Wait for the refresh to finish, or press F5, then try again."
+                            : L"At least one path has changed, contains a link or is not supported. The Recycle Bin "
+                              L"needs a local fixed drive. Nothing was changed. Press F5 to refresh, then try again.");
             return 0;
         }
-        total += metric()[s->ids[i]];
+        if (i < 500 && linkedOutside(s->ids[i], path) && !nameLeft(s, s->ids[i]))
+            outside += db.disk[s->ids[i]];
         if (shown < 6 && off < 3000) {
             if (PathCompactPathExW(body + off, path, 68, 0))
                 off += (int)wcslen(body + off);
@@ -181,7 +236,9 @@ static int confirmBatch(Selection *s) {
         }
     }
     body[off] = 0;
-    bytes(total, size);
+    s->frees -= min(s->frees, outside);
+    s->stays += outside;
+    bytes(s->frees, size);
     if (shown < s->count)
         swprintf(body + off, len(body) - off, L"and %ls more", countText(s->count - shown, n));
     else if (off)
@@ -195,8 +252,17 @@ static int confirmBatch(Selection *s) {
     openPopup(P_CONFIRM, (Box){0});
     lstrcpynW(pop.title, title, len(pop.title));
     lstrcpynW(pop.body, body, len(pop.body));
-    swprintf(pop.note, len(pop.note), L"%ls. %lsFolders include everything in them now, even items that are hidden, "
-             L"filtered or new since the scan.%ls", size,
+    WCHAR kept[260], left[40];
+    if (s->stays) {
+        bytes(s->stays, left);
+        swprintf(kept, len(kept), s->frees ? L"%ls on disk. Another %ls stays in use, because the same files have other names (hard links)."
+                                           : L"This frees no space.%.0ls %ls stays in use, because the same files have other names (hard links).",
+                 size, left);
+    } else
+        swprintf(kept, len(kept), L"%ls on disk.", size);
+    swprintf(pop.note, len(pop.note), L"%ls%ls %lsFolders include everything in them now, even items that are hidden, "
+             L"filtered or new since the scan.%ls", kept,
+             db.stale ? L" This list comes from a saved scan and may be out of date." : L"",
              batchContent ? L"The folder itself stays. Items hidden by a filter are included. " : L"",
              permanent ? L" This skips the Recycle Bin and cannot be undone." : L"");
     pop.danger = permanent;
@@ -287,17 +353,18 @@ static void actionDone(void) {
     SetForegroundWindow(app);
     int failed = FAILED(batch.result) || batch.skipped;
     WCHAR text_[400], size[40];
-    Q total = 0;
-    for (U i = 0; i < batch.count; i++)
-        total += metric()[batch.ids[i]];
-    bytes(total, size);
+    bytes(batch.frees, size);
     if (failed)
         swprintf(text_, len(text_),
                  L"%u of %u selected paths are still there or could not be checked. Windows reported 0x%08X. "
-                 L"Luma is scanning again to show what is left.",
+                 L"Luma is refreshing to show what is left.",
                  batch.skipped, batch.count, (unsigned)batch.result);
+    else if (!batch.frees && batch.stays)
+        wcscpy(text_, batch.command == ERASE_ITEMS ? L"Deleted. No space is freed, the same files have other names."
+                                                   : L"Moved to the Recycle Bin. No space is freed, the same files have other names.");
     else
         swprintf(text_, len(text_), batch.command == ERASE_ITEMS ? L"Deleted %ls permanently" : L"Moved %ls to the Recycle Bin", size);
+    stopSaver(); // It reads the arrays that change now.
     int refresh = failed || !pruneItems(batch.ids, batch.count);
     endAction();
     if (!refresh) {
@@ -306,11 +373,13 @@ static void actionDone(void) {
         while (bit(removed, mapRoot))
             mapRoot = parentId(mapRoot);
         say(text_);
+        resetTrend();
+        planChange();
         request(0);
+        afterRemoval();
         return;
     }
-    wcscpy(nextPath, db.root);
-    request(1);
+    renewSoon();
     if (failed)
         notice(L"Not everything was moved", text_);
 }
@@ -333,6 +402,8 @@ static void selectionMenu(POINT pt) {
     if (n == 1) {
         WCHAR name[200];
         displayName(id, name, len(name));
+        if (ownerOf(&db, id) != id)
+            wcscpy(size, L"shares its space");
         swprintf(head, len(head), L"%ls,  %ls", name, size);
     } else
         swprintf(head, len(head), L"%u selected,  %ls", n, size);
@@ -347,6 +418,8 @@ static void selectionMenu(POINT pt) {
     addItem(REVEAL_ITEMS, 0, L"\xe8a7", L"Select in Explorer", L"Ctrl+E");
     addItem(COPY_PATHS, 0, L"\xe8c8", n > 1 ? L"Copy paths" : L"Copy path", L"Ctrl+C");
     if (n == 1) {
+        if (!folder && db.files[id])
+            addItem(NEXT_NAME, 0, L"\xe71b", L"Go to its next name", L"Hard link");
         addItem(PROPS, 0, L"\xe946", L"Properties", L"Alt+Enter");
         addLine();
         addItem(PS_HERE, 0, L"\xe756", L"PowerShell here", NULL);

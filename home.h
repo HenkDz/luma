@@ -1,11 +1,29 @@
 // The first screen: the whole window is the landscape, and the drives stand in front of it.
 static int page = 1, driveCount, selected = -1, driveColumns = 1, driveTop;
-static WCHAR note[260];
+static WCHAR note[260], lostPlace[300];
+static Saved saves[SCANS_KEPT]; // Locations with a saved scan, newest first.
+static int saveCount, keepingNow = NOT_ASKED;
+static void agoText(Q when, WCHAR *out);
 static struct Drive {
     WCHAR root[8], name[128];
     Q total, free;
     UINT kind;
+    int saved; // Index into saves, or -1.
 } drives[26];
+// Saved scans may come and go with other windows, so look whenever they are about to be shown.
+static void findSaves(void) {
+    keepingNow = keeping();
+    saveCount = keepingNow == KEEP_ON ? listSaved(L"*.luma", "LUMASCAN", 0, saves, len(saves), 0) : 0;
+    for (int i = 0; i < driveCount; i++) {
+        WCHAR volume[52] = L"";
+        drives[i].saved = -1;
+        if (!saveCount || drives[i].kind == DRIVE_REMOTE || !GetVolumeNameForVolumeMountPointW(drives[i].root, volume, len(volume)))
+            continue;
+        for (int k = saveCount; k--;)
+            if (saves[k].h.relChars == 1 && !_wcsicmp(saves[k].h.volume, volume))
+                drives[i].saved = k;
+    }
+}
 static void drivesList(void) {
     WCHAR was = selected >= 0 ? drives[selected].root[0] : 0;
     driveCount = 0;
@@ -32,6 +50,7 @@ static void drivesList(void) {
                 selected = driveCount;
             driveCount++;
         }
+    findSaves();
     SetThreadErrorMode(oldMode, NULL);
 }
 static Scene homeScene;
@@ -48,6 +67,10 @@ static void drawDrive(int i, Box b) {
         swprintf(line, len(line), L"%ls free of %ls", a, z);
     } else
         wcscpy(line, d->kind == DRIVE_REMOVABLE ? L"Removable drive" : L"Local drive");
+    if (d->saved >= 0) {
+        agoText(saves[d->saved].h.born, a);
+        swprintf(line + wcslen(line), 60, L"  \x00b7  scanned %ls", a);
+    }
     WCHAR spoken[340];
     swprintf(spoken, len(spoken), L"%ls, %ls", name, line);
     zone(key, b, keep(spoken), AS_ITEM)->on = on_;
@@ -105,7 +128,7 @@ static void drawHome(Box win) {
     }
     WCHAR s[80] = L"Scan";
     if (selected >= 0)
-        swprintf(s, len(s), L"Scan drive %c:", drives[selected].root[0]);
+        swprintf(s, len(s), drives[selected].saved >= 0 ? L"Open drive %c:" : L"Scan drive %c:", drives[selected].root[0]);
     float bw = F(160);
     if (selected >= 0)
         button(KEY(K_CMD, CMD_SCAN_DRIVE), (Box){l, y, l + bw, y + F(42)}, L"\xe721", keep(s), PRIMARY, -1, 0);
@@ -114,8 +137,10 @@ static void drawHome(Box win) {
     button(KEY(K_CMD, CMD_BROWSE), (Box){l + bw + F(12), y, l + bw + F(172), y + F(42)}, L"\xe838", L"Browse folder", SOLID, -1, 0);
     if (db.n && !busy)
         button(KEY(K_CMD, CMD_BACK), (Box){l + bw + F(184), y, l + bw + F(354), y + F(42)}, L"\xe72b", L"Back to results", SOLID, -1, 0);
-    if (rows > fit)
-        text((Box){l, y, r, y + F(42)}, L"Scroll for more drives", type.fine, ink.soft, TEXT_RIGHT);
+    Box saved = {r - F(150), y, r, y + F(42)};
+    button(KEY(K_CMD, CMD_SAVED), saved, L"\xe81c", keepingNow == KEEP_ON ? L"Saved scans: on" : L"Saved scans: off", GHOST, -1, 0);
+    if (rows > fit && saved.l - l - bw > F(500))
+        text((Box){l, y, saved.l - F(10), y + F(42)}, L"Scroll for more drives", type.fine, ink.soft, TEXT_RIGHT);
     Box line = {l, y + F(48), r, y + F(72)};
     if (*note) {
         float nw = gfxWidth(note, -1, type.body) + F(40);
@@ -124,7 +149,9 @@ static void drawHome(Box win) {
         text((Box){l + F(32), line.t + F(2), r, line.b + F(6)}, note, type.body, ink.text, TEXT_LEFT);
         zone(KEY(K_FACT, 9), line, note, AS_TEXT);
     } else
-        text(line, L"Luma only reads names, sizes and dates. Nothing leaves this PC and nothing is saved.", type.fine,
+        text(line, keepingNow == KEEP_ON ? L"Luma only reads names, sizes and dates, and keeps scans in your own app data. Nothing leaves this PC."
+                   : keepingNow == KEEP_OFF ? L"Luma only reads names, sizes and dates. Nothing leaves this PC and nothing is saved."
+                   : L"Luma only reads names, sizes and dates. Nothing leaves this PC. After the first scan it asks before saving anything.", type.fine,
              contrast ? ink.text : 0xffcfc6e6, TEXT_LEFT);
 }
 static void moveDrive(int vk) {

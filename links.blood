@@ -1,0 +1,93 @@
+/// Hard links. One file can have several names, and its space must count once.
+/// For a file, `link` holds the next name of the same file, or 0 when it has only one in this scan.
+/// Following it leads around all names and back. For a folder the same column counts files.
+namespace lens
+
+fn text_of(id: u64, off: [u32], pool: [u8]) -> [u8] { pool[off[id].to_u64()..off[id+1].to_u64()] }
+
+// Alphabetical, ignoring ASCII case first so that it reads like the file list.
+fn sooner(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = fold(a[i])
+        let y = fold(b[i])
+        if x != y { return x < y }
+    }
+    if a.len() != b.len() { return a.len() < b.len() }
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+fn level(id: u64, par: [u32]) -> u64 {
+    let i = id
+    let n = 0u64
+    while i != 0 {
+        i = parent(par[i])
+        n += 1
+    }
+    n
+}
+// Compares two paths at the first folder where they part.
+@export("lens_first")
+pub fn first_path(par: [u32], off: [u32], pool: [u8], a: u32, b: u32) -> u32 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let dx = level(x,par)
+    let dy = level(y,par)
+    while dx > dy { x = parent(par[x]); dx -= 1 }
+    while dy > dx { y = parent(par[y]); dy -= 1 }
+    if x == y { return a }
+    while parent(par[x]) != parent(par[y]) {
+        x = parent(par[x])
+        y = parent(par[y])
+    }
+    if sooner(text_of(x,off,pool),text_of(y,off,pool)) { a } else { b }
+}
+
+/// Leaves the space of each file with the name whose path comes first, and 0 with its other names.
+/// The rule does not depend on the order in which the scan met them, so two scans can be compared.
+/// Returns how many names share space that is counted elsewhere.
+@export("lens_charge")
+pub fn charge(par: [u32], off: [u32], pool: [u8], link: [u32], mut disk: [u64]) -> u32 {
+    let extra = 0u32
+    for i in 1u64..par.len() {
+        if folder(par[i]) || link[i] == 0 { continue }
+        let best = i.to_u32()
+        let bytes = disk[i]
+        let lowest = true
+        let j = link[i].to_u64()
+        while j != i {
+            if j < i { lowest = false; break }
+            best = first_path(par,off,pool,best,j.to_u32())
+            if disk[j] > bytes { bytes = disk[j] }
+            j = link[j].to_u64()
+        }
+        if !lowest { continue }
+        disk[i] = 0
+        j = link[i].to_u64()
+        while j != i {
+            disk[j] = 0
+            extra += 1
+            j = link[j].to_u64()
+        }
+        disk[best.to_u64()] = bytes
+    }
+    extra
+}
+
+test "a hard-linked file counts once, at the path that comes first" {
+    // root/Win/a.dll, root/Sys/deep/b.dll and root/Zed.dll are one file. root/Sys/own.txt is another.
+    let par = [2147483648u32,2147483648u32,2147483648u32,2147483650u32,1u32,3u32,0u32,2u32]
+    let pool = b"RWinSysdeepa.dllb.dllZed.dllown.txt"
+    let off = [0u32,1u32,4u32,7u32,11u32,16u32,21u32,28u32,35u32]
+    let link = [0u32,0u32,0u32,0u32,5u32,6u32,4u32,0u32]
+    let disk = [0u64,0u64,0u64,0u64,4096u64,4096u64,4096u64,8192u64]
+    assert charge(par,off,pool,link,mut disk) == 2
+    assert disk[4] == 0 && disk[5] == 4096 && disk[6] == 0 && disk[7] == 8192
+    assert allocated(par,mut disk) == 12288
+    assert disk[1] == 0 && disk[2] == 12288 && disk[3] == 4096
+    assert first_path(par,off,pool,6,4) == 4
+}
+test "ties in case still have one order" {
+    assert sooner(b"Alpha",b"alpha") && !sooner(b"alpha",b"Alpha")
+    assert sooner(b"alpha",b"BETA") && sooner(b"a",b"ab") && !sooner(b"a",b"a")
+}

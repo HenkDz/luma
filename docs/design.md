@@ -1,4 +1,6 @@
-# Luma 0.6 interface plan
+# Luma interface notes
+
+The first part is the plan for 0.6. The additions for 0.7 (shared space, saved scans, changes) are at the end.
 
 ## What 0.5.1 gets wrong in use
 
@@ -81,3 +83,40 @@ frame buffer, and around 9 ms for a full window. It is the only C++ file. The re
 
 One registry (`ui.h`) records every control as it is drawn. Hit testing, keyboard focus and the
 screen reader tree all read that registry, so a control cannot exist for the mouse only.
+
+# Added in 0.7
+
+## One copy, several names
+
+- **Rule.** Space is counted once, at the name whose path comes first alphabetically. That choice does not
+  depend on which worker read a folder first, so two scans of the same disk give the same totals.
+- **Identity.** The folder listing can return file IDs. For the Windows folder (about 314,000 items) that listing took
+  as long as the plain one, 1.1 to 1.2 s. The listing that also returns short names took 6.5 to 8.1 s, and opening
+  every file 6.8 s. So Luma uses the first and opens nothing. The method in Leech, a sibling
+  project, was the starting point.
+- **Display.** A later name says "shared" instead of a number, so nobody reads 0 B as an empty file. The link sign,
+  the footer and `type:shared` explain the rest. The delete dialog says how much will really be freed.
+
+## Saved scans
+
+- 0.6 never started a scan by itself. 0.7 does so in one case: to refresh a location the user scanned and agreed to save.
+- **Ask first.** The question comes after the first complete scan, when it is clear what it is about. Nothing is written
+  before the answer. "Don't save" is as easy to reach as "Keep scans".
+- **Say how old it is.** The age and the refresh progress sit next to the location, not in a dialog. The refresh fills an
+  index of its own and replaces the old one in one step. Updating rows one by one would move them
+  under the pointer. While a menu or dialog is open, the swap waits.
+- **Trust nothing.** The file has a version, lengths and checksums. After those match, Blood still checks every parent,
+  name, link group and size, and adds the totals up again, because a checksum can be forged.
+- **Cost.** Two indexes exist during a refresh, so memory roughly doubles for that time. Keeping only one would mean
+  an empty window or a list that jumps.
+
+## Changes
+
+- **A sentence first.** The headline answers "where did my space go" with the largest change. The list gives the rest.
+- **One row per cause.** A folder whose content mostly grew is one row. If the change sits in one or two items, the row
+  is that item. No byte is listed twice.
+- **Four marks.** Grew is ember, new is sun, shrank is sky and gone is violet. Each also has its own
+  sign, so color is never the only clue. Red stays reserved for permanent deletion.
+- **Same map.** The map keeps its layout and only changes color, so places stay where the user knows them.
+- **Honest gaps.** A summary holds the 20,000 largest items. Smaller changes count in their folder and the view says
+  so. Stopped scans are never compared, and folders that only one scan could read are left out and counted.

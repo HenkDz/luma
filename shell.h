@@ -5,6 +5,7 @@ static struct {
     float head;
 } at;
 static Scene bandScene;
+static float renewedPart(void);
 static WCHAR said[300];
 static double saidAt;
 static double tipAt;
@@ -25,7 +26,7 @@ static void layout(void) {
     at.win = (Box){0, 0, w, h};
     at.head = F(108);
     at.foot = (Box){0, h - F(50), w, h};
-    float units = F(150), views = F(w < F(980) ? 144 : 282);
+    float units = F(150), views = F(w < F(980) ? 192 : 376);
     at.search = (Box){m, F(54), w - m - units - views - F(20), F(96)};
     at.bar = (Box){m, at.head + F(6), w - m, at.head + F(44)};
     float top = at.bar.b + F(6), bottom = at.foot.t - F(2);
@@ -38,7 +39,7 @@ static void layout(void) {
             at.types = (Box){right + F(12), top, w - m, bottom};
     } else {
         float left = m;
-        if (view == V_TREE) {
+        if (view == V_TREE || view == V_DIFF) {
             left = floorf(m + (w - 2 * m) * split);
             at.list = (Box){m, top, left - F(6), bottom};
             at.grip = (Box){left - F(6), top, left + F(6), bottom};
@@ -80,7 +81,7 @@ static void showPage(int to) {
     layout();
     if (!testing) {
         SetFocus(page ? app : edit);
-        focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : 0;
+        focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : !page && view == V_DIFF ? KEY(K_LIST, 3) : 0;
     }
     redraw();
 }
@@ -99,6 +100,28 @@ static void drawCaption(Box win) {
               on(ink.text, heat > 0));
     }
 }
+// How old the results are, and how far a refresh has come. Saved results always say so here.
+static void drawAge(Box b) {
+    WCHAR s[160], ago[40];
+    if (!db.born || wide(b) < F(90))
+        return;
+    agoText(db.born, ago);
+    int part = refreshing ? (int)(renewedPart() * 100) : waiting ? 100 : 0, old = db.stale && !refreshing && !waiting;
+    if (db.stale)
+        swprintf(s, len(s), refreshing ? L"Saved scan, %ls. Refreshing %d%%" : waiting ? L"Saved scan, %ls. Refresh ready" : L"Saved scan, %ls. Not refreshed", ago, part);
+    else if (refreshing)
+        swprintf(s, len(s), L"Refreshing %d%%", part);
+    else
+        swprintf(s, len(s), L"Scanned %ls", ago);
+    zone(KEY(K_FACT, 5), b, keep(s), AS_TEXT);
+    // Keep the words readable whatever the sky does behind them.
+    float w = min(wide(b), gfxWidth(s, -1, type.fineStrong) + F(24));
+    Box plate = {b.l, b.t + F(4), b.l + w, b.b - F(4)};
+    gfxRound(plate, F(8), contrast ? ink.night : 0xc81c1739);
+    text((Box){plate.l + F(12), plate.t, plate.r - F(4), plate.b}, s, type.fineStrong, contrast ? ink.text : old ? ink.ember : db.stale ? ink.sun : ink.soft, TEXT_LEFT);
+    if (refreshing)
+        meter((Box){plate.l + F(12), plate.b - F(5), plate.r - F(12), plate.b - F(2)}, part / 100.f, ink.sun);
+}
 static void drawTop(Box win) {
     if (!page)
         scene(&bandScene, (Box){0, 0, win.r, at.head}, .60f, 1, .34f);
@@ -107,7 +130,7 @@ static void drawTop(Box win) {
     if (page)
         return;
     // Where the results come from. Opens drives, earlier folders and a path box.
-    float w = min(gfxWidth(db.root, -1, type.body) + F(66), max(F(120), win.r - F(350)));
+    float w = min(gfxWidth(db.root, -1, type.body) + F(66), max(F(120), win.r - F(560)));
     Box place = {F(116), F(8), F(116) + w, F(40)};
     U key = KEY(K_CMD, CMD_PLACE);
     WCHAR shown[300], spoken[340];
@@ -123,7 +146,12 @@ static void drawTop(Box win) {
     glyph(place.r - F(16), F(24), L"\xe70d", type.iconSmall, ink.soft);
     if (focused(key))
         ring(grow4(place, F(2), F(2)), F(10));
-    button(KEY(K_CMD, CMD_RESCAN), (Box){place.r + F(8), F(8), place.r + F(42), F(40)}, L"\xe72c", L"Rescan (F5)", SOLID, -1, 0);
+    Box again_ = {place.r + F(8), F(8), place.r + F(42), F(40)};
+    if (refreshing)
+        button(KEY(K_CMD, CMD_STOP), again_, L"\xe71a", L"Stop refreshing", SOLID, -1, stop != 0);
+    else
+        button(KEY(K_CMD, CMD_RESCAN), again_, L"\xe72c", L"Refresh (F5)", SOLID, -1, 0);
+    drawAge((Box){again_.r + F(12), F(6), win.r - F(150), F(42)});
 }
 static Box searchBox(void) { return at.search; }
 static void drawSearch(void) {
@@ -140,13 +168,13 @@ static void drawSearch(void) {
     if (n)
         button(KEY(K_CMD, CMD_CLEAR), (Box){b.r - F(36), b.t + F(6), b.r - F(6), b.b - F(6)}, L"\xe711", L"Clear search (Esc)", GHOST, -1, 0);
     // Views and units.
-    static const WCHAR *names[] = {L"Tree", L"Map", L"List"}, *icons[] = {L"\xe8b7", L"\xe809", L"\xe8fd"};
+    static const WCHAR *names[] = {L"Tree", L"Map", L"List", L"Changes"}, *icons[] = {L"\xe8b7", L"\xe809", L"\xe8fd", L"\xe81c"};
     float cell = F(at.win.r < F(980) ? 48 : 94), x = b.r + F(10);
-    Box group = {x, b.t, x + 3 * cell, b.b};
+    Box group = {x, b.t, x + 4 * cell, b.b};
     gfxRound(group, F(10), contrast ? ink.night : 0xf21c1739);
     if (contrast)
         gfxOutline(group, F(10), 1, ink.line);
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
         button(KEY(K_CMD, CMD_VIEW_TREE + i), (Box){x + i * cell + F(3), b.t + F(4), x + (i + 1) * cell - F(3), b.b - F(4)},
                icons[i], names[i], GHOST, view == i, 0);
     x = group.r + F(10);
@@ -173,8 +201,21 @@ static void drawBar(void) {
     WCHAR q[1024], t[80], label[100];
     GetWindowTextW(edit, q, len(q));
     float x = at.bar.l, room = at.bar.r - F(190);
+    if (view == V_DIFF || (pastCount && view != V_LIST && !db.stopped && !db.limited)) {
+        WCHAR day[40], ago[40];
+        int i = basePast();
+        if (i >= 0) {
+            dayText(pasts[i].born, day, 40);
+            agoText(pasts[i].born, ago);
+            swprintf(label, len(label), view == V_DIFF ? L"Since %ls, %ls" : L"Changes since %ls", day, ago);
+            // In the tree and the map this chip turns the marks on and off. Here it chooses the scan.
+            x = chip(KEY(K_CMD, view == V_DIFF ? CMD_SINCE : CMD_MARKS), x, label, view == V_DIFF || marks, view == V_DIFF);
+            gfxFill((Box){x + F(2), at.bar.t + F(10), x + F(3), at.bar.b - F(10)}, ink.line);
+            x += F(12);
+        }
+    }
     for (int m = 0; m < 3; m++) {
-        static const WCHAR *names[] = {L"Kind", L"Size", L"Changed"};
+        static const WCHAR *names[] = {L"Kind", L"Size", L"Date"};
         int active = groupToken(q, T_WHAT + m, t, len(t));
         const WCHAR *plain = t;
         if (!wcsncmp(t, L"kind:", 5) || !wcsncmp(t, L"type:", 5))
@@ -250,12 +291,13 @@ static void drawCrumbs(void) {
 }
 static void drawFoot(Box win) {
     Box b = at.foot;
+    static WCHAR path_[CAP];
     WCHAR s[CAP + 200], a[40], z[40], n[40];
     float x = b.l + F(18), y = (b.t + b.b) / 2, right = b.r - F(16);
     // Scan health sits at the far right in every view.
-    int partial = db.limited || stop || db.errors;
+    int partial = db.limited || db.stopped || db.errors;
     if (partial)
-        wcscpy(s, stop ? L"Stopped early" : L"Partial scan");
+        wcscpy(s, db.stopped ? L"Stopped early" : L"Partial scan");
     else
         swprintf(s, len(s), L"%ls items", countText(db.n - 1 - removedCount, n));
     float w = gfxWidth(s, -1, type.body) + F(46);
@@ -268,7 +310,15 @@ static void drawFoot(Box win) {
         return;
     }
     if (!pickedCount || busy) {
-        if (!busy)
+        if (!busy && view == V_DIFF && trendGone && change.ready && trendAt < trendCount) {
+            const Step *g = change.step + trendLine(trendAt)->step;
+            pathThen(trendLine(trendAt)->step, path_, len(path_));
+            bytes(g->was, a);
+            swprintf(s, len(s), L"No longer here. It used %ls on disk.", a);
+            text((Box){x, b.t + F(7), right, b.t + F(26)}, path_, type.strong, ink.text, TEXT_LEFT);
+            text((Box){x, b.t + F(25), right, b.t + F(43)}, s, type.fine, ink.soft, TEXT_LEFT);
+            zone(KEY(K_FACT, 4), (Box){x, b.t, right, b.b}, keep(s), AS_TEXT);
+        } else if (!busy)
             text((Box){x, b.t, right, b.b}, L"Select an item to see its details and actions.", type.body, ink.dim, TEXT_LEFT);
         return;
     }
@@ -308,10 +358,35 @@ static void drawFoot(Box win) {
     bytes(db.disk[id], a);
     bytes(db.size[id], z);
     ageText(db.when[id], n);
-    WCHAR more[60] = L"", line[240], count[40];
+    WCHAR more[60] = L"", line[700], count[40];
     if (folder)
         swprintf(more, 60, db.files[id] == 1 ? L"%ls file,  " : L"%ls files,  ", countText(db.files[id], count));
-    swprintf(line, len(line), L"%ls on disk,  %ls logical,  %lschanged %ls", a, z, more, n);
+    U names_ = namesOf(&db, id), owner = ownerOf(&db, id);
+    if (names_ > 1) {
+        // One file, several names. Say where its space counts, because only one row carries it.
+        bytes(db.disk[owner], a);
+        swprintf(line, len(line), L"%ls shared by %u names (hard links),  %ls logical,  changed %ls", a, names_, z, n);
+        if (owner != id && full(owner, path_)) {
+            WCHAR brief[90];
+            if (PathCompactPathExW(brief, path_, 80, 0))
+                swprintf(line, len(line), L"%ls shared by %u names (hard links),  counted at %ls", a, names_, brief);
+        }
+    } else {
+        static U askedId = ALL, askedCount;
+        static Q askedBorn, elsewhere;
+        if (folder && (askedId != id || askedCount != removedCount || askedBorn != db.born)) {
+            elsewhere = sharedElsewhere(&db, id);
+            askedId = id;
+            askedCount = removedCount;
+            askedBorn = db.born;
+        }
+        int k = swprintf(line, len(line), L"%ls on disk,  ", a);
+        if (folder && elsewhere) {
+            bytes(elsewhere, a);
+            k += swprintf(line + k, len(line) - k, L"%ls more counted at other names of the same files,  ", a);
+        }
+        swprintf(line + k, len(line) - k, L"%ls logical,  %lschanged %ls", z, more, n);
+    }
     text((Box){x + F(28), b.t + F(25), right - F(8), b.t + F(43)}, line, type.fine, ink.soft, TEXT_LEFT);
     zone(KEY(K_FACT, 4), (Box){x, b.t, right, b.b}, keep(line), AS_TEXT);
 }
@@ -334,7 +409,7 @@ static void drawTip(Box win) {
         return; // Wait for the pointer to rest, so crossing the map stays calm.
     Tile *t = tiles + ARG(hot);
     U id = t->id;
-    WCHAR title[1024], where[CAP], a[40], b[40], line[5][120];
+    WCHAR title[1024], where[CAP], a[44], b[40], line[7][120];
     int rest = t->kind == REST, n = 0, folder = (db.par[id] & DIR) != 0;
     if (rest)
         swprintf(title, len(title), L"%ls smaller items", countText(t->count, a));
@@ -350,6 +425,15 @@ static void drawTip(Box win) {
         swprintf(line[n++], 120, L"%.1f%% of its folder,  %.1f%% of the scan", up ? 100. * metric()[id] / up : 0., all ? 100. * metric()[id] / all : 0.);
         if (folder)
             swprintf(line[n++], 120, db.files[id] == 1 ? L"%ls file" : L"%ls files", countText(db.files[id], a));
+        if (namesOf(&db, id) > 1)
+            swprintf(line[n++], 120, L"Space shared by %u names of this file", namesOf(&db, id));
+        long long amount;
+        int state = showsChange() ? changeOf(id, &amount) : SAME;
+        if (state != SAME) {
+            signedBytes(amount, a);
+            dayText(change.past.h.born, b, 40);
+            swprintf(line[n++], 120, state == UNREAD ? L"Only one of the two scans could read it" : L"%ls %ls since %ls", stateName(state), a, b);
+        }
         dateText(db.when[id], a, 40);
         ageText(db.when[id], b);
         swprintf(line[n++], 120, *a ? L"Changed %ls,  %ls" : L"No date known", b, a);
@@ -381,17 +465,21 @@ static void drawResults(Box win) {
     drawSearch();
     drawBar();
     lightTypes();
-    if (view != V_MAP)
+    if (view == V_DIFF)
+        drawTrend(at.list);
+    else if (view != V_MAP)
         drawList(at.list); // Before the map, so a screen reader meets the results first.
     if (view != V_LIST) {
         drawCrumbs();
         drawMap(at.map);
     }
-    if (wide(at.types) > 0)
+    if (wide(at.types) > 0 && view == V_DIFF)
+        drawLegend(at.types), ringR = 0;
+    else if (wide(at.types) > 0)
         drawTypes(at.types, view == V_LIST);
     else
         ringR = 0;
-    if (view == V_TREE) {
+    if (view == V_TREE || view == V_DIFF) {
         U key = KEY(K_SPLIT, 0);
         zone(key, at.grip, NULL, AS_GRAPHIC);
         float y = (at.grip.t + at.grip.b) / 2, x = (at.grip.l + at.grip.r) / 2, heat = pressed == key ? 1 : warmth(key);
@@ -399,6 +487,12 @@ static void drawResults(Box win) {
                  blend(ink.line, ink.violet, heat));
     }
     drawFoot(win);
+}
+// Shown for the moment it takes to read a saved scan.
+static void drawOpening(Box win) {
+    gfxFill(win, ink.night);
+    text((Box){0, win.b / 2 - F(30), win.r, win.b / 2 + F(10)}, L"Opening the saved scan", type.figure, ink.text, TEXT_CENTER);
+    zone(KEY(K_FACT, 8), win, L"Opening the saved scan", AS_TEXT);
 }
 static void paint(HDC dc, const RECT *dirty) {
     RECT c;
@@ -413,6 +507,8 @@ static void paint(HDC dc, const RECT *dirty) {
         drawHome(win);
     else if (page == 2)
         drawLive(win);
+    else if (page == 3)
+        drawOpening(win);
     else
         drawResults(win);
     if (page)

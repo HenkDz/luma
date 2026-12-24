@@ -1,0 +1,110 @@
+/// What changed between a small summary of an earlier scan and the scan on screen.
+namespace lens
+
+/// One number for each path. Equal paths, ignoring ASCII case, have equal numbers in every scan.
+@overflow(wrap)
+@export("lens_paths")
+pub fn paths(par: [u32], off: [u32], pool: [u8], mut keys: [u64]) -> u32 {
+    if par.len() == 0 { return 0 }
+    keys[0] = 1469598103934665603
+    for i in 1u64..par.len() {
+        let name = text_of(i,off,pool)
+        let h = 14695981039346656037u64
+        for j in 0..name.len() { h = (h ^ fold(name[j]).to_u64()) * 1099511628211 }
+        let k = stir(keys[parent(par[i])],h)
+        keys[i] = if k == 0 { 1 } else { k }
+    }
+    1
+}
+
+/// The smallest size that keeps at most `most` entries. Parents are never smaller than what they
+/// hold, so everything at or above it still forms one tree.
+@export("lens_floor")
+pub fn smallest(disk: [u64], most: u64) -> u64 {
+    // Sixteen steps for every doubling.
+    let bins = [0u64; 1024]
+    for i in 0..disk.len() { if disk[i] > 0 { bins[step(disk[i])] += 1 } }
+    let sum = 0u64
+    let b = 1024u64
+    while b > 0 {
+        if sum+bins[b-1] > most { break }
+        sum += bins[b-1]
+        b -= 1
+    }
+    if b == 0 { 1 } else { edge(b) }
+}
+fn step(v: u64) -> u64 {
+    let n = v
+    let power = 0u64
+    while n >= 32 { n = n >> 1; power += 1 }
+    if v < 16 { v } else { power*16+n }
+}
+fn edge(b: u64) -> u64 {
+    if b < 32 { b } else { (16+(b & 15)) << (b/16-1).to_u32() }
+}
+
+/// Pairs the entries of a summary with the current scan. `slots` is an empty hash table with a power of
+/// two entries, at least twice the summary. `hit` gets the current entry for each old one, or all ones.
+/// `extra` gets new entries of at least `least` bytes whose folder is not itself new. Returns their count.
+/// Afterwards `keys` is 0 for every current entry that the summary does not list.
+@export("lens_match")
+pub fn pair(par: [u32], disk: [u64], gone: [u8], mut keys: [u64], old: [u64], mut slots: [u32], mut hit: [u32], mut extra: [u32], least: u64) -> u32 {
+    let mask = slots.len()-1
+    for i in 0u64..old.len() {
+        hit[i] = 4294967295
+        let at = old[i] & mask
+        while slots[at] != 0 { at = (at+1) & mask }
+        slots[at] = i.to_u32()+1
+    }
+    let n = 0u64
+    for i in 0u64..par.len() {
+        let key = keys[i]
+        keys[i] = 0
+        if gone.len() > i/8 && ((gone[i/8].to_u64() >> (i & 7)) & 1) == 1 { continue }
+        let at = key & mask
+        while slots[at] != 0 {
+            let k = (slots[at]-1).to_u64()
+            if old[k] == key && hit[k] == 4294967295 {
+                hit[k] = i.to_u32()
+                keys[i] = key
+                break
+            }
+            at = (at+1) & mask
+        }
+        if keys[i] == 0 && disk[i] >= least && keys[parent(par[i])] != 0 && n < extra.len() {
+            extra[n] = i.to_u32()
+            n += 1
+        }
+    }
+    n.to_u32()
+}
+
+test "equal paths get equal numbers" {
+    // root/Docs/a and root/docs/A, then root/a.
+    let a = [0u64;3]
+    let b = [0u64;4]
+    let _ = paths([2147483648u32,2147483648u32,1u32],[0u32,1u32,5u32,6u32],b"RDocsa",mut a)
+    let _ = paths([2147483648u32,0u32,2147483648u32,2u32],[0u32,4u32,5u32,9u32,10u32],b"RootadocsA",mut b)
+    assert a[0] == b[0] && a[1] == b[2] && a[2] == b[3] && b[1] != b[3]
+}
+test "a summary keeps the largest entries" {
+    for v in [1u64,15u64,16u64,31u64,32u64,33u64,1000u64,4096u64,1u64<<40,(1u64<<60)-1] {
+        assert edge(step(v)) <= v && edge(step(v)+1) > v
+    }
+    let disk = [900u64,500u64,400u64,20u64,1u64,0u64]
+    assert smallest(disk,10) == 1
+    let cut = smallest(disk,3)
+    assert cut > 20 && cut <= 400
+}
+test "pairs, new entries and gone entries" {
+    // Now: root, old(dir), fresh(dir), fresh/x, small. Then: root, old, gone.
+    let par = [2147483648u32,2147483648u32,2147483648u32,2u32,0u32]
+    let disk = [100u64,40u64,50u64,50u64,1u64]
+    let keys = [1u64,2u64,3u64,4u64,5u64]
+    let slots = [0u32;8]
+    let hit = [0u32;3]
+    let extra = [0u32;4]
+    assert pair(par,disk,[0u8;1],mut keys,[1u64,2u64,9u64],mut slots,mut hit,mut extra,10) == 1
+    assert hit[0] == 0 && hit[1] == 1 && hit[2] == 4294967295 && extra[0] == 2
+    assert keys[1] == 2 && keys[2] == 0 && keys[3] == 0
+}

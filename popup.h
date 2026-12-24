@@ -65,6 +65,7 @@ static void openFilter(int which, Box anchor) {
         addLine();
         addItem(CMD_TOKEN, 20, L"\xe8b7", L"Folders only", L"type:dir")->check = hasToken(q, L"type:dir");
         addItem(CMD_TOKEN, 21, L"\xe8a5", L"Files only", L"type:file")->check = hasToken(q, L"type:file");
+        addItem(CMD_TOKEN, 22, L"\xe71b", L"Hard links only", L"type:shared")->check = hasToken(q, L"type:shared");
         return;
     }
     static const struct {
@@ -103,12 +104,27 @@ static void openPlace(Box anchor) {
         }
         addItem(CMD_SCAN_DRIVE, i, L"\xeda2", label, hint);
     }
-    if (rootsCount) {
-        addHead(L"Scanned earlier");
-        for (int i = 0; i < rootsCount; i++)
-            addItem(CMD_SCAN_PATH, i, L"\xe823", rootsSeen[i], NULL);
+    findSaves();
+    for (int i = 0; i < saveCount; i++) {
+        WCHAR ago[40];
+        if (!i)
+            addHead(L"Saved scans");
+        agoText(saves[i].h.born, ago);
+        addItem(CMD_OPEN_SAVED, i, L"\xe81c", saves[i].root, ago);
+    }
+    for (int i = 0, first = 1; i < rootsCount; i++) {
+        int listed = 0;
+        for (int k = 0; k < saveCount; k++)
+            listed |= !_wcsicmp(saves[k].root, rootsSeen[i]);
+        if (listed)
+            continue;
+        if (first)
+            addHead(L"Scanned earlier");
+        first = 0;
+        addItem(CMD_SCAN_PATH, i, L"\xe823", rootsSeen[i], NULL);
     }
     addLine();
+    addItem(CMD_SAVED, 0, L"\xe713", L"Saved scans...", keepingNow == KEEP_ON ? L"On" : L"Off");
     addItem(CMD_BROWSE, 0, L"\xe838", L"Browse for a folder...", NULL);
     addItem(CMD_HOME, 0, L"\xe80f", L"Show all drives", NULL);
     layout();
@@ -205,6 +221,11 @@ static void fillPalette(void) {
         OFFER(CMD_VIEW_TREE, 0, L"\xe8b7", L"Go to Tree", L"Ctrl+1");
         OFFER(CMD_VIEW_MAP, 0, L"\xe740", L"Go to full Map", L"Ctrl+2");
         OFFER(CMD_VIEW_LIST, 0, L"\xe8fd", L"Go to List", L"Ctrl+3");
+        OFFER(CMD_VIEW_DIFF, 0, L"\xe81c", L"What changed", L"Ctrl+4");
+        if (pastCount) {
+            OFFER(CMD_MARKS, 0, L"\xe81c", marks ? L"Hide changes in tree and map" : L"Show changes in tree and map", NULL);
+            OFFER(CMD_SINCE, 0, L"\xe823", L"Compare with an earlier scan...", NULL);
+        }
         for (int i = 0; i < len(quick); i++)
             OFFER(CMD_QUICK, i, L"\xe734", quick[i].name, quick[i].help);
         OFFER(CMD_UNITS, 0, L"\xe8ab", logical ? L"Measure size on disk" : L"Measure logical file size", L"Changes sizes, order and map");
@@ -236,8 +257,12 @@ static void fillPalette(void) {
         }
     }
     if (!busy || !job.scan) {
-        if (db.n)
-            OFFER(CMD_RESCAN, 0, L"\xe72c", L"Rescan", L"F5");
+        if (db.n && !refreshing)
+            OFFER(CMD_RESCAN, 0, L"\xe72c", L"Refresh this scan", L"F5");
+        if (refreshing)
+            OFFER(CMD_STOP, 0, L"\xe71a", L"Stop refreshing", NULL);
+        OFFER(CMD_SAVED, 0, L"\xe713", L"Saved scans: turn on or off", NULL);
+        OFFER(CMD_DELETE_SAVED, 0, L"\xe74d", L"Delete saved scans...", NULL);
         OFFER(CMD_HOME, 0, L"\xe80f", L"Choose another drive", NULL);
         OFFER(CMD_BROWSE, 0, L"\xe838", L"Scan a folder...", NULL);
         for (int i = 0; i < driveCount; i++) {
@@ -264,6 +289,21 @@ static void openPalette(void) {
     layout();
     ShowWindow(field, SW_SHOWNA);
     SetFocus(field);
+}
+// The earlier scans to compare with, newest first.
+static void openSince(Box anchor) {
+    WCHAR label[120], day[40], ago[40], size[40];
+    listPasts();
+    openPopup(P_FILTER, anchor);
+    int now_ = basePast();
+    addHead(pastCount ? L"Compare with the scan from" : L"No earlier scan yet");
+    for (int i = 0; i < pastCount; i++) {
+        dayText(pasts[i].born, day, 40);
+        agoText(pasts[i].born, ago);
+        bytes(pasts[i].disk, size);
+        swprintf(label, len(label), L"%ls  (%ls)", day, ago);
+        addItem(CMD_SINCE_PICK, i, NULL, label, size)->check = i == now_;
+    }
 }
 static void notice(const WCHAR *title, const WCHAR *body) {
     openPopup(P_NOTICE, (Box){0});
@@ -364,7 +404,7 @@ static void drawPopup(Box win) {
     for (int i = 0; i < pop.count; i++)
         all += itemHeight(pop.item + i);
     float w = pop.kind == P_PALETTE ? F(620) : pop.kind == P_SUGGEST ? wide(pop.anchor) : pop.kind == P_PLACE ? F(460)
-              : pop.kind == P_MENU ? F(320) : pop.kind == P_HEALTH ? F(360) : F(250);
+              : pop.kind == P_MENU ? F(320) : pop.kind == P_HEALTH ? F(360) : pop.count && pop.item[pop.count - 1].cmd == CMD_SINCE_PICK ? F(340) : F(250);
     w = min(w, wide(win) - F(24));
     if (pop.kind == P_HEALTH)
         all = F(20) + gfxWrap(pop.body, -1, (Box){0, 0, w - F(36), 0}, type.body, 0, 0) + F(14);

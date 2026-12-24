@@ -36,8 +36,8 @@ pub fn total(par: [u32], mut sizes: [u64], mut files: [u32]) -> u64 {
     while i > 1 {
         i -= 1
         let p = parent(par[i])
-        if !folder(par[i]) { files[i] = 1 }
-        let n = files[i]
+        // For a file this column links its other names, see links.blood.
+        let n = if folder(par[i]) { files[i] } else { 1u32 }
         let bytes = sizes[i]
         files[p] += n
         sizes[p] += bytes
@@ -45,6 +45,7 @@ pub fn total(par: [u32], mut sizes: [u64], mut files: [u32]) -> u64 {
     sizes[0]
 }
 
+@inline
 fn fold(c: u8) -> u8 {
     if c >= 65 && c <= 90 { c + 32 } else { c }
 }
@@ -189,9 +190,41 @@ fn matches(id: u64, par: [u32], off: [u32], pool: [u8], bytes: u64, term: [u8], 
     has(n,term)
 }
 
-// Filter the compact ID vector in place. No string allocation in the scan loop.
+// Keep only files with more than one name.
+fn shared(par: [u32], link: [u32], mut out: [u32], n: u64) -> u64 {
+    let keep = 0u64
+    for k in 0..n {
+        let id = out[k].to_u64()
+        if link.len()>id && !folder(par[id]) && link[id]!=0 {
+            out[keep] = id.to_u32()
+            keep += 1
+        }
+    }
+    keep
+}
+
+// Whether the search holds this word on its own.
+fn asks(q: [u8], word: [u8]) -> bool {
+    let start = 0u64
+    for i in 0..(q.len()+1) {
+        if i == q.len() || q[i]==32 || q[i]==34 {
+            if equal(q[start..i],word) { return true }
+            start = i+1
+        }
+    }
+    false
+}
+
+// type:shared is a pass of its own. Inside filter() it would slow down every other search.
 @export("lens_query")
-pub fn query(par: [u32], off: [u32], pool: [u8], sizes: [u64], q: [u8], dir: u32, mut out: [u32], when: [u32], kin: [u8], clock: u32) -> u32 {
+pub fn query(par: [u32], off: [u32], pool: [u8], sizes: [u64], q: [u8], dir: u32, mut out: [u32], when: [u32], kin: [u8], link: [u32], clock: u32) -> u32 {
+    let n = filter(par,off,pool,sizes,q,dir,mut out,when,kin,clock)
+    if asks(q,b"type:shared") { return shared(par,link,mut out,n.to_u64()).to_u32() }
+    n
+}
+
+// Filter the compact ID vector in place. No string allocation in the scan loop.
+fn filter(par: [u32], off: [u32], pool: [u8], sizes: [u64], q: [u8], dir: u32, mut out: [u32], when: [u32], kin: [u8], clock: u32) -> u32 {
     let n = 0u64
     for i in 1u64..par.len() {
         if dir == 4294967295u32 || parent(par[i]) == dir.to_u64() {
@@ -216,7 +249,7 @@ pub fn query(par: [u32], off: [u32], pool: [u8], sizes: [u64], q: [u8], dir: u32
             kind = if t[skip] == 62 { 1 } else { 2 }
             limit = amount(t[skip+1..t.len()])
         } else if equal(t,b"type:dir") { kind = 3 }
-        else if equal(t,b"type:file") { kind = 4 }
+        else if equal(t,b"type:file") || equal(t,b"type:shared") { kind = 4 }
         else if std.bytes.starts_with(t,b"kind:") { kind = 9; skip = 5; limit = families(t[5..t.len()]) }
         else if std.bytes.starts_with(t,b"older:") || std.bytes.starts_with(t,b"newer:") {
             kind = if t[0] == 111 { 10 } else { 11 }
@@ -367,10 +400,11 @@ test "filters and rollups" {
     let kin=[8u8;4]
     assert total(p,mut sizes,mut f)==2053
     assert sizes[1]==2048 && f[0]==2
-    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"path:doc ext:pdf >1kb -bar",4294967295u32,mut ids,none,kin,0u32)==1
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"path:doc ext:pdf >1kb -bar",4294967295u32,mut ids,none,kin,none,0u32)==1
     assert ids[0]==2
-    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"",0u32,mut ids,none,kin,0u32)==2
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"",0u32,mut ids,none,kin,none,0u32)==2
     assert ids[0]==1 && ids[1]==3
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"type:shared",4294967295u32,mut ids,none,kin,[7u32,7u32,0u32,2u32],0u32)==1 && ids[0]==3
 }
 test "size ranking and tile proportions" {
     let ids=[0u32,1u32,2u32]
@@ -427,10 +461,10 @@ test "kinds, ages and dates" {
     let ids=[0u32;4]
     let tmp=[0u32;2]
     assert latest(p,mut when)==900000 && when[1]==1000
-    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"kind:video,audio",4294967295u32,mut ids,when,kin,1000000u32)==1 && ids[0]==3
-    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"older:1y type:file",4294967295u32,mut ids,when,kin,1000000u32)==1 && ids[0]==2
-    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"newer:3m",4294967295u32,mut ids,when,kin,1000000u32)==1 && ids[0]==3
-    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"older:soon",4294967295u32,mut ids,when,kin,1000000u32)==0
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"kind:video,audio",4294967295u32,mut ids,when,kin,tmp,1000000u32)==1 && ids[0]==3
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"older:1y type:file",4294967295u32,mut ids,when,kin,tmp,1000000u32)==1 && ids[0]==2
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"newer:3m",4294967295u32,mut ids,when,kin,tmp,1000000u32)==1 && ids[0]==3
+    assert query(p,o,b"RdocFoo.PDFtest",sizes,b"older:soon",4294967295u32,mut ids,when,kin,tmp,1000000u32)==0
     let pair=[2u32,3u32]
     assert newest(when,mut pair,mut tmp)==2 && pair[0]==3
 }
