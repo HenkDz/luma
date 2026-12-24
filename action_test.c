@@ -1,6 +1,5 @@
 // Standalone test. Creates its own fresh fixture in the working directory.
-// clang -Wno-deprecated-declarations -O2 -ffunction-sections action_test.c -o action_test.exe
-// -Xlinker /opt:ref -lole32 -lshell32 -lshlwapi -luuid -luser32
+// Build and run with ./test.ps1.
 #include <assert.h>
 #define lens_run static unused_launch
 #include "win.c"
@@ -28,6 +27,19 @@ int main(void) {
     assert(CreateDirectoryW(db.root, NULL));
     assert(add("root", 4, DIR, 0));
     assert(!validTarget(0, path, 1));
+    // A link must be refused, and so must anything reached through it.
+    WCHAR command[2 * CAP + 40];
+    make(0, L"real", 1);
+    U real = db.n - 1;
+    make(real, L"kept.txt", 0);
+    assert(wideAdd(L"link", DIR, 0));
+    assert(wideAdd(L"kept.txt", (db.n - 1) | 0, 0));
+    swprintf(command, len(command), L"cmd /c mklink /J \"%ls\\link\" \"%ls\\real\" >nul", db.root, db.root);
+    assert(!_wsystem(command));
+    assert(validTarget(real, path, 1) && validTarget(real + 1, path, 0));
+    assert(!validTarget(real + 2, path, 1) && !validTarget(real + 2, path, 0));
+    assert(!validTarget(real + 3, path, 1) && !validTarget(real + 3, path, 0));
+    puts("links refused");
     for (U which = 0; which < 2; which++) {
         U start = db.n;
         make(0, which ? L"LumaPermanentA" : L"LumaRecycleA", 1);
@@ -47,6 +59,9 @@ int main(void) {
         assert(full(start + 6, path) && PathIsDirectoryW(path));
         assert(RemoveDirectoryW(path));
     }
+    assert(full(real + 2, path) && RemoveDirectoryW(path)); // Removes the link only.
+    assert(full(real + 1, path) && DeleteFileW(path));
+    assert(full(real, path) && RemoveDirectoryW(path));
     assert(RemoveDirectoryW(db.root));
     wprintf(L"Fixture: %ls\n", db.root);
     CoUninitialize();

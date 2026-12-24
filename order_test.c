@@ -1,4 +1,4 @@
-// clang -O2 -ffunction-sections order_test.c -o order_test.exe -Xlinker /opt:ref
+// Live scan order. Build and run with ./test.ps1.
 #include <assert.h>
 #define lens_run static unused_launch
 #include "win.c"
