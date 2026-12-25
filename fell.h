@@ -487,13 +487,13 @@ static DWORD WINAPI runFell(void *unused) {
         PostMessageW(app, FELL_STEP, 1, 0);
     return 0;
 }
-static U idOfPath(const WCHAR *path) { // In the index. ALL when the scan did not cover it.
-    size_t n = wcslen(db.root);
+static U idBelow(const WCHAR *path, const WCHAR *root) {
+    size_t n = wcslen(root);
     WCHAR part[300], name[1024];
     U id = 0;
-    while (n && db.root[n - 1] == '\\')
+    while (n && root[n - 1] == '\\')
         n--;
-    if (!db.n || _wcsnicmp(path, db.root, n) || (path[n] && path[n] != '\\'))
+    if (!db.n || _wcsnicmp(path, root, n) || (path[n] && path[n] != '\\'))
         return ALL;
     for (path += n; (path = cutPart(path, part, len(part))), *part;) {
         U hit = 0;
@@ -505,6 +505,16 @@ static U idOfPath(const WCHAR *path) { // In the index. ALL when the scan did no
         id = hit;
     }
     return id ? id : ALL;
+}
+static U idOfPath(const WCHAR *path) { // In the index. ALL when the scan did not cover it.
+    U id = idBelow(path, db.root);
+    if (id == ALL && db.n) { // The scan may have gone through a short name or a link.
+        WCHAR *real = realPath(db.root);
+        if (real && _wcsicmp(real, db.root))
+            id = idBelow(path, real);
+        free(real);
+    }
+    return id;
 }
 // What comes back when these go. Files with a name elsewhere, such as in a pnpm store, keep their space.
 static Q spaceOf(const Cut *cut, U n, int slims, Q *stays) {

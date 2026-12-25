@@ -375,7 +375,7 @@ static void programName(DWORD pid, WCHAR *out, int cap) {
     if (h)
         CloseHandle(h);
 }
-static WCHAR *finalPath(const WCHAR *path) { // In lower case, without links and short names.
+static WCHAR *realPath(const WCHAR *path) { // Without links and short names, the way Git writes it.
     WCHAR *native = malloc((CAP + 16) * sizeof(WCHAR)), *out = NULL;
     if (native && nativePath(path, native, CAP + 16)) {
         HANDLE h = CreateFileW(native, FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -386,6 +386,10 @@ static WCHAR *finalPath(const WCHAR *path) { // In lower case, without links and
             CloseHandle(h);
     }
     free(native);
+    return out;
+}
+static WCHAR *finalPath(const WCHAR *path) { // The same in lower case, to compare.
+    WCHAR *out = realPath(path);
     if (out)
         CharLowerW(out);
     return out;
@@ -1301,6 +1305,13 @@ static DWORD WINAPI search_(void *unused) {
     if (!grove.noGit && (grove.repo = calloc(grove.seeds + 1ull, sizeof(Repo)))) {
         for (U i = 0; i < grove.seeds && !grove.stop_; i++) {
             WCHAR *folder = sharedFolder(grove.seed[i], &grove.orphans);
+            // A scan through a short name or a link finds the same repository under two spellings. It must count once.
+            WCHAR *real = folder ? realPath(folder) : NULL;
+            if (real && real[1] == ':') {
+                free(folder);
+                folder = real;
+            } else
+                free(real);
             if (folder)
                 grove.repo[grove.repos++].folder = folder;
         }

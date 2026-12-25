@@ -779,8 +779,44 @@ static void checkPeek(void) {
     freePeek(p);
     puts("OK preview of commits: files, renames, diffs, conflicts, and which ones exist nowhere else");
 }
+// The same folder, scanned through a link and through its short name. Git answers with the real names.
+static void checkSpelling(void) {
+    U trees = 0, repos = 0;
+    WCHAR way[900], root[900];
+    wcscpy(root, inBed(L""));
+    swprintf(way, len(way), L"%ls\\way", bed);
+    WCHAR make_[2000];
+    swprintf(make_, len(make_), L"cmd /c mklink /J \"%ls\" \"%ls\" >nul", way, bed);
+    MUST(!_wsystem(make_));
+    wcscat(way, L"\\tree"); // The link lies above, for Luma does not scan a folder that is one itself.
+    for (int pass = 0; pass < 3; pass++) {
+        clearIndex();
+        reset(&db);
+        InterlockedExchange(&stop, 0);
+        if (pass == 2 && (!GetShortPathNameW(root, way, len(way)) || !_wcsicmp(way, root))) {
+            puts("(this drive has no short names)");
+            break;
+        }
+        wcscpy(db.root, pass ? way : root);
+        scan(&db);
+        db.key = identify(db.root);
+        forgetTree();
+        MUST(!db.stopped && !db.errors && indexSpans(&db));
+        lookAll();
+        if (!pass)
+            trees = grove.n, repos = grove.repos;
+        MUST(trees && repos && grove.n == trees && grove.repos == repos);
+        MUST(idOfPath(inBed(L"loose\\a.txt")) != ALL && idOfPath(inBed(L"loose\\none")) == ALL);
+    }
+    swprintf(way, len(way), L"%ls\\way", bed);
+    MUST(RemoveDirectoryW(way));
+    scanBed();
+    puts("OK a scan through a link or a short name finds everything once");
+}
 static int treesTest(const WCHAR *folder, const WCHAR *part) { // part: 1, 2, 3 or nothing for all. They can run side by side.
     DWORD n = GetFullPathNameW(folder, len(bed), bed, NULL);
+    if (n && n < len(bed)) // The temp folder can have a short name, and Git never answers with one.
+        n = GetLongPathNameW(bed, bed, len(bed));
     if (!n || n > 300 || !PathIsDirectoryW(bed) || !PathIsDirectoryEmptyW(bed)) {
         puts("Give an existing, empty folder.");
         return 71;
@@ -810,6 +846,7 @@ static int treesTest(const WCHAR *folder, const WCHAR *part) { // part: 1, 2, 3 
             putFile(L"outside\\deep\\too.txt", 100);
             sprout(L"main", NULL, L"loose");
         }
+        checkSpelling();
         checkSlim();
         checkOdds();
         checkHostile();
@@ -821,6 +858,8 @@ static int treesTest(const WCHAR *folder, const WCHAR *part) { // part: 1, 2, 3 
 // The page in a real, hidden window. Everything lies in the folder given.
 static void pageTestStart(const WCHAR *folder) {
     DWORD n = GetFullPathNameW(folder, len(bed), bed, NULL);
+    if (n && n < len(bed)) // The temp folder can have a short name, and Git never answers with one.
+        n = GetLongPathNameW(bed, bed, len(bed));
     MUST(n && n < 300 && PathIsDirectoryW(bed) && PathIsDirectoryEmptyW(bed));
     if (!findGit()) {
         puts("SKIPPED: Git is not installed.");
