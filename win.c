@@ -12,6 +12,7 @@
 // offer.h    updates on screen
 // clean.h    what may go       tidy.h   Cleanup view       sweep.h checks and recycles
 // git.h      runs Git safely   grove.h  finds worktrees    fell.h  removes, slims, tidies
+// said.h     folders the user said can be made again
 // peek.h     changes and diffs glade.h  Worktrees view     axe.h   asks and reports
 // shell.h  layout and painting access.h screen readers     control.h  input and commands
 #define UNICODE
@@ -126,6 +127,7 @@ static void runItem(int i);
 #include "release.h"
 #include "update.h"
 #include "git.h"
+#include "said.h"
 #include "grove.h"
 #include "fell.h"
 #include "peek.h"

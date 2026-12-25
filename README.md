@@ -1,4 +1,4 @@
-# Luma for Windows x64 - 0.10.0
+# Luma for Windows x64 - 0.11.0
 
 See what fills a disk, find files at once, see what changed, and clean up what can be made again and Git worktrees that are no longer needed. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
 
@@ -86,11 +86,13 @@ Each row has the size, the branch, the date of the last commit, and how much of 
 
 **Preview.** Select a worktree to see its changed, staged, new, deleted, renamed and conflicted files, the ignored files that matter, and the commits that are on no remote. Choose a file to see its differences, or a commit to see the files it touched. For `.env` and key files Luma shows only that they exist, their size and their date, never what is in them.
 
-**Remove** uses `git worktree remove` and keeps the branch. Nothing is ticked when the view opens; Select safe ticks the Safe group and nothing else. Just before each removal Luma checks that worktree again and skips it, with the reason, if anything changed. Removed worktrees do not go to the Recycle Bin.
+**Remove** uses `git worktree remove` and keeps the branch. Nothing is ticked when the view opens. Select... ticks all safe worktrees, all under Check first, or all that can be slimmed, and the headings of Safe and Check first have a tick of their own. Hold Shift to tick everything from the last row you chose to the one you click, or use Shift with the arrow keys. Ticking alone removes nothing. Just before each removal Luma checks that worktree again and skips it, with the reason, if anything changed. Removed worktrees do not go to the Recycle Bin.
 
 **Force delete** is for worktrees with changes. It is a separate button and a separate question, which says for each worktree how many files are lost and which commits exist nowhere else. Commits on a branch stay with the branch. Commits of a detached worktree that no branch, tag or remote holds are lost, and the question says so. The button works only after you tick that you agree. A worktree that is locked or in use has a choice of its own. If anything changed since you looked, Luma stops and shows it again. It never closes a program.
 
-**Slim** keeps the worktree and moves only its dependencies and build output to the Recycle Bin, by the rules of Cleanup. A folder that holds a file Git tracks stays. **Tidy** drops entries whose folder is gone, after showing them.
+**Slim** keeps the worktree and moves only its dependencies and build output to the Recycle Bin, by the rules of Cleanup. A folder that holds a file Git tracks stays. Tick several worktrees and press Slim below the list to do them in one go: one question lists every folder that goes and every ticked worktree that is left alone, with the reason. Worktrees in the In use group are left alone. Each folder is checked again right before it goes, and the report names what was skipped and why. **Tidy** drops entries whose folder is gone, after showing them.
+
+**Folders that can be made again.** Some tools keep a cache in an ignored folder that Luma does not know, so its files count as something to check. Select such a file or folder in the preview and choose Can be made again. The rule then holds for that folder in every worktree of the same repository, also later ones: its files no longer need a check, Slim may move the folder, and Remove deletes it with the worktree. Passwords, keys, databases and documents in it still need a check, and Slim then leaves the whole folder. A folder reached through a link is never covered. Luma marks nothing by itself. Rules, above the list, shows all rules and removes the one you choose. They are kept in `folders.txt` with Luma's settings, not in the repository.
 
 Repositories are treated as untrusted: Luma switches off their hooks, file monitors, filters, external diff programs and pagers, and does not change your Git settings. When a repository names a filter that Luma cannot switch off, Git does not look into that worktree and Luma does not remove it. Links inside a worktree are removed as links; what they point to stays.
 
@@ -131,6 +133,7 @@ Ctrl+K opens the command palette. It runs every view, filter and tool by name, e
 | Tab, Shift+Tab, arrows | Reach and use every control, including the map |
 | Shift or Ctrl with arrows or clicks, Ctrl+A | Select several items |
 | Ctrl+E, Ctrl+C, Alt+Enter | Show in Explorer, copy paths, properties |
+| Shift with arrows, Space or clicks in Worktrees | Tick every worktree from the last one to this one |
 | Menu key or Shift+F10 | Actions for the selection |
 | F5 | Refresh. The current results stay usable meanwhile |
 | Esc | Close a menu, clear the search, or stop a scan. A first scan keeps what was read, a refresh keeps the earlier results |

@@ -22,7 +22,10 @@ static struct {
     U items, itemAt;            // itemAt: ALL when no file is chosen.
     Peek *commits, *file;
     U wantCommits, wantFile;
-    U ticks, removes, forces;   // Ticked, and how many of them each button takes.
+    U ticks, removes, forces, slims; // Ticked, and how many of them each button takes.
+    U anchor, reach;            // For Shift: the tree it counts from plus one, and the row it last went to plus one.
+    int anchorOff;              // That one was cleared, so Shift clears too.
+    U back;                     // Chosen before its project was looked at again, plus one.
     Q tickSize;
 } glade = {.itemAt = ALL};
 static const struct {
@@ -70,7 +73,7 @@ static int byWeight(const void *a, const void *b) {
     return g ? g : x->disk != y->disk ? (x->disk < y->disk ? 1 : -1) : _wcsicmp(x->path, y->path);
 }
 static void tallyTrees(void) {
-    glade.ticks = glade.removes = glade.forces = 0;
+    glade.ticks = glade.removes = glade.forces = glade.slims = 0;
     glade.tickSize = 0;
     for (U i = 0; i < grove.n; i++) {
         const Tree *t = grove.tree + i;
@@ -78,6 +81,7 @@ static void tallyTrees(void) {
             continue;
         glade.ticks++;
         glade.tickSize += t->disk;
+        glade.slims += t->parts != 0;
         if (wayOf(t) == WAY_REMOVE)
             glade.removes++;
         else
@@ -91,6 +95,7 @@ static void listGlade(void) {
     glade.row = NULL;
     glade.rows = 0;
     glade.tall = 0;
+    glade.reach = 0;
     if (!rows || !sorted) {
         free(rows);
         free(sorted);
@@ -163,7 +168,7 @@ static void listPane(void) {
         for (U i = 0; i < t->changes; i++)
             if (t->change[i].kind == kind) {
                 if (!n++)
-                    addPane(PA_HEAD, kind, 0, 32);
+                    addPane(PA_HEAD, kind, 0, kind == C_IGNORED ? 40 : 32);
                 addPane(PA_FILE, i, 0, 26);
             }
     }
@@ -280,6 +285,8 @@ static void pickGlade(U row) {
     glade.at = row;
     showGladeRow();
     announce(KEY(K_TREE, row));
+    if (!glade.row[row].head)
+        glade.anchor = glade.row[row].tree + 1, glade.anchorOff = glade.reach = 0;
     U was = glade.sel;
     glade.sel = glade.row[row].head ? 0 : glade.row[row].tree + 1;
     if (was != glade.sel)
@@ -320,15 +327,28 @@ static void sayTrees(const WCHAR *first) {
         swprintf(s, len(s), L"%ls. Nothing is ticked", first);
     say(s);
 }
-static int safeIn(const Tree *t, U g) { // Is it one that the tick of this group takes? ALL: of every group.
-    return t->ready && !t->dropped && groupOfTree(t) == T_SAFE && wayOf(t) == WAY_REMOVE && (g == ALL || groupKey(t) == g);
+enum { TAKE_SAFE, TAKE_LOOK, TAKE_SLIM };
+static int slimmable(const Tree *t);
+static int takes(int what, const Tree *t, U g) { // Is it one that this choice ticks? g: in this group only, or ALL.
+    if (!t->ready || t->dropped || (g != ALL && groupKey(t) != g))
+        return 0;
+    return what == TAKE_SAFE ? groupOfTree(t) == T_SAFE && wayOf(t) == WAY_REMOVE : wayOf(t) != WAY_NEVER && (what == TAKE_LOOK ? groupOfTree(t) == T_LOOK : slimmable(t));
 }
-static void tickSafeTrees(int on_, U g) { // Safe ones only, whatever the search shows. Never one that needs force.
+// The tick of a project means its safe ones. That of Check first says what it takes, so it may take them.
+static int headTakes(U g) { return !treesByProject && g == T_LOOK ? TAKE_LOOK : TAKE_SAFE; }
+static U takable(int what) {
+    U n = 0;
+    for (U i = 0; i < grove.n; i++)
+        n += takes(what, grove.tree + i, ALL) && treeFits(grove.tree + i);
+    return n;
+}
+static void tickMany(int what, int on_, U g) { // Ticks only what the search shows.
     for (U i = 0; i < grove.n; i++) {
         Tree *t = grove.tree + i;
-        if (safeIn(t, g) && (!on_ || treeFits(t)))
+        if (takes(what, t, g) && (!on_ || treeFits(t)))
             t->ticked = (BYTE)on_;
     }
+    glade.anchor = glade.reach = 0;
     tallyTrees();
 }
 static void tickTree(U row) {
@@ -338,24 +358,72 @@ static void tickTree(U row) {
     Tree *t = r->head ? NULL : grove.tree + r->tree;
     int on_;
     if (r->head) {
-        U safe = 0;
+        U can = 0;
+        int what = headTakes(r->group);
         on_ = 0;
         for (U i = 0; i < grove.n; i++)
-            if (safeIn(grove.tree + i, r->group) && treeFits(grove.tree + i))
-                safe++, on_ |= !grove.tree[i].ticked;
-        if (!safe) {
+            if (takes(what, grove.tree + i, r->group) && treeFits(grove.tree + i))
+                can++, on_ |= !grove.tree[i].ticked;
+        if (!can) {
             if (treesByProject)
                 say(L"This project has no safe worktree. Tick the others one by one.");
             return;
         }
-        tickSafeTrees(on_, r->group);
+        tickMany(what, on_, r->group);
     } else if (wayOf(t) == WAY_NEVER) {
         say(groupOfTree(t) == T_GONE ? L"Only Git's record is left. Tidy up drops it." : L"Luma cannot remove this one. Its reasons are on the right.");
         return;
-    } else
+    } else {
         on_ = t->ticked ^= 1;
+        glade.anchor = r->tree + 1, glade.anchorOff = !on_, glade.reach = 0;
+    }
     tallyTrees();
     sayTrees(on_ ? L"Ticked" : L"No longer ticked");
+}
+// With Shift: all rows from the last one chosen or ticked to this one get what that one got. Folded rows are not touched.
+static void tickRange(U row) {
+    if (row >= glade.rows || fellHolds())
+        return;
+    U from = ALL, anchor = glade.anchor, reach = glade.reach;
+    for (U i = 0; i < glade.rows && anchor; i++)
+        if (!glade.row[i].head && glade.row[i].tree + 1 == anchor)
+            from = i;
+    if (from == ALL) {
+        from = row, reach = 0;
+        glade.anchorOff = 0;
+        anchor = glade.row[row].head ? 0 : glade.row[row].tree + 1;
+    }
+    int on_ = !glade.anchorOff;
+    U lo = min(from, row), hi = max(from, row);
+    for (U i = 0; i < glade.rows; i++) {
+        Tree *t = glade.row[i].head ? NULL : grove.tree + glade.row[i].tree;
+        if (!t || wayOf(t) == WAY_NEVER)
+            continue;
+        if (i >= lo && i <= hi)
+            t->ticked = (BYTE)on_;
+        else if (on_ && reach && i >= min(from, reach - 1) && i <= max(from, reach - 1))
+            t->ticked = 0; // The range became shorter.
+    }
+    pickGlade(row);
+    glade.anchor = anchor, glade.reach = row + 1, glade.anchorOff = !on_;
+    tallyTrees();
+    sayTrees(on_ ? L"Ticked" : L"No longer ticked");
+}
+static void chooseMenu(void) {
+    static const WCHAR *names[] = {L"All safe ones", L"All under Check first", L"All that can be slimmed"};
+    static const int cmds[] = {CMD_TREES_SAFE, CMD_TREES_LOOKS, CMD_TREES_LEAN};
+    WCHAR s[80];
+    if (view != V_TREES || fellHolds())
+        return;
+    const Zone *z = findZone(KEY(K_CMD, CMD_TREES_CHOOSE));
+    openPopup(P_MENU, z ? z->box : (Box){glade.body.l + F(20), glade.body.t, glade.body.l + F(20), glade.body.t});
+    addHead(L"Tick, besides what is ticked now:");
+    for (int i = 0; i < len(names); i++) {
+        U n = takable(i);
+        swprintf(s, len(s), L"%ls (%u)", names[i], n);
+        addItem(cmds[i], 0, i == TAKE_SLIM ? L"\xe74c" : treeGroups[i == TAKE_SAFE ? T_SAFE : T_LOOK].icon, s, NULL)->off = !n;
+    }
+    pop.cur = 1;
 }
 // Keeping up --------------------------------------------------------------------------------------------------
 static void loseGlade(void) { // Another location, or a new look.
@@ -389,6 +457,16 @@ static void groveStep(int ended) {
     if (ended && grove.phase == GROVE_DONE) {
         WCHAR s[160];
         swprintf(s, len(s), grove.stop_ ? L"Stopped after %u of %u worktrees" : grove.n == 1 ? L"Found 1 worktree" : L"Found %u worktrees", grove.stop_ ? (U)grove.done : grove.n, grove.n);
+        if (glade.back) {
+            wcscpy(s, L"This project was checked again");
+            glade.sel = glade.back;
+            glade.back = 0;
+            if (chosenTree())
+                *groupFold(groupKey(chosenTree())) = 0;
+            listGlade();
+            showGladeRow();
+            showTree();
+        }
         if (view == V_TREES && !grove.noGit)
             say(s);
         if (!glade.sel && glade.rows > 1 && view == V_TREES && !glade.row[glade.at].head)
@@ -428,6 +506,122 @@ static void exploreTree(void) {
         say(L"This folder is not there.");
     if (id)
         ILFree(id);
+}
+// Folders that can be made again ------------------------------------------------------------------------------
+static struct {
+    WCHAR *repo;
+    char path[1100];
+} mark_;
+static int setMark(const WCHAR *repo, const char *path) {
+    WCHAR *own = _wcsdup(repo);
+    if (!own || strlen(path) >= sizeof mark_.path) {
+        free(own);
+        return 0;
+    }
+    free(mark_.repo);
+    mark_.repo = own;
+    strcpy(mark_.path, path);
+    return 1;
+}
+// The ignored line that is open, or the first folder full of unknown files. Then its folders, the inner one first.
+static const Edit *markable(const Tree *t) {
+    const PaneRow *r = glade.itemAt != ALL && glade.itemAt < glade.items ? glade.item + glade.itemAt : NULL;
+    if (r && r->kind == PA_FILE && t->change[r->a].kind == C_IGNORED && (t->change[r->a].files || wcschr(treeText(t, t->change[r->a].path), '\\')))
+        return t->change + r->a;
+    const Edit *best = NULL;
+    for (U i = 0; i < t->changes; i++)
+        if (t->change[i].kind == C_IGNORED && t->change[i].state == I_UNKNOWN && t->change[i].files && (!best || t->change[i].files > best->files))
+            best = t->change + i;
+    return best;
+}
+static int markLevel(const Tree *t, const Edit *e, U level, WCHAR *out, int cap) { // 0: the inner folder.
+    lstrcpynW(out, treeText(t, e->path), cap);
+    if (!e->files)
+        level++;
+    for (; level; level--) {
+        WCHAR *cut = wcsrchr(out, '\\');
+        if (!cut)
+            return 0;
+        *cut = 0;
+    }
+    return *out != 0;
+}
+static void markMenu(const POINT *p) {
+    const Tree *t = chosenTree();
+    const Edit *e = t && grove.phase == GROVE_DONE ? markable(t) : NULL;
+    WCHAR way[1100], label[260];
+    if (!e || !markLevel(t, e, 0, way, len(way)))
+        return;
+    const Zone *z = findZone(KEY(K_CMD, CMD_SAID_MENU));
+    openPopup(P_MENU, p ? (Box){(float)p->x, (float)p->y, (float)p->x, (float)p->y} : z ? z->box : glade.itemBody);
+    swprintf(label, len(label), L"In every worktree of %.120ls, this can be made again:", t->repo->name);
+    addHead(label);
+    for (U i = 0; i < 6 && markLevel(t, e, i, way, len(way)); i++)
+        addItem(CMD_SAID_ASK, i, L"\xe8b7", way, NULL);
+    pop.cur = 1;
+}
+static void askMark(U level) {
+    const Tree *t = chosenTree();
+    const Edit *e = t ? markable(t) : NULL;
+    WCHAR way[1100];
+    char utf[1100];
+    if (!e || !markLevel(t, e, level, way, len(way)))
+        return;
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, way, -1, utf, sizeof utf, NULL, NULL) || !saidPath(utf) || !setMark(t->repo->folder, utf)) {
+        say(L"Luma cannot keep a rule for a folder with this name.");
+        return;
+    }
+    U trees = 0;
+    for (U i = 0; i < grove.n; i++) {
+        const Tree *o = grove.tree + i;
+        int hit = 0;
+        for (U k = 0; k < o->changes && !hit && o->repo == t->repo && o->ready && !o->dropped; k++)
+            hit = o->change[k].kind == C_IGNORED && inFolder(treeText(o, o->change[k].path), way);
+        trees += hit;
+    }
+    openPopup(P_NOTICE, (Box){0});
+    swprintf(pop.title, len(pop.title), L"Can %.90ls be made again?", way);
+    swprintf(pop.body, len(pop.body), L"This holds for all worktrees of %.120ls, also later ones. %u of them %ls such files now.\n\n"
+             L"Ignored files in this folder then no longer count as something to check. That includes scripts and notes. Remove deletes them with the worktree, and Slim moves the folder to the Recycle Bin.\n\n"
+             L"Passwords, keys, databases and documents in it still need a check.", t->repo->name, trees, trees == 1 ? L"has" : L"have");
+    wcscpy(pop.note, L"To see and remove such rules, press Rules above the list.");
+    addItem(CMD_NO, 0, NULL, L"No", NULL);
+    addItem(CMD_SAID_YES, 0, NULL, L"Yes, for this project", NULL);
+    pop.cur = 0;
+    announce(KEY(K_ITEM, 0));
+}
+static void changeMark(int add_) {
+    if (!mark_.repo || grove.phase != GROVE_DONE || groveBusy() || fellHolds() || busy)
+        return;
+    if (!changeSaid(mark_.repo, mark_.path, add_)) {
+        say(vows.bad ? L"Luma cannot read its list of folders, so it leaves it as it is." : vows.n == SAID_MOST ? L"There are 80 rules already. Remove one first." : L"The rule could not be saved. Nothing was changed.");
+        return;
+    }
+    glade.back = glade.sel;
+    glade.sel = 0;
+    showTree(); // Lets go of everything that belongs to the old look.
+    if (!relookRepo(mark_.repo))
+        findTrees();
+    else if (grove.phase == GROVE_DONE)
+        groveStep(1);
+    else
+        listGlade(), say(add_ ? L"Saved. Checking this project again" : L"Rule removed. Checking this project again");
+    redraw();
+}
+static void listMarks(void) {
+    WCHAR label[260];
+    if (view != V_TREES)
+        return;
+    if (!vows.n) {
+        say(vows.bad ? L"Luma cannot read its list of folders." : L"No folder is marked. Choose an ignored folder of a worktree to mark one.");
+        return;
+    }
+    const Zone *z = findZone(KEY(K_CMD, CMD_SAID_LIST));
+    openPopup(P_MENU, z ? z->box : (Box){glade.body.l + F(20), glade.body.t, glade.body.l + F(20), glade.body.t});
+    addHead(L"Folders that can be made again. Choose one to remove its rule");
+    for (U i = 0; i < vows.n; i++)
+        addItem(CMD_SAID_DROP, i, L"\xe74d", saidWhere(i, label, len(label)), NULL)->off = grove.phase != GROVE_DONE;
+    pop.cur = 1;
 }
 static void treeMenu(POINT p) {
     const Tree *t = chosenTree();
@@ -478,8 +672,9 @@ static void drawTreeRow(U i, Box r) {
             n++;
             state[groupOfTree(t)]++;
             sum += t->disk;
-            can += safeIn(t, v->group);
-            had += safeIn(t, v->group) && t->ticked;
+            int fits = takes(headTakes(v->group), t, v->group);
+            can += fits;
+            had += fits && t->ticked;
         }
         bytes(sum, a);
         swprintf(b, 60, L"%u", n);
@@ -494,7 +689,7 @@ static void drawTreeRow(U i, Box r) {
         swprintf(s, len(s), L"%ls, %ls worktrees, %ls, %ls%ls%.300ls", title, b, a, about, project ? L", " : L"", project && project->main ? project->main : L"");
         zone(key, r, keep(s), AS_ROW)->on = on_;
         if (can) {
-            swprintf(s, len(s), project ? L"All safe worktrees of %ls" : L"All safe worktrees", title);
+            swprintf(s, len(s), project ? L"All safe worktrees of %ls" : L"All worktrees under %ls", title);
             drawTick(KEY(K_PICK, i), tick, keep(s), had && had == can ? 1 : had ? 2 : 0, 0, lit);
         } else
             glyph((tick.l + tick.r) / 2, mid, project ? L"\xe8b7" : treeGroups[v->group].icon, type.icon, on(project ? ink.soft : groupInk(v->group), lit));
@@ -558,9 +753,16 @@ static void drawGladeTray(Box b) {
     right -= F(100);
     button(KEY(K_CMD, CMD_TREES_FORCE), (Box){right - F(108), y, right, y + h}, NULL, L"Force delete...", PLAIN, -1, !glade.forces || stop_);
     right -= F(116);
-    if (right - b.l > F(110))
-        button(KEY(K_CMD, CMD_TREES_SAFE), (Box){b.l + F(14), y, b.l + F(110), y + h}, NULL, L"Select safe", GHOST, -1, grove.phase == GROVE_FINDS || fellHolds());
+    button(KEY(K_CMD, CMD_TREES_SLIMS), (Box){right - F(68), y, right, y + h}, NULL, L"Slim...", PLAIN, -1, !glade.slims || stop_);
+    right -= F(76);
+    int fits = right - b.l > F(96), off = grove.phase == GROVE_FINDS || fellHolds(); // Else it stands above, beside Clear.
+    if (fits)
+        button(KEY(K_CMD, CMD_TREES_CHOOSE), (Box){b.l + F(14), y, b.l + F(92), y + h}, NULL, L"Select...", GHOST, -1, off);
     right = b.r - F(14);
+    if (!fits) {
+        button(KEY(K_CMD, CMD_TREES_CHOOSE), (Box){right - F(78), b.t + F(9), right, b.t + F(43)}, NULL, L"Select...", GHOST, -1, off);
+        right -= F(82);
+    }
     if (glade.ticks) {
         button(KEY(K_CMD, CMD_TREES_CLEAR), (Box){right - F(64), b.t + F(9), right, b.t + F(43)}, NULL, L"Clear", GHOST, -1, 0);
         right -= F(72);
@@ -690,6 +892,9 @@ static void drawPaneRow(const Tree *t, U i, Box r) {
         swprintf(s, len(s), L"%ls  (%ls)", names[v->a], countText(n, a));
         text((Box){left, r.t + F(8), right, r.b}, s, type.fineStrong, ink.dim, TEXT_LEFT);
         zone(KEY(K_FACT, 100 + i), r, keep(s), AS_TEXT);
+        Box go = {right - F(168), r.t + F(7), right, r.b - F(3)};
+        if (v->a == C_IGNORED && markable(t) && go.t >= glade.itemBody.t && go.b <= glade.itemBody.b)
+            button(KEY(K_CMD, CMD_SAID_MENU), go, NULL, L"Can be made again...", PLAIN, -1, gladeBlocked() != NULL);
         return;
     }
     if (v->kind == PA_NOTE) {
@@ -925,6 +1130,12 @@ static void drawGladeBar(Box b) { // In place of the filters, which only fit the
         go = (Box){go.l - F(100), go.t, go.l - F(8), go.b};
         button(KEY(K_CMD, CMD_TREES_TIDY), go, NULL, L"Tidy up...", PLAIN, -1, gladeBlocked() != NULL);
     }
+    if (vows.n || vows.bad) {
+        WCHAR s[40];
+        swprintf(s, 40, L"Rules (%u)", vows.n);
+        go = (Box){go.l - F(98), go.t, go.l - F(8), go.b};
+        button(KEY(K_CMD, CMD_SAID_LIST), go, NULL, keep(s), PLAIN, -1, looks);
+    }
     if (grove.phase >= GROVE_LOOKS && grove.n) {
         b.l = chip(KEY(K_CMD, CMD_TREES_GROUP) + (1 << 16), b.l, L"By state", !treesByProject, 0);
         b.l = chip(KEY(K_CMD, CMD_TREES_GROUP) + (2 << 16), b.l, L"By project", treesByProject, 0) + F(4);
@@ -939,20 +1150,21 @@ static void drawGladeBar(Box b) { // In place of the filters, which only fit the
     text((Box){b.l + F(4), b.t, go.l - F(12), b.b}, s, type.body, ink.soft, TEXT_LEFT);
     zone(KEY(K_FACT, 14), (Box){b.l, b.t, go.l - F(12), b.b}, keep(s), AS_TEXT);
 }
-static int gladeKey(int vk) { // Returns 1 when the key was used.
+static int gladeKey(int vk, int shift) { // Returns 1 when the key was used.
     int up_ = vk == VK_UP || vk == VK_PRIOR || vk == VK_HOME, moves = up_ || vk == VK_DOWN || vk == VK_NEXT || vk == VK_END;
     if (focusKey == KEY(K_LIST, 6) && glade.rows) {
         const GladeRow *r = glade.row + min(glade.at, glade.rows - 1);
         int step = max(1, (int)(gladePage() / 66) - 1), to = (int)glade.at;
         if (vk == VK_SPACE)
-            tickTree(glade.at);
+            shift ? tickRange(glade.at) : tickTree(glade.at);
         else if (vk == VK_RETURN && !r->head)
             pickGlade(glade.at), focusKey = glade.itemAt != ALL ? KEY(K_LIST, 7) : focusKey;
         else if ((vk == VK_RETURN && r->head) || (r->head && (vk == VK_LEFT || vk == VK_RIGHT)))
             shutGroup(r->group, vk == VK_RETURN ? !groupShut(r->group) : vk == VK_LEFT);
         else if (moves) {
             to += vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -step : vk == VK_NEXT ? step : 0;
-            pickGlade(vk == VK_HOME ? 0 : vk == VK_END ? glade.rows - 1 : (U)max(0, min(to, (int)glade.rows - 1)));
+            U next = vk == VK_HOME ? 0 : vk == VK_END ? glade.rows - 1 : (U)max(0, min(to, (int)glade.rows - 1));
+            shift ? tickRange(next) : pickGlade(next);
         } else
             return 0;
         return 1;

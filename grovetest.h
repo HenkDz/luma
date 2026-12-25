@@ -58,13 +58,31 @@ static int gitDo_(const WCHAR *where, const WCHAR *const *arg, int n) {
     quoteTo(line_, where);
     for (int i = 0; i < n; i++)
         quoteTo(line_, arg[i]);
-    STARTUPINFOW s = {.cb = sizeof s};
+    // What Git says goes to a file outside the test folder, and is printed when it fails. Some tests want it to.
+    WCHAR dir[MAX_PATH], said[MAX_PATH];
+    MUST(GetTempPathW(len(dir), dir) && GetTempFileNameW(dir, L"lum", 0, said));
+    SECURITY_ATTRIBUTES share = {sizeof share, NULL, TRUE};
+    HANDLE out = CreateFileW(said, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &share, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    MUST(out != INVALID_HANDLE_VALUE);
+    STARTUPINFOW s = {.cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = out, .hStdError = out};
     PROCESS_INFORMATION p;
     DWORD code = 1;
-    if (!CreateProcessW(gitPath, line_, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &s, &p))
+    if (!CreateProcessW(gitPath, line_, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &s, &p)) {
+        printf("Git did not start: %lu\n", GetLastError());
+        CloseHandle(out);
         return 0;
+    }
     WaitForSingleObject(p.hProcess, 60000);
     GetExitCodeProcess(p.hProcess, &code);
+    if (code) {
+        char text_[1500];
+        DWORD got = 0;
+        SetFilePointer(out, 0, NULL, FILE_BEGIN);
+        ReadFile(out, text_, sizeof text_ - 1, &got, NULL);
+        text_[got] = 0;
+        printf("git %ls ended with %lu: %s\n", n ? arg[0] : L"", code, text_);
+    }
+    CloseHandle(out);
     CloseHandle(p.hThread);
     CloseHandle(p.hProcess);
     return !code;
@@ -441,6 +459,154 @@ static void checkSlim(void) {
     MUST(!there(L"slim\\node_modules") && there(L"slim\\dist\\kept.js") && there(L"slim\\src\\work.txt") && there(L"outside\\keep.txt") && there(L"outside\\deep\\too.txt"));
     endFell();
     puts("OK slim: only what a tool makes again, never a folder with a tracked file, junctions are safe");
+}
+static void fillCache(const WCHAR *tree_) { // What a tool such as PHPStan leaves behind.
+    WCHAR tail[200];
+    for (int i = 0; i < 30; i++) {
+        swprintf(tail, len(tail), L"%ls\\scratch\\cache\\a%d\\c%d.php", tree_, i / 2, i);
+        writeText(tail, "<?php return 1;");
+    }
+}
+static void lookRepo(void) {
+    MUST(relookRepo(grove.repo[0].folder) && WaitForSingleObject(grove.thread, 60000) == WAIT_OBJECT_0 && grove.phase == GROVE_DONE);
+    for (U i = 0; i < grove.n; i++)
+        MUST(grove.tree[i].ready);
+}
+static int hasPart(const Tree *t, const WCHAR *path, int rule) {
+    for (U i = 0; i < t->parts; i++)
+        if (!_wcsicmp(treeText(t, t->part[i].path), path))
+            return t->part[i].rule == rule;
+    return 0;
+}
+static int cutOf(const WCHAR *tree_, const WCHAR *part) { // Its place in the question. -1: it is not there. part: NULL for the whole one.
+    for (U i = 0; i < fell.n; i++) {
+        const Cut *c = fell.cut + i;
+        if (c->of == treeAt(tree_) && (part ? c->part != ALL && !wcscmp(PathFindFileNameW(c->name), part) : c->part == ALL))
+            return (int)i;
+    }
+    return -1;
+}
+static const WCHAR *marksFile(void) {
+    static WCHAR s[700];
+    MUST(homeOf(s, len(s), L"\\folders.txt"));
+    return s;
+}
+static void checkMarks(void) { // Folders that the user marks, and Slim for many worktrees at once.
+    static const WCHAR *all[] = {L"m clean", L"m mixed", L"m link", L"m far", L"m dep", L"m locked", L"m swap", L"m open", L"m none", L"m deep"};
+    U aged = groveAge;
+    for (int i = 0; i < len(all); i++)
+        sprout(L"main", NULL, all[i]);
+    fillCache(L"m clean");
+    writeText(L"m clean\\scratch\\cache\\node_modules\\x\\index.js", "x");
+    writeText(L"m clean\\scratch\\cache\\package.json", "{}");
+    junction(L"m clean\\scratch\\cache\\way", L"outside");
+    fillCache(L"m mixed");
+    writeText(L"m mixed\\scratch\\cache\\.env", "TOKEN=hunter2\n");
+    writeText(L"m mixed\\scratch\\cache\\deep\\server.key", "key");
+    writeText(L"m mixed\\scratch\\cache\\app.sqlite", "x");
+    writeText(L"m mixed\\scratch\\cache\\report.docx", "x");
+    writeText(L"m mixed\\scratch\\layout\\run.mjs", "mine");
+    putFolder(L"m link\\scratch");
+    junction(L"m link\\scratch\\cache", L"outside"); // The marked folder is a link here,
+    junction(L"m far\\scratch", L"outside");          // and here it would lie behind one.
+    junction(L"m dep\\node_modules", L"outside");
+    writeText(L"m dep\\dist\\app.js", "x");
+    writeText(L"m locked\\node_modules\\a\\index.js", "x");
+    MUST(DO(L"main", L"worktree", L"lock", inBed(L"m locked")));
+    writeText(L"m swap\\node_modules\\a\\index.js", "x");
+    writeText(L"m open\\node_modules\\a\\index.js", "x");
+    writeText(L"m deep\\node_modules\\a\\index.js", "x");
+    writeText(L"m deep\\a.txt", "my work\n");
+    writeText(L"m deep\\.env", "TOKEN=hunter2\n");
+    junction(L"m deep\\node_modules\\way", L"outside");
+    Digest kept = digestOf(L"outside");
+    scanBed();
+    groveAge = 3 * 1440;
+    lookAll();
+    Tree *t = judgedAs(L"m clean", T_LOOK, WAY_FORCE, F_IGNORED);
+    MUST(changeOf_(t, C_IGNORED, L"scratch\\cache") && !hasPart(t, L"scratch\\cache", R_SAID));
+    t = judgedAs(L"m mixed", T_LOOK, WAY_FORCE, F_IGNORED); // Which folder is full of them, and the one script by its name.
+    const Edit *e = (const Edit *)changeOf_(t, C_IGNORED, L"scratch\\cache");
+    MUST(e && e->files == 31 && t->ignored == 35 && changeOf_(t, C_IGNORED, L"scratch\\layout\\run.mjs") && changeOf_(t, C_IGNORED, L"scratch\\cache\\.env"));
+
+    // What is no plain folder of a worktree makes no rule, and leaves no file.
+    const WCHAR *repo = grove.repo[0].folder;
+    static const char *no[] = {"", "..\\x", "a\\..\\b", "C:\\x", "\\x", "x\\", ".git", "a\\.git\\b", "a|b", "a/b", "a*", "."};
+    for (int i = 0; i < len(no); i++)
+        MUST(!changeSaid(repo, no[i], 1));
+    MUST(!PathFileExistsW(marksFile()));
+    MUST(changeSaid(repo, "Scratch\\Cache", 1) && changeSaid(repo, "scratch\\cache", 1) && vows.n == 1);
+    MUST(saidAgain(repo, "scratch\\cache\\a", 15) && !saidAgain(repo, "scratch\\cached", 14) && !saidAgain(repo, "scratch", 7) && !saidAgain(L"C:\\other\\.git", "scratch\\cache", 13));
+    lookRepo();
+    t = judgedAs(L"m clean", T_SAFE, WAY_REMOVE, 0);
+    MUST(t->parts == 1 && hasPart(t, L"scratch\\cache", R_SAID)); // Its node_modules is inside and not listed twice.
+    t = judgedAs(L"m mixed", T_LOOK, WAY_FORCE, F_IGNORED);
+    MUST(t->ignored == 5 && !t->parts && changeOf_(t, C_IGNORED, L"scratch\\cache\\.env") && changeOf_(t, C_IGNORED, L"scratch\\cache\\deep\\server.key"));
+    MUST(changeOf_(t, C_IGNORED, L"scratch\\cache\\app.sqlite") && changeOf_(t, C_IGNORED, L"scratch\\cache\\report.docx") && changeOf_(t, C_IGNORED, L"scratch\\layout\\run.mjs"));
+    MUST(!treeAt(L"m link")->parts && !treeAt(L"m far")->parts && treeAt(L"m dep")->parts == 1 && hasPart(treeAt(L"m dep"), L"dist", R_WEB));
+
+    // One question for all of them.
+    askFor(AX_SLIM, all, len(all));
+    MUST(fell.many && slimCount(X_WAITS, 1) == 5 && slimCount(X_SKIPPED, 1) == 5 && mayGo());
+    MUST(cutOf(L"m clean", L"cache") >= 0 && cutOf(L"m dep", L"dist") >= 0 && cutOf(L"m dep", L"node_modules") < 0 && cutOf(L"m deep", L"node_modules") >= 0);
+    cutEnded(cutOf(L"m locked", NULL), X_SKIPPED, L"Locked");
+    cutEnded(cutOf(L"m mixed", NULL), X_SKIPPED, L"can be made again");
+    cutEnded(cutOf(L"m link", NULL), X_SKIPPED, L"can be made again");
+    // After the question a link takes the place of one folder, and a program opens a file in another.
+    MUST(MoveFileW(inBed(L"m swap\\node_modules"), inBed(L"m swap\\mine")));
+    junction(L"m swap\\node_modules", L"outside");
+    HANDLE open_ = CreateFileW(inBed(L"m open\\node_modules\\a\\index.js"), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    MUST(open_ != INVALID_HANDLE_VALUE);
+    runFell(NULL);
+    CloseHandle(open_);
+    cutEnded(cutOf(L"m clean", L"cache"), X_DONE, L"");
+    cutEnded(cutOf(L"m dep", L"dist"), X_DONE, L"");
+    cutEnded(cutOf(L"m deep", L"node_modules"), X_DONE, L"");
+    cutEnded(cutOf(L"m swap", L"node_modules"), X_SKIPPED, L"");
+    cutEnded(cutOf(L"m open", L"node_modules"), X_SKIPPED, L"In use");
+    cutEnded(cutOf(L"m locked", NULL), X_SKIPPED, L"Locked");
+    endFell();
+    MUST(!there(L"m clean\\scratch\\cache") && !there(L"m dep\\dist") && !there(L"m deep\\node_modules"));
+    MUST(there(L"m dep\\node_modules") && there(L"m swap\\node_modules") && there(L"m swap\\mine\\a\\index.js") && there(L"m open\\node_modules\\a\\index.js") && there(L"m locked\\node_modules\\a\\index.js"));
+    MUST(there(L"m mixed\\scratch\\cache\\.env") && there(L"m mixed\\scratch\\cache\\a1\\c2.php") && there(L"m deep\\.env") && there(L"m link\\scratch\\cache") && there(L"m far\\scratch"));
+    Digest now_ = digestOf(L"outside");
+    MUST(now_.sum == kept.sum && now_.count == kept.count); // Nothing behind a link has changed.
+
+    // Used lately: together with others it stays, and one alone is the user's own choice.
+    writeText(L"m clean\\node_modules\\a\\index.js", "x");
+    groveAge = 0;
+    lookAll();
+    askFor(AX_SLIM, all, 1);
+    MUST(!mayGo() && fell.n == 1);
+    cutEnded(0, X_SKIPPED, L"Used");
+    MUST(!prepareFell(AX_SLIM, treeAt(L"m clean")) && fell.n == 1 && mayGo());
+    endFell();
+    groveAge = 3 * 1440;
+    lookAll();
+
+    // Without the rule everything counts again. A file that makes no sense gives no rules and is not written over.
+    fillCache(L"m clean");
+    MUST(changeSaid(repo = grove.repo[0].folder, "scratch\\cache", 0) && !vows.n);
+    lookRepo();
+    judgedAs(L"m clean", T_LOOK, WAY_FORCE, F_IGNORED);
+    static const char *odd[] = {"", "luma-folders=2\r\n", "luma-folders=1\r\nC:\\x\\.git|a\r\nC:\\x\\.git|..\\b\r\n", "luma-folders=1\r\nnonsense\r\n"};
+    for (int i = 0; i < len(odd); i++) {
+        writeAll(marksFile(), (const BYTE *)odd[i], (DWORD)strlen(odd[i]));
+        readSaid();
+        MUST(vows.bad && !vows.n && !changeSaid(repo, "scratch", 1));
+        char s[200] = {0};
+        FILE *f = _wfopen(marksFile(), L"rb");
+        MUST(f != NULL);
+        fread(s, 1, sizeof s - 1, f);
+        fclose(f);
+        MUST(!strcmp(s, odd[i]));
+    }
+    MUST(DeleteFileW(marksFile()));
+    readSaid();
+    MUST(!vows.bad);
+    MUST(DO(L"main", L"worktree", L"unlock", inBed(L"m locked")));
+    groveAge = aged;
+    puts("OK marks: a marked folder counts no more, private files in it do, links are not followed, many at once");
 }
 // A program that differs from one worktree to the next, or whose name Windows cannot spell. Each time plain Git runs it.
 static void touchOld(const WCHAR *tail) { // The same text with another date, so Git has to compare it through the filter.
@@ -852,6 +1018,7 @@ static int treesTest(const WCHAR *folder, const WCHAR *part) { // part: 1, 2, 3 
         }
         checkSpelling();
         checkSlim();
+        checkMarks();
         checkOdds();
         checkHostile();
     }
@@ -984,6 +1151,72 @@ static U headOf(const WCHAR *tail) { // The row of the group that this worktree 
         i--;
     return i;
 }
+static void pageRanges(void) { // Shift, the tick of Check first, and the menu that selects.
+    static const int what[] = {CMD_TREES_SAFE, CMD_TREES_LOOKS, CMD_TREES_LEAN};
+    U first = rowOfTree(L"safe-00"), last = 0, look = 0, looks = 0;
+    for (U i = 0; i < glade.rows; i++) {
+        const GladeRow *r = glade.row + i;
+        if (r->head)
+            continue;
+        first = groupOfTree(grove.tree + r->tree) == T_SAFE ? min(first, i) : first;
+        last = groupOfTree(grove.tree + r->tree) == T_SAFE ? max(last, i) : last;
+        if (groupOfTree(grove.tree + r->tree) == T_LOOK)
+            look = look ? look : i, looks += wayOf(grove.tree + r->tree) != WAY_NEVER;
+    }
+    MUST(last > first + 5 && look == last + 2 && looks > 1);
+    run(CMD_TREES_CLEAR, 0);
+    SetFocus(app);
+    focusKey = KEY(K_LIST, 6);
+    pickGlade(first + 1);
+    pressKey(VK_DOWN, SHIFT, 0);
+    pressKey(VK_DOWN, SHIFT, 0);
+    MUST(glade.ticks == 3 && glade.at == first + 3 && grove.tree[glade.row[first + 1].tree].ticked);
+    pressKey(VK_UP, SHIFT, 0); // Shorter again, then past its start to the other side.
+    MUST(glade.ticks == 2 && !grove.tree[glade.row[first + 3].tree].ticked);
+    pressKey(VK_UP, SHIFT, 0);
+    pressKey(VK_UP, SHIFT, 0);
+    MUST(glade.ticks == 2 && grove.tree[glade.row[first].tree].ticked && !grove.tree[glade.row[first + 2].tree].ticked);
+    run(CMD_TREES_CLEAR, 0);
+    glade.scroll = 0;
+    drawNow();
+    for (int i = 0; i < 2; i++) { // The tick box, then the row. The first click without Shift, the next with it.
+        Box a = boxOf(KEY(i ? K_TREE : K_PICK, first)), b = boxOf(KEY(i ? K_TREE : K_PICK, first + 2));
+        mouseDown((POINT){(int)(a.l + a.r) / 2, (int)(a.t + a.b) / 2}, 0, 0);
+        mouseUp((POINT){0, 0});
+        mouseDown((POINT){(int)(b.l + b.r) / 2, (int)(b.t + b.b) / 2}, SHIFT, 0);
+        mouseUp((POINT){0, 0});
+        MUST(glade.ticks == 3 && glade.at == first + 2);
+        if (i)
+            break;
+        tickTree(first); // Cleared: Shift now clears as well.
+        tickRange(first + 2);
+        MUST(!glade.ticks);
+    }
+    tickRange(look); // Over a heading, into the next group.
+    MUST(grove.tree[glade.row[look].tree].ticked == (wayOf(grove.tree + glade.row[look].tree) != WAY_NEVER) && glade.ticks >= last - first + 1);
+    pickGlade(first);
+    tickRange(glade.rows - 1);
+    MUST(!treeAt(L"gone")->ticked); // Never one that no button could take.
+    run(CMD_TREES_CLEAR, 0);
+    tickTree(headOf(L"ahead"));
+    MUST(glade.ticks == looks && glade.forces && glade.removes + glade.forces == looks && treeAt(L"ahead")->ticked && !treeAt(L"locked")->ticked);
+    tickTree(headOf(L"ahead"));
+    MUST(!glade.ticks);
+    drawNow();
+    activate(KEY(K_CMD, CMD_TREES_CHOOSE));
+    MUST(pop.kind == P_MENU && pop.count == 4);
+    drawNow();
+    checkZones();
+    cancelPopup();
+    for (int k = 0; k < len(what); k++) {
+        U n = takable(k);
+        run(what[k], 0);
+        MUST(glade.ticks == n && !treeAt(L"locked")->ticked && (k != TAKE_LOOK || n == looks));
+        for (U i = 0; i < grove.n; i++)
+            MUST(!grove.tree[i].ticked || k != TAKE_SLIM || slimmable(grove.tree + i));
+        run(CMD_TREES_CLEAR, 0);
+    }
+}
 static void pageProjects(void) { // The same list by project.
     pickGlade(rowOfTree(L"ahead"));
     run(CMD_TREES_GROUP, 1);
@@ -1041,11 +1274,12 @@ static void pageSmoke(void) {
         drawNow();
         dragBar(SL_TREES, &glade.scroll);
         pageProjects();
+        pageRanges();
         // Select safe takes the safe ones and nothing else.
         run(CMD_TREES_SAFE, 0);
         MUST(glade.ticks == 15 && glade.removes == 15 && !glade.forces && !treeAt(L"dirty")->ticked && !treeAt(L"ahead")->ticked && !treeAt(L"locked")->ticked);
-        for (U i = 0; i < glade.rows; i++) // The tick of a group exists for Safe only.
-            if (glade.row[i].head && glade.row[i].group != T_SAFE)
+        for (U i = 0; i < glade.rows; i++) // The tick of a group exists for Safe and Check first only.
+            if (glade.row[i].head && glade.row[i].group != T_SAFE && glade.row[i].group != T_LOOK)
                 tickTree(i);
         MUST(glade.ticks == 15 && fell.phase == S_NONE);
         tickTree(rowOfTree(L"gone"));
@@ -1132,6 +1366,61 @@ static void pageSmoke(void) {
         cancelPopup();
         return;
     case 4:
+        // The buttons: a folder is marked once for the project, the rule can be seen and removed, and Slim takes what is ticked.
+        fillCache(L"side-new");
+        writeText(L"side-new\\node_modules\\a.js", "x");
+        writeText(L"side-new\\scratch\\cache\\.env", "TOKEN=hunter2\n");
+        findTrees();
+        pageLooks();
+        pickGlade(rowOfTree(L"side-new"));
+        pageLooks();
+        MUST(findZone(KEY(K_CMD, CMD_SAID_MENU)) && !findZone(KEY(K_CMD, CMD_SAID_LIST)) && findZone(KEY(K_CMD, CMD_TREES_SLIMS))->off);
+        pageSizes();
+        activate(KEY(K_CMD, CMD_SAID_MENU));
+        MUST(pop.kind == P_MENU && pop.count == 3 && !wcscmp(pop.item[1].label, L"scratch\\cache") && !wcscmp(pop.item[2].label, L"scratch"));
+        drawNow();
+        checkZones();
+        runItem(1);
+        MUST(pop.kind == P_NOTICE && !pop.cur && wcsstr(pop.title, L"scratch\\cache") && wcsstr(pop.body, L"side") && !vows.n);
+        pageSizes();
+        cancelPopup();
+        MUST(!vows.n);
+        run(CMD_SAID_ASK, 0);
+        runItem(1);
+        MUST(vows.n == 1 && grove.phase != GROVE_NONE);
+        pageLooks();
+        MUST(chosenTree() == treeAt(L"side-new") && chosenTree()->facts & F_IGNORED && changeOf_(chosenTree(), C_IGNORED, L"scratch\\cache\\.env"));
+        MUST(findZone(KEY(K_CMD, CMD_SAID_LIST)) != NULL);
+        pageSizes();
+        tickTree(rowOfTree(L"side-new"));
+        tickTree(rowOfTree(L"locked"));
+        drawNow();
+        MUST(glade.slims == 1 && !findZone(KEY(K_CMD, CMD_TREES_SLIMS))->off);
+        run(CMD_TREES_CLEAR, 0);
+        run(CMD_TREES_LEAN, 0);
+        MUST(glade.ticks == 1 && treeAt(L"side-new")->ticked);
+        tickTree(rowOfTree(L"locked"));
+        activate(KEY(K_CMD, CMD_TREES_SLIMS));
+        MUST(pop.kind == P_FELL && fell.kind == AX_SLIM && fell.n == 2 && !pop.cur && !pop.item[1].off && !needsWord());
+        drawNow();
+        speak(findZone(KEY(K_POPUP, 0)), name, len(name));
+        MUST(wcsstr(name, L"Slim 1 worktree?") && wcsstr(name, L"1 ticked one is left alone"));
+        pageSizes();
+        pageRuns();
+        speak(findZone(KEY(K_POPUP, 0)), name, len(name));
+        MUST(wcsstr(name, L"Slimmed 1 worktree") && wcsstr(name, L"1 skipped"));
+        MUST(!there(L"side-new\\node_modules") && there(L"side-new\\new.txt") && there(L"side-new\\scratch\\cache\\.env") && there(L"locked\\a.txt"));
+        MUST(!glade.ticks);
+        cancelPopup();
+        run(CMD_TREES_CLEAR, 0);
+        drawNow();
+        activate(KEY(K_CMD, CMD_SAID_LIST));
+        MUST(pop.kind == P_MENU && pop.count == 2 && !wcscmp(pop.item[1].label, L"side:  scratch\\cache"));
+        runItem(1);
+        MUST(!vows.n);
+        pageLooks();
+        drawNow();
+        MUST(!findZone(KEY(K_CMD, CMD_SAID_LIST)) && changeOf_(treeAt(L"side-new"), C_IGNORED, L"scratch\\cache"));
         // One that the scan never saw, as on another drive, counts in what came back.
         sprout(L"main", L"late", L"late");
         putFolder(L"late\\node_modules");
@@ -1153,7 +1442,7 @@ static void pageSmoke(void) {
             WCHAR path[CAP];
             MUST(bit(removed, i) || !full(i, path) || (wcsncmp(path, inBed(L"safe-0"), wcslen(inBed(L"safe-0"))) && !wcsstr(path, L"\\worktrees\\safe-0")));
         }
-        puts("OK page: groups, projects, scroll bars, sizes, ticks, both questions, a change stops force, results, index");
+        puts("OK page: groups, projects, marked folders, slimming many, scroll bars, sizes, ticks, both questions, a change stops force, results, index");
         PostQuitMessage(0);
     }
 }

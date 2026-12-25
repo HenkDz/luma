@@ -869,7 +869,7 @@ static int pressKey(int vk, int mods, int repeat) {
             treeMenu((POINT){(LONG)b.l + D(60), (LONG)b.b - D(4)});
             return 1;
         }
-        if (!ctrl && !(mods & ALT) && gladeKey(vk))
+        if (!ctrl && !(mods & ALT) && gladeKey(vk, mods & SHIFT))
             return 1;
         if ((vk == VK_RETURN || vk == VK_SPACE) && focusKey && KIND(focusKey) != K_LIST)
             activate(focusKey);
@@ -1143,6 +1143,10 @@ static void mouseDown(POINT p, int mods, int twice) {
         focusKey = KEY(K_LIST, 6);
         if (ARG(key) >= glade.rows)
             break;
+        if (mods & SHIFT && !glade.row[ARG(key)].head) {
+            tickRange(ARG(key));
+            break;
+        }
         if (KIND(key) == K_PICK)
             glade.at = ARG(key);
         activate(key);
@@ -1201,6 +1205,11 @@ static void rightClick(POINT p) {
         focusKey = KEY(K_LIST, 6);
         pickGlade(ARG(key));
         treeMenu(p);
+    } else if (KIND(key) == K_FILE) {
+        SetFocus(app);
+        focusKey = KEY(K_LIST, 7);
+        pickItem(ARG(key));
+        markMenu(&p);
     } else if (KIND(key) == K_ROW && ARG(key) < db.hits) {
         SetFocus(app);
         focusKey = KEY(K_LIST, 0);

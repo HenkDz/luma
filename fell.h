@@ -10,7 +10,7 @@ enum { AX_REMOVE, AX_FORCE, AX_SLIM, AX_TIDY };
 enum { X_WAITS, X_DONE, X_SKIPPED, X_FAILED, X_CHANGED };
 typedef struct {
     Tree *of;
-    U part;               // AX_SLIM: index into of->part.
+    U part;               // AX_SLIM: index into of->part, or ALL for a worktree that is left alone as a whole.
     BYTE state, own, chosen, looked; // own: it needs a choice of its own, and chosen is the answer. looked: fresh holds what is there now.
     FILE_ID_INFO file;    // The folder that was shown.
     Tree fresh;
@@ -378,6 +378,11 @@ static void slimPart(Cut *c, const Tree *t) { // t: the worktree as it is now.
         toss->size = toss->disk = p->disk;
         why = binRefuses(toss);
     }
+    WCHAR name[100], held[200];
+    if (!why && heldNow(path, name, len(name))) {
+        swprintf(held, len(held), *name ? L"In use: %.70ls is open in a program" : L"In use: a program works in this folder", name);
+        why = held;
+    }
     if (why)
         cutDone(c, X_SKIPPED, why);
     else {
@@ -406,6 +411,7 @@ static struct {
     Redo *redo;
     U redos;
     int kind, phase, closing, agreed, again; // again: something changed, so the question is asked once more.
+    int many;               // AX_SLIM: all that are ticked, not the chosen one.
     U ways;                 // How many ticked ones this dialog leaves out.
     volatile LONG stop_, at;
     float scroll, all, width;
@@ -439,6 +445,8 @@ static DWORD WINAPI runFell(void *unused) {
             PostMessageW(app, FELL_STEP, 0, 0);
         if (stopped && fell.kind == AX_FORCE)
             continue; // The rest waits for a new answer.
+        if (c->state != X_WAITS) // Left alone from the start. The reason stands beside it.
+            continue;
         if (fell.stop_) {
             cutDone(c, X_SKIPPED, L"Stopped before this one");
             continue;
@@ -449,12 +457,18 @@ static DWORD WINAPI runFell(void *unused) {
         }
         if (fell.kind == AX_SLIM) {
             if (looked != c->of) {
-                Uses none = {.ok = 1};
+                Uses uses = readUses(NULL);
                 freeTree(&t);
                 copyTree(&t, looked = c->of);
-                lookTree(&t, &none, NULL);
+                lookTree(&t, &uses, NULL);
+                freeUses(&uses);
             }
-            slimPart(c, &t);
+            if ((t.facts & (F_RUNS | F_OPEN)) || (fell.many && groupOfTree(&t) == T_BUSY)) {
+                WCHAR why[400];
+                whyTree(&t, why, len(why));
+                cutDone(c, X_SKIPPED, why);
+            } else
+                slimPart(c, &t);
         } else if (fell.kind == AX_TIDY)
             dropEntry(c);
         else
@@ -523,6 +537,8 @@ static Q spaceOf(const Cut *cut, U n, int slims, Q *stays) {
     *stays = 0;
     for (U i = 0; ids && i < n; i++) {
         const Tree *t = cut[i].of;
+        if (cut[i].state != X_WAITS)
+            continue;
         U id = cut[i].name && !busy ? idOfPath(cut[i].name) : ALL;
         if (id != ALL)
             ids[used++] = id;
@@ -572,10 +588,26 @@ static void removeText(const Tree *t, WCHAR *out, int cap) {
     else
         swprintf(out, cap, L"Branch %.140ls stays.", t->branch);
 }
+static int slimmable(const Tree *t) { // In one go with others. What is in use, or was not checked in full, stays as it is.
+    return t->parts && groupOfTree(t) != T_BUSY && !(t->facts & (F_GONE | F_AWAY | F_LINKED | F_BROKE));
+}
+static U slimCount(int state, int trees) { // Folders in this state, or worktrees that have one.
+    U n = 0;
+    const Tree *last = NULL;
+    for (U i = 0; i < fell.n; i++) {
+        const Cut *c = fell.cut + i;
+        if (c->state != state || (trees && c->of == last))
+            continue;
+        n++;
+        last = c->of;
+    }
+    return n;
+}
 // Fills the list for a dialog from what is ticked. Returns why there is nothing to ask, or NULL.
 static const WCHAR *prepareFell(int kind, Tree *only) {
     endFell();
     fell.kind = kind;
+    fell.many = kind == AX_SLIM && !only;
     U most = 0;
     for (U i = 0; i < grove.n; i++)
         most += 1 + grove.tree[i].parts;
@@ -587,6 +619,8 @@ static const WCHAR *prepareFell(int kind, Tree *only) {
             continue;
         int way = wayOf(t);
         if (kind == AX_SLIM) {
+            if (fell.many && (!t->ticked || !slimmable(t)))
+                continue;
             for (U k = 0; k < t->parts; k++) {
                 Cut *c = fell.cut + fell.n++;
                 *c = (Cut){.of = t, .part = k};
@@ -624,14 +658,25 @@ static const WCHAR *prepareFell(int kind, Tree *only) {
         (kind == AX_FORCE ? forceText : removeText)(t, c->text, len(c->text));
         t->ticked |= only != NULL;
     }
+    for (U i = 0; i < grove.n && fell.many; i++) { // After those that go: the ticked ones that stay, each with its reason.
+        Tree *t = grove.tree + i;
+        if (!t->ready || t->dropped || !t->ticked || slimmable(t))
+            continue;
+        WCHAR why[400] = L"Nothing in it can be made again";
+        if (t->parts)
+            whyTree(t, why, len(why));
+        Cut *c = fell.cut + fell.n++;
+        *c = (Cut){.of = t, .part = ALL};
+        cutDone(c, X_SKIPPED, why);
+    }
     for (U i = 0; i < fell.n; i++) {
         Cut *c = fell.cut + i;
-        c->name = kind == AX_SLIM ? joined(c->of->path, treeText(c->of, c->of->part[c->part].path)) : _wcsdup(c->of->path);
+        c->name = kind == AX_SLIM && c->part != ALL ? joined(c->of->path, treeText(c->of, c->of->part[c->part].path)) : _wcsdup(c->of->path);
         if (!c->name)
             return L"There is not enough memory for this.";
     }
     if (!fell.n)
-        return kind == AX_SLIM ? L"Nothing here can be made again." : kind == AX_TIDY ? L"No entry can be dropped." : L"Nothing fitting is ticked.";
+        return fell.many ? L"Nothing is ticked." : kind == AX_SLIM ? L"Nothing here can be made again." : kind == AX_TIDY ? L"No entry can be dropped." : L"Nothing fitting is ticked.";
     if (fell.n > 80 && kind == AX_FORCE)
         return L"Please force delete at most 80 worktrees at once.";
     fell.frees = kind == AX_TIDY ? 0 : spaceOf(fell.cut, fell.n, kind == AX_SLIM, &fell.stays);
@@ -647,6 +692,6 @@ static int needsWord(void) { // Must the user tick that they understand?
 static int mayGo(void) {
     U can = 0;
     for (U i = 0; i < fell.n; i++)
-        can += !fell.cut[i].own || fell.cut[i].chosen;
+        can += fell.cut[i].state == X_WAITS && (!fell.cut[i].own || fell.cut[i].chosen);
     return can && (!needsWord() || fell.agreed);
 }

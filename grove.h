@@ -592,6 +592,10 @@ static Edit *addChange(Tree *t, int kind, int state, const char *path, size_t n)
     *c = (Edit){.path = at_, .kind = (BYTE)kind, .state = (BYTE)state, .secret = (BYTE)lens_private((char *)path, n)};
     return c;
 }
+static int inFolder(const WCHAR *path, const WCHAR *folder) {
+    size_t n = wcslen(folder);
+    return !_wcsnicmp(path, folder, n) && (!path[n] || path[n] == '\\');
+}
 static void addPart(Tree *t, const Walk *w, U id, int rule) {
     char path[4 * MAX_PATH * 4];
     size_t n = pathIn(w, id, path, sizeof path);
@@ -605,12 +609,12 @@ static void addPart(Tree *t, const Walk *w, U id, int rule) {
     if (at_)
         t->part[t->parts++] = (Part){at_, w->x.disk[id], w->x.files[id], (BYTE)rule};
 }
+static __declspec(thread) char way_[CAP]; // Written right before each use.
 // Goes through what Git ignores at or below id. pass 0 counts what nobody can name, pass 1 lists what matters.
 static void lookIgnored(Tree *t, Walk *w, U id, int pass, U *unknown, int quiet) {
-    static __declspec(thread) char path[CAP];
     if (w->link[id]) // Only the way to something else goes. What it leads to stays.
         return;
-    size_t n = pathIn(w, id, path, sizeof path);
+    size_t n = pathIn(w, id, way_, sizeof way_);
     int class_, dir = (w->x.par[id] & DIR) != 0;
     if (dir && partGroup(w, id) >= 0) {
         if (partSafe(w, id)) {
@@ -626,7 +630,9 @@ static void lookIgnored(Tree *t, Walk *w, U id, int pass, U *unknown, int quiet)
             lookIgnored(t, w, k, pass, unknown, quiet);
         return;
     } else
-        class_ = lens_ignored(path, n);
+        class_ = lens_ignored(way_, n);
+    if (!dir && class_ == I_UNKNOWN && saidAgain(t->repo->folder, way_, n))
+        class_ = lens_said(way_, n);
     if (class_ == I_AGAIN) {
         t->again += pass;
         return;
@@ -637,21 +643,112 @@ static void lookIgnored(Tree *t, Walk *w, U id, int pass, U *unknown, int quiet)
         return;
     U files = dir ? w->x.files[id] : 1;
     t->ignored += files;
-    Edit *c = addChange(t, C_IGNORED, class_, path, n);
+    Edit *c = addChange(t, C_IGNORED, class_, way_, n);
     c->size = w->x.size[id];
     c->when = w->x.when[id];
     c->files = dir ? files : 0;
 }
 static int onlyAgain(const Walk *w, U id) { // For dist and the like: nothing below it but what a tool writes.
-    static __declspec(thread) char path[CAP];
     if (w->link[id])
         return 0;
     if (!(w->x.par[id] & DIR))
-        return lens_ignored(path, pathIn(w, id, path, sizeof path)) == I_AGAIN;
+        return lens_ignored(way_, pathIn(w, id, way_, sizeof way_)) == I_AGAIN;
     for (U k = w->kid[id], end = k + w->kids[id]; k < end; k++)
         if (!onlyAgain(w, k))
             return 0;
     return 1;
+}
+// Only what can be made again, all the way down? Then Slim may take the folder that the user marked.
+static int saidClear(const Walk *w, U id) {
+    if (w->link[id]) // It goes as a link. What it leads to stays.
+        return 1;
+    if (!(w->x.par[id] & DIR))
+        return lens_said(way_, pathIn(w, id, way_, sizeof way_)) == I_AGAIN;
+    if (partGroup(w, id) >= 0)
+        return partSafe(w, id) || !w->x.files[id];
+    for (U k = w->kid[id], end = k + w->kids[id]; k < end; k++)
+        if (!saidClear(w, k))
+            return 0;
+    return 1;
+}
+static void addSaid(Tree *t, const Walk *w, U id) {
+    if (w->link[id] || !(w->x.par[id] & DIR) || !w->x.files[id] || partGroup(w, id) >= 0 || (w->deep[id] & (HOLDS_GIT | HOLDS_GAP)) || !saidClear(w, id))
+        return;
+    U had = t->parts;
+    addPart(t, w, id, R_SAID);
+    if (t->parts == had)
+        return;
+    Part all = t->part[had];
+    Q inside = 0;
+    U kept = 0;
+    for (U i = 0; i < had; i++) // What lies inside goes with it, and must not count twice.
+        if (inFolder(treeText(t, t->part[i].path), treeText(t, all.path)))
+            inside += t->part[i].disk;
+        else
+            t->part[kept++] = t->part[i];
+    t->part[kept++] = all;
+    t->parts = kept;
+    t->built += all.disk - min(inside, all.disk);
+}
+static void findSaid(Tree *t, const Walk *w, U id) { // id: a folder that Git ignores as a whole.
+    char path[4 * MAX_PATH * 4];
+    size_t n = pathIn(w, id, path, sizeof path);
+    if (saidAgain(t->repo->folder, path, n)) {
+        addSaid(t, w, id);
+        return;
+    }
+    for (U i = 0; i < vows.n; i++) { // A marked folder inside it, unless a wider rule takes that along.
+        const Said *s = vows.list + i;
+        if (_wcsicmp(s->repo, t->repo->folder) || _strnicmp(s->path, path, n) || s->path[n] != '\\')
+            continue;
+        int wider = 0;
+        for (U k = 0; k < vows.n; k++) {
+            size_t m = strlen(vows.list[k].path);
+            wider |= k != i && !_wcsicmp(vows.list[k].repo, s->repo) && !_strnicmp(s->path, vows.list[k].path, m) && s->path[m] == '\\';
+        }
+        U behind = 0, at_ = wider ? ALL : walkTo(w, s->path, strlen(s->path), &behind);
+        if (at_ != ALL && !behind)
+            addSaid(t, w, at_);
+    }
+}
+// Lists what matters. A folder full of unknown files is one line, but first Luma looks which of its folders are to blame.
+static void listIgnored(Tree *t, Walk *w, U id, int deep) {
+    U unknown = 0, had = 0, loose = 0, full_ = 0;
+    int dir = (w->x.par[id] & DIR) != 0;
+    lookIgnored(t, w, id, 0, &unknown, 0);
+    if (!dir || unknown <= 12) {
+        lookIgnored(t, w, id, 1, &had, 0);
+        return;
+    }
+    U from = w->kid[id], end = from + w->kids[id];
+    for (U k = from; k < end; k++) {
+        U n = 0;
+        lookIgnored(t, w, k, 0, &n, 0);
+        if (w->x.par[k] & DIR)
+            full_ += n != 0;
+        else
+            loose += n;
+    }
+    int split_ = deep < 2 && partGroup(w, id) < 0 && full_ && full_ <= 12;
+    if (!split_) {
+        lookIgnored(t, w, id, 1, &had, 1);
+        loose = unknown;
+    } else
+        for (U k = from; k < end; k++)
+            if (w->x.par[k] & DIR)
+                listIgnored(t, w, k, deep + 1);
+            else
+                lookIgnored(t, w, k, 1, &had, loose > 12);
+    if (split_ && loose <= 12)
+        return;
+    Edit *c = addChange(t, C_IGNORED, I_UNKNOWN, way_, pathIn(w, id, way_, sizeof way_));
+    c->files = loose;
+    c->size = w->x.size[id];
+    c->when = w->x.when[id];
+    for (U k = from; split_ && k < end; k++)
+        if (w->x.par[k] & DIR)
+            c->size -= min(c->size, w->x.size[k]);
+    t->ignored += loose;
 }
 static void digestWalk(const Walk *w, U folder, Q up, Digest *d) {
     for (U k = w->kid[folder], end = k + w->kids[folder]; k < end; k++) {
@@ -727,7 +824,7 @@ static void readStatus(Tree *t, Walk *w, const Reply *r) {
                 broke(t, L"It changed while Luma looked at it");
             else if (!behind) {
                 t->shut += w->x.par[id] & DIR ? w->x.files[id] : 1;
-                U unknown = 0, dir = w->x.par[id] & DIR;
+                U dir = w->x.par[id] & DIR;
                 char name[1024];
                 U m = min(w->x.off[id + 1] - w->x.off[id], sizeof name);
                 memcpy(name, w->x.pool + w->x.off[id], m);
@@ -738,17 +835,9 @@ static void readStatus(Tree *t, Walk *w, const Reply *r) {
                     if (w->x.files[id])
                         addPart(t, w, id, R_WEB);
                 } else {
-                    lookIgnored(t, w, id, 0, &unknown, 0);
-                    int many = dir && unknown > 12;
-                    U had = 0;
-                    lookIgnored(t, w, id, 1, &had, many);
-                    if (many) { // One line for a folder full of them.
-                        Edit *c = addChange(t, C_IGNORED, I_UNKNOWN, s + 2, n - 2 - (s[n - 1] == '/'));
-                        c->files = unknown;
-                        c->size = w->x.size[id];
-                        c->when = w->x.when[id];
-                        t->ignored += unknown;
-                    }
+                    if (dir)
+                        findSaid(t, w, id);
+                    listIgnored(t, w, id, 0);
                 }
             }
         }
@@ -1278,6 +1367,10 @@ static DWORD WINAPI listHand(void *unused) {
 static DWORD WINAPI lookHand(void *unused) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (LONG i; !grove.stop_ && (i = InterlockedIncrement(&grove.next) - 1) < (LONG)grove.n;) {
+        if (grove.tree[i].ready) { // A second look at one project leaves the others as they are.
+            InterlockedIncrement(&grove.done);
+            continue;
+        }
         lookTree(grove.tree + i, &grove.uses, &grove.stop_);
         if (grove.stop_)
             break; // Half a look counts as none.
@@ -1416,12 +1509,49 @@ static int startGrove(void) {
     dropGrove();
     if (!db.n)
         return 0;
+    readSaid();
     grove.from = now();
     findSeeds();
     grove.phase = GROVE_FINDS;
     grove.thread = CreateThread(NULL, 0, search_, NULL, 0, NULL);
     if (!grove.thread)
         grove.phase = GROVE_NONE;
+    return grove.thread != NULL;
+}
+static DWORD WINAPI relook_(void *unused) {
+    grove.uses = readUses(&grove.stop_);
+    manyHands(lookHand);
+    freeUses(&grove.uses);
+    grove.ms = now() - grove.from;
+    InterlockedExchange(&grove.phase, GROVE_DONE);
+    if (app)
+        PostMessageW(app, GROVE_STEP, 1, 0);
+    return 0;
+}
+// A rule has changed, so every worktree of this repository is looked at again. Its ticks were given for another state.
+static int relookRepo(const WCHAR *folder) {
+    if (grove.phase != GROVE_DONE || grove.stop_ || !grove.thread)
+        return 0;
+    WaitForSingleObject(grove.thread, INFINITE);
+    U n = 0;
+    for (U i = 0; i < grove.n; i++) {
+        Tree *t = grove.tree + i;
+        if (t->dropped || _wcsicmp(t->repo->folder, folder))
+            continue;
+        t->ready = t->ticked = 0;
+        n++;
+    }
+    if (!n)
+        return 1;
+    CloseHandle(grove.thread);
+    grove.from = now();
+    grove.done = 0;
+    grove.phase = GROVE_LOOKS;
+    grove.thread = CreateThread(NULL, 0, relook_, NULL, 0, NULL);
+    if (!grove.thread) { // They count as not looked at, and nothing can be removed until a new check.
+        grove.stop_ = 1;
+        grove.phase = GROVE_DONE;
+    }
     return grove.thread != NULL;
 }
 
