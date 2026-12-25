@@ -58,13 +58,31 @@ static int gitDo_(const WCHAR *where, const WCHAR *const *arg, int n) {
     quoteTo(line_, where);
     for (int i = 0; i < n; i++)
         quoteTo(line_, arg[i]);
-    STARTUPINFOW s = {.cb = sizeof s};
+    // What Git says goes to a file outside the test folder, and is printed when it fails. Some tests want it to.
+    WCHAR dir[MAX_PATH], said[MAX_PATH];
+    MUST(GetTempPathW(len(dir), dir) && GetTempFileNameW(dir, L"lum", 0, said));
+    SECURITY_ATTRIBUTES share = {sizeof share, NULL, TRUE};
+    HANDLE out = CreateFileW(said, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &share, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    MUST(out != INVALID_HANDLE_VALUE);
+    STARTUPINFOW s = {.cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = out, .hStdError = out};
     PROCESS_INFORMATION p;
     DWORD code = 1;
-    if (!CreateProcessW(gitPath, line_, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &s, &p))
+    if (!CreateProcessW(gitPath, line_, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &s, &p)) {
+        printf("Git did not start: %lu\n", GetLastError());
+        CloseHandle(out);
         return 0;
+    }
     WaitForSingleObject(p.hProcess, 60000);
     GetExitCodeProcess(p.hProcess, &code);
+    if (code) {
+        char text_[1500];
+        DWORD got = 0;
+        SetFilePointer(out, 0, NULL, FILE_BEGIN);
+        ReadFile(out, text_, sizeof text_ - 1, &got, NULL);
+        text_[got] = 0;
+        printf("git %ls ended with %lu: %s\n", n ? arg[0] : L"", code, text_);
+    }
+    CloseHandle(out);
     CloseHandle(p.hThread);
     CloseHandle(p.hProcess);
     return !code;
