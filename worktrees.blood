@@ -182,6 +182,13 @@ pub fn ignored(path: [u8]) -> u32 {
     I_UNKNOWN
 }
 
+/// The same in a folder that the user said can be made again. Only what nobody can make again still counts there.
+@export("lens_said")
+pub fn said(path: [u8]) -> u32 {
+    let n = last(path)
+    if private(n) { I_PRIVATE } else if database(n) { I_DATA } else if (content(n) & (HOLDS_DOCUMENT | HOLDS_DISK)) != 0 { I_PAPER } else { I_AGAIN }
+}
+
 /// Whether an ignored folder of this name is output that Slim may take, on top of the rules of clean.blood.
 @export("lens_output")
 pub fn output(n: [u8], beside: u32) -> u32 {
@@ -256,6 +263,11 @@ test "ignored files" {
     assert ignored(b"storage/app/report.php") == I_UNKNOWN && ignored(b"views/notes.php") == I_UNKNOWN && ignored(b"cache/x") == I_UNKNOWN
     assert ignored(b"storage/logs/laravel.log") == I_AGAIN && ignored(b"storage/logs/probe.tsx") == I_UNKNOWN
     assert ignored(b"notes.txt") == I_UNKNOWN && ignored(b"dist") == I_UNKNOWN && ignored(b"Thumbs.db") == I_AGAIN
+}
+test "a folder the user named still keeps what matters" {
+    assert said(b"tmp\\phpstan\\cache\\a.php") == I_AGAIN && said(b"tmp/phpstan/notes.txt") == I_AGAIN
+    assert said(b"tmp\\phpstan\\.env") == I_PRIVATE && said(b"tmp/phpstan/a/server.key") == I_PRIVATE
+    assert said(b"tmp\\phpstan\\app.sqlite") == I_DATA && said(b"tmp/phpstan/report.docx") == I_PAPER
 }
 test "output folders need a project file beside them" {
     assert output(b"dist",HAS_PACKAGE) == 1 && output(b"dist",0) == 0 && output(b"src",HAS_PACKAGE) == 0

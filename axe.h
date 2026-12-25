@@ -94,6 +94,8 @@ static void fellDone(void) {
     Q outside = 0; // What the scan does not know, such as a worktree on another drive.
     for (U i = 0; i < fell.n && fell.kind != AX_TIDY; i++) {
         const Cut *c = fell.cut + i;
+        if (fell.many)
+            c->of->ticked = 0; // The tick was for this. Left on, it would point at Force delete.
         if (c->state == X_DONE && idOfPath(c->name) == ALL)
             outside += fell.kind == AX_SLIM ? c->of->part[c->part].disk : c->of->disk;
     }
@@ -175,11 +177,20 @@ static void fellTitle(WCHAR *title, WCHAR *body, int cap) {
         static const WCHAR *one[] = {L"Remove 1 worktree?", L"Force delete 1 worktree?", L"Slim this worktree?", L"Drop 1 entry of a folder that is gone?"};
         static const WCHAR *more_[] = {L"Remove %u worktrees?", L"Force delete %u worktrees?", L"Slim this worktree?", L"Drop %u entries of folders that are gone?"};
         swprintf(title, 160, fell.n == 1 ? one[k] : more_[k], fell.n);
+        U trees = slimCount(X_WAITS, 1), folders = slimCount(X_WAITS, 0), stay = slimCount(X_SKIPPED, 1);
+        if (fell.many)
+            swprintf(title, 160, trees == 1 ? L"Slim 1 worktree?" : trees ? L"Slim %u worktrees?" : L"None of these can be slimmed now", trees);
         if (k == AX_REMOVE)
             n = swprintf(body, cap, L"Git deletes these folders and keeps their branches. Frees %ls. They do not go to the Recycle Bin.", a);
         else if (k == AX_FORCE)
             n = swprintf(body, cap, L"Everything in these folders is deleted for good, also what is listed below. Frees %ls.", a);
-        else if (k == AX_SLIM)
+        else if (fell.many && !trees)
+            n = swprintf(body, cap, L"The reason stands below each one.");
+        else if (fell.many) {
+            n = swprintf(body, cap, folders == 1 ? L"Moves %u folder that a tool can make again to the Recycle Bin. Frees %ls once you empty it. Everything else in the worktrees stays." : L"Moves %u folders that a tool can make again to the Recycle Bin. Frees %ls once you empty it. Everything else in the worktrees stays.", folders, a);
+            if (stay)
+                n += swprintf(body + n, cap - n, L" %u ticked %ls left alone. The end of the list says why.", stay, stay == 1 ? L"one is" : L"ones are");
+        } else if (k == AX_SLIM)
             n = swprintf(body, cap, L"Moves only what a tool can make again to the Recycle Bin. Frees %ls once you empty it.", a);
         else
             n = swprintf(body, cap, L"Git still lists these worktrees although their folders are gone. Only the entries go, no file. One on a drive that is not connected is not among them.");
@@ -195,10 +206,16 @@ static void fellTitle(WCHAR *title, WCHAR *body, int cap) {
         static const WCHAR *verbs[] = {L"Removed", L"Deleted", L"Moved", L"Dropped"};
         swprintf(title, 160, done[X_DONE] == fell.n ? L"%ls %u" : L"%ls %u of %u", verbs[k], done[X_DONE], fell.n);
         n = !done[X_DONE] ? swprintf(body, cap, L"Nothing was changed.") : k == AX_TIDY ? swprintf(body, cap, L"Git no longer lists them.") : swprintf(body, cap, k == AX_SLIM ? L"%ls comes back once you empty the Recycle Bin." : L"%ls came back.", a);
+        if (fell.many) {
+            U trees = slimCount(X_DONE, 1);
+            swprintf(title, 160, trees == 1 ? L"Slimmed 1 worktree" : trees ? L"Slimmed %u worktrees" : L"Nothing was moved", trees);
+            if (done[X_DONE])
+                n = swprintf(body, cap, done[X_DONE] == 1 ? L"Moved %u folder. %ls comes back once you empty the Recycle Bin." : L"Moved %u folders. %ls comes back once you empty the Recycle Bin.", done[X_DONE], a);
+        }
         if (done[X_CHANGED])
             n += swprintf(body + n, cap - n, L" %u had changed after it was shown and stays%ls.", done[X_CHANGED], fell.kind == AX_FORCE ? L", so Luma stopped there" : L"");
         if (done[X_SKIPPED])
-            n += swprintf(body + n, cap - n, L" %u skipped.", done[X_SKIPPED]);
+            n += swprintf(body + n, cap - n, fell.many ? L" %u skipped, with the reason below each." : L" %u skipped.", done[X_SKIPPED]);
         if (done[X_FAILED])
             swprintf(body + n, cap - n, L" %u failed.", done[X_FAILED]);
     }
@@ -293,7 +310,7 @@ static void drawFell(Box win) {
         float down = r.t + F(7) + gfxWrap(c->name, -1, (Box){r.l + F(44), r.t + F(7), r.l + F(44) + column_, 0}, type.body, ink.text, 1);
         Q disk = fell.kind == AX_SLIM ? 0 : c->of->disk;
         if (asks && fell.kind == AX_SLIM)
-            disk = c->of->part[c->part].disk;
+            disk = c->part == ALL ? 0 : c->of->part[c->part].disk;
         bytes(disk, size);
         if (disk && (asks || fell.kind != AX_SLIM))
             text((Box){r.r - F(100), r.t + F(5), r.r - F(16), r.t + F(26)}, size, type.strong, ink.text, TEXT_RIGHT);
@@ -384,6 +401,25 @@ static void runGlade(U cmd, U arg) {
     case CMD_TREES_SLIM:
         if (chosenTree())
             openFell(AX_SLIM, chosenTree());
+        break;
+    case CMD_TREES_SLIMS:
+        openFell(AX_SLIM, NULL);
+        break;
+    case CMD_SAID_MENU:
+        markMenu(NULL);
+        break;
+    case CMD_SAID_ASK:
+        askMark(arg);
+        break;
+    case CMD_SAID_YES:
+        changeMark(1);
+        break;
+    case CMD_SAID_LIST:
+        listMarks();
+        break;
+    case CMD_SAID_DROP:
+        if (arg < vows.n && setMark(vows.list[arg].repo, vows.list[arg].path))
+            changeMark(0);
         break;
     case CMD_TREES_SHOW:
         exploreTree();

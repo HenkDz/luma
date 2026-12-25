@@ -1201,6 +1201,11 @@ static void rightClick(POINT p) {
         focusKey = KEY(K_LIST, 6);
         pickGlade(ARG(key));
         treeMenu(p);
+    } else if (KIND(key) == K_FILE) {
+        SetFocus(app);
+        focusKey = KEY(K_LIST, 7);
+        pickItem(ARG(key));
+        markMenu(&p);
     } else if (KIND(key) == K_ROW && ARG(key) < db.hits) {
         SetFocus(app);
         focusKey = KEY(K_LIST, 0);

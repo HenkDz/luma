@@ -14,7 +14,7 @@ enum { // The same bits as in clean.blood.
 };
 enum { // Rules. The first ones are decided in clean.blood by number.
     R_NODE = 1, R_CARGO, R_WEB, R_VENV, R_PYCACHE, R_GRADLE, R_GRADLE_DIR, R_MAVEN, R_FLUTTER, R_CMAKE, R_TERRAFORM,
-    R_OBJ, R_COMPOSER, R_UNITY, R_PODS, R_TAG, R_BIN, R_PROJECTS,
+    R_OBJ, R_COMPOSER, R_UNITY, R_PODS, R_TAG, R_BIN, R_SAID, R_PROJECTS, // R_SAID: see said.h.
     R_KNOWN = 32,  // A cache at its known location.
     R_STRICT = 64, // The same, but refused when it holds documents, photos, databases or source code.
     R_MANAGED = 96 // Windows removes it. Shown only.
@@ -48,6 +48,7 @@ static const Rule rules[R_PROJECTS] = {
     [R_PODS] = {G_DEPS, 1, L"CocoaPods packages", L"Pods beside a Podfile", L"pod install", L"Podfile"},
     [R_TAG] = {G_APPS, 0, L"Folder marked as a cache", L"The program that made it left a cache tag inside", NULL, NULL, L"CACHEDIR.TAG"},
     [R_BIN] = {G_BUILD, 0, L".NET build output", L"bin with Debug or Release beside a .NET project file", NULL, L"*.??proj"},
+    [R_SAID] = {G_BUILD, 1, L"A folder you marked", L"You said that it can be made again", L"the tool that made it"},
 };
 enum { B_LOCAL, B_ROAM, B_LOW, B_HOME, B_DOWN, B_TEMP, B_WIN, B_DRIVE, BASES,
        E_NPM = BASES, E_CARGO, E_GOMOD, E_GOCACHE, E_NUGET, E_PIP, E_UV, E_HF, E_OLLAMA, E_GRADLE, E_YARN, E_PLAYWRIGHT, E_PNPM, E_END };

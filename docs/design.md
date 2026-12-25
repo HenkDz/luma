@@ -220,6 +220,9 @@ in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe 
   is never part of Select safe. Nothing is ticked when the view opens, unlike Cleanup, because there is no Recycle Bin here.
 - **Say what is really lost.** A branch keeps its commits, so they are not listed as lost. Those of a detached worktree are, when nothing else holds them.
 - **Check late.** Each worktree is looked at again right before it goes. For force, a digest of every changed and ignored file must be the one that was shown.
+- **A mark is a promise about a folder, not about its files.** Names of keys, databases and documents still count inside a marked folder. One of them keeps the whole folder out of Slim.
+- **Marks belong to a repository.** They are kept by its Git folder, outside the repository, so a cloned project cannot bring its own.
+- **One question for many, one check for each.** Slim for several worktrees shows what stays as well as what goes. Its ticks are cleared afterwards, so they never point at Force delete.
 - **Links first.** `git worktree remove` can empty the target of a junction in an ignored folder. Luma takes junctions off before Git runs and puts them back if Git refuses.
 - **Foreign code stays off.** A repository's settings can name programs. Luma runs Git with hooks, monitors, filters, external diffs and pagers
   switched off, without a shell, and with a time limit.
