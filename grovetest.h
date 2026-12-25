@@ -571,8 +571,12 @@ static void checkOdds(void) {
     // Git takes the folders for somebody else's. Plain Git refuses, and Luma still reads them without changing a setting.
     gitExtra = L"GIT_TEST_ASSUME_DIFFERENT_OWNER=1";
     SetEnvironmentVariableW(L"GIT_TEST_ASSUME_DIFFERENT_OWNER", L"1");
+    SetEnvironmentVariableW(L"GIT_CONFIG_NOSYSTEM", L"1"); // The settings of this PC may trust every folder.
+    SetEnvironmentVariableW(L"GIT_CONFIG_GLOBAL", L"NUL");
     MUST(!DO(L"loose", L"status"));
-    SetEnvironmentVariableW(L"GIT_TEST_ASSUME_DIFFERENT_OWNER", NULL);
+    SetEnvironmentVariableW(L"GIT_CONFIG_NOSYSTEM", NULL);
+    SetEnvironmentVariableW(L"GIT_CONFIG_GLOBAL", NULL);
+    MUST(SetEnvironmentVariableW(L"GIT_TEST_ASSUME_DIFFERENT_OWNER", NULL));
     lookAll();
     judgedAs(L"loose", T_SAFE, WAY_REMOVE, 0);
     gitExtra = NULL;
