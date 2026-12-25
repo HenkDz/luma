@@ -214,6 +214,7 @@ in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe 
 
 - **Git's records, not folder names.** Every repository in the index is asked for its list. Names such as `.worktrees` prove nothing.
 - **Safe has to be earned.** `worktrees.blood` gets the facts and one bit for each check that was made. A missing bit is a failed check, and a failed check is never Safe.
+- **Two orders, one rule.** By project only changes the grouping. The tick of a project takes its Safe worktrees, never one that needs force.
 - **The row says why.** One leading reason per worktree. The preview shows the rest.
 - **Two ways out, far apart.** Remove takes what loses nothing. Force delete has its own button, its own question and a tick to agree, and
   is never part of Select safe. Nothing is ticked when the view opens, unlike Cleanup, because there is no Recycle Bin here.

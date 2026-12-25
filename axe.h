@@ -91,6 +91,12 @@ static void takeFresh(Tree *t, Tree *fresh) { // What was just seen replaces wha
 }
 static void fellDone(void) {
     U *ids = malloc((2ull * fell.n + 1) * 4), n = 0, partly = 0, done = 0;
+    Q outside = 0; // What the scan does not know, such as a worktree on another drive.
+    for (U i = 0; i < fell.n && fell.kind != AX_TIDY; i++) {
+        const Cut *c = fell.cut + i;
+        if (c->state == X_DONE && idOfPath(c->name) == ALL)
+            outside += fell.kind == AX_SLIM ? c->of->part[c->part].disk : c->of->disk;
+    }
     fell.again = 0;
     for (U i = 0; i < fell.n; i++) {
         Cut *c = fell.cut + i;
@@ -110,10 +116,12 @@ static void fellDone(void) {
     }
     for (U i = 0; i < fell.redos; i++)
         takeFresh(fell.redo[i].of, &fell.redo[i].fresh);
+    fell.frees = fell.stays = 0;
     if (n) {
         n = reduceSelection(ids, n);
         fell.frees = reclaim(ids, n, &fell.stays);
     }
+    fell.frees += outside;
     int ok = !n || forgetItems(ids, n);
     free(ids);
     fell.phase = S_DONE;
@@ -233,6 +241,7 @@ static const WCHAR *cutLine(const Cut *c, int runs, WCHAR *out, int cap) {
         return c->text;
     return out;
 }
+static void slideFell(double y) { fell.scroll = (float)y; }
 static void drawFell(Box win) {
     float w = min(F(820), wide(win) - F(40)), pad = F(26), x = (win.l + win.r - w) / 2;
     WCHAR title[160], body[900], size[40], all[1300], line_[400];
@@ -303,7 +312,7 @@ static void drawFell(Box win) {
         }
     }
     gfxPopClip();
-    bar_(view_, fell.scroll, list, fell.all);
+    slider(SL_FELL, view_, fell.scroll, list, fell.all, slideFell);
     if (word)
         drawChoice(FELL_TICKS, (Box){x + pad - F(6), view_.b + F(12), x + w - pad, view_.b + F(42)}, 1);
     float right = x + w - pad, by = pop.box.b - F(58);
@@ -354,7 +363,7 @@ static void runGlade(U cmd, U arg) {
         break;
     case CMD_TREES_SAFE:
         if (view == V_TREES && !fellHolds())
-            tickSafeTrees(1), sayTrees(L"Selected the safe ones");
+            tickSafeTrees(1, ALL), sayTrees(L"Selected the safe ones");
         break;
     case CMD_TREES_CLEAR:
         for (U i = 0; i < grove.n && !fellHolds(); i++)
@@ -363,6 +372,9 @@ static void runGlade(U cmd, U arg) {
         break;
     case CMD_TREES_PICK:
         tickTree(glade.at);
+        break;
+    case CMD_TREES_GROUP:
+        groupTrees(arg == 1);
         break;
     case CMD_TREES_REMOVE:
     case CMD_TREES_FORCE:

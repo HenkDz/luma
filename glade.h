@@ -1,7 +1,8 @@
 // The Worktrees view: every linked worktree by what may happen to it, and beside the list what the chosen one holds.
-// Nothing here changes a file. axe.h asks, and fell.h does what was answered.
+// The list can be grouped by project instead. Nothing here changes a file. axe.h asks, and fell.h does what was answered.
 typedef struct {
-    BYTE head, group;
+    BYTE head;
+    U group;     // The state, or by project the index into grove.repo.
     U tree;      // Index into grove.tree.
     float y, h;  // Without scaling, from the top of the list.
 } GladeRow;
@@ -37,6 +38,9 @@ static Ink groupInk(int g) {
 static Tree *chosenTree(void) { return glade.sel && glade.sel <= grove.n && !grove.tree[glade.sel - 1].dropped ? grove.tree + glade.sel - 1 : NULL; }
 static const WCHAR *treeName(const Tree *t) { return PathFindFileNameW(t->path); }
 static const WCHAR *branchName(const Tree *t) { return t->detached || !*t->branch ? L"no branch" : t->branch; }
+static U groupKey(const Tree *t) { return treesByProject ? (U)(t->repo - grove.repo) : (U)groupOfTree(t); }
+static BYTE *groupFold(U g) { return treesByProject ? &grove.repo[g].shut : glade.shut + g; }
+static int groupShut(U g) { return *groupFold(g); }
 static int fellHolds(void);
 static void openFell(int kind, Tree *only);
 // Why nothing can be removed right now, or NULL. Git's records are read fresh, so an incomplete scan does not matter.
@@ -61,6 +65,8 @@ static int treeFits(const Tree *t) { // Every word of the search must occur some
 static int byWeight(const void *a, const void *b) {
     const Tree *x = grove.tree + ((const GladeRow *)a)->tree, *y = grove.tree + ((const GladeRow *)b)->tree;
     int g = groupOfTree(x) - groupOfTree(y);
+    if (treesByProject && x->repo != y->repo) // The heaviest project first.
+        return x->repo->weight != y->repo->weight ? (x->repo->weight < y->repo->weight ? 1 : -1) : x->repo < y->repo ? -1 : 1;
     return g ? g : x->disk != y->disk ? (x->disk < y->disk ? 1 : -1) : _wcsicmp(x->path, y->path);
 }
 static void tallyTrees(void) {
@@ -80,7 +86,7 @@ static void tallyTrees(void) {
 }
 static void listGlade(void) {
     U chosen = glade.sel, n = 0;
-    GladeRow *rows = malloc((grove.n + T_GROUPS + 1ull) * sizeof(GladeRow)), *sorted = malloc((grove.n + 1ull) * sizeof(GladeRow));
+    GladeRow *rows = malloc((2ull * grove.n + 1) * sizeof(GladeRow)), *sorted = malloc((grove.n + 1ull) * sizeof(GladeRow));
     free(glade.row);
     glade.row = NULL;
     glade.rows = 0;
@@ -90,24 +96,29 @@ static void listGlade(void) {
         free(sorted);
         return;
     }
+    for (U i = 0; i < grove.repos && treesByProject; i++)
+        grove.repo[i].weight = 0;
     for (U i = 0; i < grove.n; i++)
-        if (grove.tree[i].ready && !grove.tree[i].dropped && treeFits(grove.tree + i))
+        if (grove.tree[i].ready && !grove.tree[i].dropped && treeFits(grove.tree + i)) {
             sorted[n++] = (GladeRow){.tree = i, .h = 66};
+            if (treesByProject)
+                grove.repo[groupKey(grove.tree + i)].weight += grove.tree[i].disk;
+        }
     qsort(sorted, n, sizeof *sorted, byWeight);
     int found = 0;
-    for (U i = 0, last = T_NONE; i < n; i++) {
-        U g = groupOfTree(grove.tree + sorted[i].tree);
+    for (U i = 0, last = ALL; i < n; i++) {
+        U g = groupKey(grove.tree + sorted[i].tree);
         if (g != last) {
-            rows[glade.rows++] = (GladeRow){1, (BYTE)g, 0, glade.tall, 44};
+            rows[glade.rows++] = (GladeRow){1, g, 0, glade.tall, 44};
             glade.tall += 44;
             last = g;
         }
-        if (glade.shut[g])
+        if (groupShut(g))
             continue;
         if (sorted[i].tree + 1 == chosen)
             glade.at = glade.rows, found = 1;
         rows[glade.rows] = sorted[i];
-        rows[glade.rows].group = (BYTE)g;
+        rows[glade.rows].group = g;
         rows[glade.rows++].y = glade.tall;
         glade.tall += 66;
     }
@@ -275,9 +286,9 @@ static void pickGlade(U row) {
         showTree();
     redraw();
 }
-static void shutGroup(int g, int shut) {
-    glade.shut[g] = (BYTE)shut;
-    if (glade.sel && shut && groupOfTree(grove.tree + glade.sel - 1) == g)
+static void shutGroup(U g, int shut) {
+    *groupFold(g) = (BYTE)shut;
+    if (glade.sel && shut && groupKey(grove.tree + glade.sel - 1) == g)
         glade.sel = 0, showTree();
     listGlade();
     for (U i = 0; i < glade.rows; i++)
@@ -285,6 +296,20 @@ static void shutGroup(int g, int shut) {
             glade.at = i;
     scrollGlade(glade.scroll);
     showGladeRow();
+}
+static void groupTrees(int byProject) {
+    if (view != V_TREES || byProject == treesByProject)
+        return;
+    treesByProject = byProject;
+    if (chosenTree())
+        *groupFold(groupKey(chosenTree())) = 0; // The chosen one stays in sight.
+    else
+        glade.at = 0;
+    glade.scroll = 0;
+    listGlade();
+    showGladeRow();
+    say(byProject ? L"Grouped by project" : L"Grouped by state");
+    redraw();
 }
 static void sayTrees(const WCHAR *first) {
     WCHAR s[200], size[40];
@@ -295,10 +320,13 @@ static void sayTrees(const WCHAR *first) {
         swprintf(s, len(s), L"%ls. Nothing is ticked", first);
     say(s);
 }
-static void tickSafeTrees(int on_) { // Safe ones only, whatever the search shows. Never one that needs force.
+static int safeIn(const Tree *t, U g) { // Is it one that the tick of this group takes? ALL: of every group.
+    return t->ready && !t->dropped && groupOfTree(t) == T_SAFE && wayOf(t) == WAY_REMOVE && (g == ALL || groupKey(t) == g);
+}
+static void tickSafeTrees(int on_, U g) { // Safe ones only, whatever the search shows. Never one that needs force.
     for (U i = 0; i < grove.n; i++) {
         Tree *t = grove.tree + i;
-        if (t->ready && !t->dropped && groupOfTree(t) == T_SAFE && wayOf(t) == WAY_REMOVE && (!on_ || treeFits(t)))
+        if (safeIn(t, g) && (!on_ || treeFits(t)))
             t->ticked = (BYTE)on_;
     }
     tallyTrees();
@@ -310,12 +338,17 @@ static void tickTree(U row) {
     Tree *t = r->head ? NULL : grove.tree + r->tree;
     int on_;
     if (r->head) {
-        if (r->group != T_SAFE)
-            return;
+        U safe = 0;
         on_ = 0;
         for (U i = 0; i < grove.n; i++)
-            on_ |= grove.tree[i].ready && !grove.tree[i].dropped && groupOfTree(grove.tree + i) == T_SAFE && treeFits(grove.tree + i) && !grove.tree[i].ticked;
-        tickSafeTrees(on_);
+            if (safeIn(grove.tree + i, r->group) && treeFits(grove.tree + i))
+                safe++, on_ |= !grove.tree[i].ticked;
+        if (!safe) {
+            if (treesByProject)
+                say(L"This project has no safe worktree. Tick the others one by one.");
+            return;
+        }
+        tickSafeTrees(on_, r->group);
     } else if (wayOf(t) == WAY_NEVER) {
         say(groupOfTree(t) == T_GONE ? L"Only Git's record is left. Tidy up drops it." : L"Luma cannot remove this one. Its reasons are on the right.");
         return;
@@ -416,12 +449,11 @@ static void clampZones(int first, Box in) { // Half a row at the edge must not t
         zones[k].box.b = max(zones[k].box.t, min(zones[k].box.b, in.b));
     }
 }
-static void bar_(Box b, float at_, float page_, float all) {
-    if (all <= page_)
-        return;
-    float h = tall(b), size = max(F(24), h * page_ / all), y = b.t + (h - size) * at_ / (all - page_);
-    gfxRound((Box){b.r - F(7), y, b.r - F(4), y + size}, F(1.5f), contrast ? ink.text : 0xff5a5088);
-}
+static void scrollLines(float y);
+static void slideTrees(double y) { scrollGlade((float)y); }
+static void slideItems(double y) { scrollPane((float)y); }
+static void slideLines(double y) { scrollLines((float)y); }
+static float chip(U key, float x, const WCHAR *label, int active, int menu);
 static void drawTreeRow(U i, Box r) {
     const GladeRow *v = glade.row + i;
     U key = KEY(K_TREE, i);
@@ -437,60 +469,71 @@ static void drawTreeRow(U i, Box r) {
         ring(plate, F(6));
     WCHAR s[900], a[60], b[60], why[300];
     if (v->head) {
-        U n = 0, had = 0, can = 0;
+        U n = 0, had = 0, can = 0, state[T_GROUPS] = {0};
         Q sum = 0;
         for (U k = 0; k < grove.n; k++) {
             const Tree *t = grove.tree + k;
-            if (!t->ready || t->dropped || groupOfTree(t) != v->group || !treeFits(t))
+            if (!t->ready || t->dropped || groupKey(t) != v->group || !treeFits(t))
                 continue;
             n++;
+            state[groupOfTree(t)]++;
             sum += t->disk;
-            can += wayOf(t) == WAY_REMOVE;
-            had += t->ticked;
+            can += safeIn(t, v->group);
+            had += safeIn(t, v->group) && t->ticked;
         }
         bytes(sum, a);
         swprintf(b, 60, L"%u", n);
-        swprintf(s, len(s), L"%ls, %ls worktrees, %ls, %ls", treeGroups[v->group].name, b, a, treeGroups[v->group].about);
+        const Repo *project = treesByProject ? grove.repo + v->group : NULL;
+        const WCHAR *title = project ? project->name : treeGroups[v->group].name, *about = project ? why : treeGroups[v->group].about;
+        *why = 0;
+        for (int g = 0, k = 0; project && g < T_GROUPS; g++) // "2 safe, 1 in use"
+            if (state[g]) {
+                k += swprintf(why + k, len(why) - k, L"%ls%u %ls", k ? L", " : L"", state[g], treeGroups[g].name);
+                CharLowerW(why);
+            }
+        swprintf(s, len(s), L"%ls, %ls worktrees, %ls, %ls%ls%.300ls", title, b, a, about, project ? L", " : L"", project && project->main ? project->main : L"");
         zone(key, r, keep(s), AS_ROW)->on = on_;
-        if (v->group == T_SAFE)
-            drawTick(KEY(K_PICK, i), tick, L"All safe worktrees", had && had == can ? 1 : had ? 2 : 0, 0, lit);
-        else
-            glyph((tick.l + tick.r) / 2, mid, treeGroups[v->group].icon, type.icon, on(groupInk(v->group), lit));
-        float w = gfxWidth(treeGroups[v->group].name, -1, type.medium), end = right - F(16);
-        text((Box){left, r.t, end, r.b}, treeGroups[v->group].name, type.medium, on(ink.text, lit), TEXT_LEFT);
+        if (can) {
+            swprintf(s, len(s), project ? L"All safe worktrees of %ls" : L"All safe worktrees", title);
+            drawTick(KEY(K_PICK, i), tick, keep(s), had && had == can ? 1 : had ? 2 : 0, 0, lit);
+        } else
+            glyph((tick.l + tick.r) / 2, mid, project ? L"\xe8b7" : treeGroups[v->group].icon, type.icon, on(project ? ink.soft : groupInk(v->group), lit));
+        float w = min(gfxWidth(title, -1, type.medium), (right - left) * .5f), end = right - F(16);
+        text((Box){left, r.t, left + w + F(2), r.b}, title, type.medium, on(ink.text, lit), TEXT_LEFT);
         text((Box){left + w + F(10), r.t, end, r.b}, b, type.medium, on(ink.soft, lit), TEXT_LEFT);
         w += F(20) + gfxWidth(b, -1, type.medium);
-        if (v->group == T_GONE) {
+        if (!project && v->group == T_GONE) {
             Box go = {end - F(94), r.t + F(7), end - F(4), r.b - F(7)};
             if (go.t >= glade.body.t && go.b <= glade.body.b)
                 button(KEY(K_CMD, CMD_TREES_TIDY), go, NULL, L"Tidy up...", PLAIN, -1, gladeBlocked() != NULL);
         } else if (sum) {
             text((Box){left, r.t, end - F(4), r.b}, a, type.medium, on(ink.ember, lit), TEXT_RIGHT);
             end -= gfxWidth(a, -1, type.medium) + F(16);
-            if (left + w + gfxWidth(treeGroups[v->group].about, -1, type.fine) < end)
-                text((Box){left + w, r.t + F(2), end, r.b}, treeGroups[v->group].about, type.fine, on(ink.dim, lit), TEXT_LEFT);
         }
-        glyph(right - F(4), mid, glade.shut[v->group] ? L"\xe76c" : L"\xe70d", type.iconSmall, on(ink.soft, lit));
+        if (project || (v->group != T_GONE && sum))
+            if (left + w + gfxWidth(about, -1, type.fine) < end)
+                text((Box){left + w, r.t + F(2), end, r.b}, about, type.fine, on(ink.dim, lit), TEXT_LEFT);
+        glyph(right - F(4), mid, groupShut(v->group) ? L"\xe76c" : L"\xe70d", type.iconSmall, on(ink.soft, lit));
         return;
     }
     const Tree *t = grove.tree + v->tree;
-    int way = wayOf(t);
-    Ink tone = on(groupInk(v->group), lit);
+    int way = wayOf(t), state = groupOfTree(t);
+    Ink tone = on(groupInk(state), lit);
     bytes(t->disk, a);
     ageText(t->date, b);
     whyTree(t, why, len(why));
-    swprintf(s, len(s), L"%.120ls, %.80ls, branch %.120ls, %ls, %ls. %ls. Last commit %ls%ls", treeName(t), t->repo->name, branchName(t), a, treeGroups[v->group].name, why, b, t->ticked ? L". Ticked" : L"");
+    swprintf(s, len(s), L"%.120ls, %.80ls, branch %.120ls, %ls, %ls. %ls. Last commit %ls%ls", treeName(t), t->repo->name, branchName(t), a, treeGroups[state].name, why, b, t->ticked ? L". Ticked" : L"");
     zone(key, r, keep(s), AS_ROW)->on = on_;
     if (way) {
         swprintf(s, len(s), L"Tick %.120ls", treeName(t));
         drawTick(KEY(K_PICK, i), tick, keep(s), t->ticked, 0, lit);
     } else
-        glyph((tick.l + tick.r) / 2, mid, treeGroups[v->group].icon, type.icon, tone);
+        glyph((tick.l + tick.r) / 2, mid, treeGroups[state].icon, type.icon, tone);
     int here_ = !(t->facts & (F_GONE | F_AWAY));
     text((Box){left, r.t + F(5), right - F(84), r.t + F(26)}, treeName(t), type.strong, on(ink.text, lit), TEXT_LEFT);
     if (here_)
         text((Box){right - F(84), r.t + F(5), right, r.t + F(26)}, a, type.strong, on(ink.text, lit), TEXT_RIGHT);
-    glyph(left + F(6), r.t + F(34), treeGroups[v->group].icon, type.iconSmall, tone);
+    glyph(left + F(6), r.t + F(34), treeGroups[state].icon, type.iconSmall, tone);
     text((Box){left + F(18), r.t + F(24), right - F(92), r.t + F(44)}, why, type.fineStrong, tone, TEXT_LEFT);
     text((Box){right - F(90), r.t + F(24), right, r.t + F(44)}, b, type.fine, on(ink.soft, lit), TEXT_RIGHT);
     float end = right;
@@ -500,7 +543,10 @@ static void drawTreeRow(U i, Box r) {
         text((Box){left, r.t + F(41), right, r.t + F(61)}, b, type.fine, on(ink.dim, lit), TEXT_RIGHT);
         end -= gfxWidth(b, -1, type.fine) + F(10);
     }
-    swprintf(s, len(s), L"%.80ls  /  %.200ls", t->repo->name, branchName(t));
+    if (treesByProject)
+        swprintf(s, len(s), L"%.200ls", branchName(t));
+    else
+        swprintf(s, len(s), L"%.80ls  /  %.200ls", t->repo->name, branchName(t));
     text((Box){left, r.t + F(41), end, r.t + F(61)}, s, type.fine, on(ink.soft, lit), TEXT_LEFT);
 }
 static void drawGladeTray(Box b) {
@@ -589,7 +635,7 @@ static void drawGlade(Box b) {
         drawTrendNote(glade.body, L"\xe721", L"No worktree matches this search", L"Press Esc to clear the search and see every worktree.", 0, NULL);
     glade.scroll = max(0, min(glade.scroll, glade.tall - gladePage()));
     if (glade.rows)
-        zone(KEY(K_LIST, 6), glade.body, L"Worktrees by what may happen to them", AS_LIST)->tab = 1;
+        zone(KEY(K_LIST, 6), glade.body, treesByProject ? L"Worktrees by project" : L"Worktrees by what may happen to them", AS_LIST)->tab = 1;
     gfxPushClip(glade.body);
     for (U i = 0; i < glade.rows; i++) {
         float y = glade.body.t + F(glade.row[i].y - glade.scroll), h = F(glade.row[i].h);
@@ -600,7 +646,7 @@ static void drawGlade(Box b) {
         clampZones(from, glade.body);
     }
     gfxPopClip();
-    bar_(glade.body, glade.scroll, gladePage(), glade.tall);
+    slider(SL_TREES, glade.body, glade.scroll, gladePage(), glade.tall, slideTrees);
     drawGladeTray(tray);
 }
 static const WCHAR *stateWord(const Edit *e, Ink *tone) {
@@ -797,7 +843,7 @@ static void drawLines(const Tree *t, Box b) { // The differences in the chosen f
         zone(KEY(K_FACT, 1000000 + i), (Box){r.l, r.t, r.r, min(r.b, in.b)}, p->text + l->text, AS_TEXT);
     }
     gfxPopClip();
-    bar_((Box){in.l, in.t, in.r + F(3), in.b}, glade.lineScroll, floorf(linePage()), (float)p->lines);
+    slider(SL_LINES, (Box){in.l, in.t, in.r + F(3), in.b}, glade.lineScroll, floorf(linePage()), p->lines, slideLines);
 }
 static void drawPane(Box b) { // Beside the list: what the chosen worktree holds.
     card(b, F(12));
@@ -861,7 +907,7 @@ static void drawPane(Box b) { // Beside the list: what the chosen worktree holds
         clampZones(from, glade.itemBody);
     }
     gfxPopClip();
-    bar_(glade.itemBody, glade.itemScroll, itemPage(), glade.itemTall);
+    slider(SL_ITEMS, glade.itemBody, glade.itemScroll, itemPage(), glade.itemTall, slideItems);
     drawLines(t, (Box){b.l, glade.itemBody.b + F(4), b.r, b.b});
 }
 static void drawGladeBar(Box b) { // In place of the filters, which only fit the index.
@@ -872,8 +918,18 @@ static void drawGladeBar(Box b) { // In place of the filters, which only fit the
         button(KEY(K_CMD, CMD_TREES_STOP), go, L"\xe71a", L"Stop", SOLID, -1, grove.stop_ != 0);
     else
         button(KEY(K_CMD, CMD_TREES_AGAIN), go, L"\xe72c", L"Check again", SOLID, -1, fellHolds() || busy);
+    U repos = 0, gone_ = 0;
+    for (U i = 0; i < grove.n && treesByProject && !looks; i++)
+        gone_ += grove.tree[i].ready && !grove.tree[i].dropped && groupOfTree(grove.tree + i) == T_GONE;
+    if (gone_) { // By state its own group has this button.
+        go = (Box){go.l - F(100), go.t, go.l - F(8), go.b};
+        button(KEY(K_CMD, CMD_TREES_TIDY), go, NULL, L"Tidy up...", PLAIN, -1, gladeBlocked() != NULL);
+    }
+    if (grove.phase >= GROVE_LOOKS && grove.n) {
+        b.l = chip(KEY(K_CMD, CMD_TREES_GROUP) + (1 << 16), b.l, L"By state", !treesByProject, 0);
+        b.l = chip(KEY(K_CMD, CMD_TREES_GROUP) + (2 << 16), b.l, L"By project", treesByProject, 0) + F(4);
+    }
     WCHAR s[200];
-    U repos = 0;
     for (U i = 0; i < grove.repos && grove.phase >= GROVE_LOOKS; i++)
         repos += grove.repo[i].trees != 0;
     if (repos)
@@ -893,7 +949,7 @@ static int gladeKey(int vk) { // Returns 1 when the key was used.
         else if (vk == VK_RETURN && !r->head)
             pickGlade(glade.at), focusKey = glade.itemAt != ALL ? KEY(K_LIST, 7) : focusKey;
         else if ((vk == VK_RETURN && r->head) || (r->head && (vk == VK_LEFT || vk == VK_RIGHT)))
-            shutGroup(r->group, vk == VK_RETURN ? !glade.shut[r->group] : vk == VK_LEFT);
+            shutGroup(r->group, vk == VK_RETURN ? !groupShut(r->group) : vk == VK_LEFT);
         else if (moves) {
             to += vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -step : vk == VK_NEXT ? step : 0;
             pickGlade(vk == VK_HOME ? 0 : vk == VK_END ? glade.rows - 1 : (U)max(0, min(to, (int)glade.rows - 1)));

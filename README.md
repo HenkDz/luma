@@ -82,6 +82,8 @@ Programs such as Orca, Codex, Claude and Cursor make a linked Git worktree for e
 
 Each row has the size, the branch, the date of the last commit, and how much of the size is dependencies and build output. The main checkout of a repository is never offered.
 
+**By state or by project.** The list is grouped by what may happen to a worktree. Choose By project to group it by repository instead: each project shows how many of its worktrees are safe, and its tick takes those only.
+
 **Preview.** Select a worktree to see its changed, staged, new, deleted, renamed and conflicted files, the ignored files that matter, and the commits that are on no remote. Choose a file to see its differences, or a commit to see the files it touched. For `.env` and key files Luma shows only that they exist, their size and their date, never what is in them.
 
 **Remove** uses `git worktree remove` and keeps the branch. Nothing is ticked when the view opens; Select safe ticks the Safe group and nothing else. Just before each removal Luma checks that worktree again and skips it, with the reason, if anything changed. Removed worktrees do not go to the Recycle Bin.

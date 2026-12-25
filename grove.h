@@ -37,6 +37,8 @@ typedef struct {
     WCHAR why[160];
     int failed, remote;              // remote: it has branches of a remote.
     U trees, orphans;
+    Q weight;                        // For the list by project. Only the window uses these two.
+    BYTE shut;
 } Repo;
 typedef struct {
     const Repo *repo;

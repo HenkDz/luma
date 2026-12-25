@@ -887,6 +887,10 @@ static void pageTestStart(const WCHAR *folder) {
     sprout(L"main", L"locked", L"locked");
     MUST(DO(L"main", L"worktree", L"lock", inBed(L"locked")));
     sprout(L"main", L"gone", L"gone");
+    MUST(DO(L"main", L"clone", L"-q", inBed(L"origin.git"), inBed(L"side"))); // A second project.
+    sprout(L"side", L"side-safe", L"side-safe");
+    sprout(L"side", L"side-new", L"side-new");
+    writeText(L"side-new\\new.txt", "new\n");
     WCHAR s[1200];
     swprintf(s, len(s), L"cmd /c rmdir /s /q \"%ls\"", inBed(L"gone"));
     MUST(!_wsystem(s));
@@ -931,6 +935,8 @@ static void pageRuns(void) {
 }
 static U rowOfTree(const WCHAR *tail) {
     Tree *t = treeAt(tail);
+    if (!t)
+        line(L"No worktree %ls", tail);
     MUST(t != NULL);
     listGlade();
     for (U i = 0; i < glade.rows; i++)
@@ -938,6 +944,83 @@ static U rowOfTree(const WCHAR *tail) {
             return i;
     MUST(0);
     return 0;
+}
+// Takes hold of a scroll bar with the mouse, drags it to the end and back, and clicks beside its thumb.
+static void dragBar(U n, const float *where) {
+    U key = KEY(K_SCROLL, n);
+    int popup = pop.kind;
+    float early = *where;
+    MUST(findZone(key) && slides[n].most > 0 && wide(slides[n].track) >= F(16));
+    for (float x = F(1); x < F(16); x += F(7)) { // Its whole width takes the pointer.
+        Slide s = slides[n];
+        POINT p = {(int)(s.track.l + x), (int)((s.thumb.t + s.thumb.b) / 2)};
+        mouseMove(p, 0);
+        MUST(hot == key);
+        mouseDown(p, 0, 0);
+        MUST(pressed == key && pop.kind == popup && fabsf(*where - early) < 1); // Taking hold alone moves nothing.
+        p.x = 1; // Off the bar sideways it keeps its hold.
+        p.y = (int)s.track.b + 500;
+        mouseMove(p, MK_LBUTTON);
+        drawNow();
+        MUST(*where > early && fabs(slides[n].thumb.b - slides[n].track.b) < 1.5);
+        p.y = (int)s.track.t - 500;
+        mouseMove(p, MK_LBUTTON);
+        drawNow();
+        MUST(*where == 0 && pop.kind == popup);
+        mouseUp(p);
+        MUST(!pressed && pop.kind == popup);
+        early = 0;
+    }
+    POINT end = {(int)slides[n].track.r - 2, (int)slides[n].track.b - 2};
+    mouseDown(end, 0, 0);
+    mouseUp(end);
+    drawNow();
+    MUST(*where > 0 && pop.kind == popup);
+    setHot(0);
+}
+static U headOf(const WCHAR *tail) { // The row of the group that this worktree is in.
+    U i = rowOfTree(tail);
+    while (!glade.row[i].head)
+        i--;
+    return i;
+}
+static void pageProjects(void) { // The same list by project.
+    pickGlade(rowOfTree(L"ahead"));
+    run(CMD_TREES_GROUP, 1);
+    drawNow();
+    MUST(treesByProject && glade.rows == 22 && chosenTree() == treeAt(L"ahead") && glade.at == rowOfTree(L"ahead"));
+    U main_ = headOf(L"ahead"), side = headOf(L"side-new"), heads = 0;
+    for (U i = 0; i < glade.rows; i++) {
+        heads += glade.row[i].head;
+        if (!glade.row[i].head)
+            MUST(grove.tree[glade.row[i].tree].repo == grove.repo + glade.row[i].group);
+    }
+    MUST(heads == 2 && main_ != side && headOf(L"safe-05") == main_ && headOf(L"gone") == main_ && headOf(L"side-safe") == side);
+    MUST(findZone(KEY(K_CMD, CMD_TREES_TIDY)) && !findZone(KEY(K_CMD, CMD_TREES_TIDY))->off); // It moved to the top.
+    pageSizes();
+    // The tick of a project takes its safe ones, never those that need force, and leaves other projects alone.
+    tickTree(headOf(L"side-new"));
+    MUST(glade.ticks == 1 && treeAt(L"side-safe")->ticked);
+    tickTree(headOf(L"ahead"));
+    MUST(glade.ticks == 15 && glade.removes == 15 && !treeAt(L"ahead")->ticked && !treeAt(L"locked")->ticked && !treeAt(L"side-new")->ticked);
+    tickTree(headOf(L"side-new"));
+    MUST(glade.ticks == 14 && !treeAt(L"side-safe")->ticked && treeAt(L"safe-05")->ticked);
+    run(CMD_TREES_CLEAR, 0);
+    // Folding one project hides its own rows. By state it stays open.
+    focusKey = KEY(K_LIST, 6);
+    pickGlade(headOf(L"side-new"));
+    pressKey(VK_LEFT, 0, 0);
+    MUST(glade.rows == 20);
+    drawNow();
+    pickGlade(0);
+    run(CMD_TREES_GROUP, 0);
+    MUST(!treesByProject && glade.rows == 24 && rowOfTree(L"side-new"));
+    pickGlade(rowOfTree(L"side-new")); // Chosen, so its project opens again.
+    run(CMD_TREES_GROUP, 1);
+    MUST(glade.rows == 22);
+    run(CMD_TREES_GROUP, 0);
+    MUST(glade.rows == 24 && !glade.ticks);
+    drawNow();
 }
 static void pageSmoke(void) {
     WCHAR name[4600];
@@ -951,28 +1034,34 @@ static void pageSmoke(void) {
         phase = 2; // Also when step 0 came straight here.
         needTrees();
         pageLooks();
-        MUST(grove.n == 18 && glade.rows == 22 && !glade.ticks); // Nothing is ticked by itself.
+        MUST(grove.n == 20 && glade.rows == 24 && !glade.ticks); // Nothing is ticked by itself.
         MUST(findZone(KEY(K_CMD, CMD_TREES_REMOVE))->off && findZone(KEY(K_CMD, CMD_TREES_FORCE))->off);
         pageSizes();
+        glade.scroll = 0;
+        drawNow();
+        dragBar(SL_TREES, &glade.scroll);
+        pageProjects();
         // Select safe takes the safe ones and nothing else.
         run(CMD_TREES_SAFE, 0);
-        MUST(glade.ticks == 14 && glade.removes == 14 && !glade.forces && !treeAt(L"dirty")->ticked && !treeAt(L"ahead")->ticked && !treeAt(L"locked")->ticked);
+        MUST(glade.ticks == 15 && glade.removes == 15 && !glade.forces && !treeAt(L"dirty")->ticked && !treeAt(L"ahead")->ticked && !treeAt(L"locked")->ticked);
         for (U i = 0; i < glade.rows; i++) // The tick of a group exists for Safe only.
             if (glade.row[i].head && glade.row[i].group != T_SAFE)
                 tickTree(i);
-        MUST(glade.ticks == 14 && fell.phase == S_NONE);
+        MUST(glade.ticks == 15 && fell.phase == S_NONE);
         tickTree(rowOfTree(L"gone"));
-        MUST(glade.ticks == 14 && !treeAt(L"gone")->ticked);
+        MUST(glade.ticks == 15 && !treeAt(L"gone")->ticked);
         // The normal question. Enter and Esc both keep everything.
         for (int i = 0; i < 2; i++) {
             SetFocus(app);
             pressKey(VK_DELETE, 0, 0);
-            MUST(pop.kind == P_FELL && fell.kind == AX_REMOVE && fell.n == 14 && !pop.cur && pop.item[0].cmd == CMD_FELL_END && indexHeld());
+            MUST(pop.kind == P_FELL && fell.kind == AX_REMOVE && fell.n == 15 && !pop.cur && pop.item[0].cmd == CMD_FELL_END && indexHeld());
             pageSizes();
             speak(findZone(KEY(K_POPUP, 0)), name, len(name));
-            MUST(wcsstr(name, L"Remove 14 worktrees?") && wcsstr(name, L"keeps their branches"));
+            MUST(wcsstr(name, L"Remove 15 worktrees?") && wcsstr(name, L"keeps their branches"));
+            if (!i)
+                dragBar(SL_FELL, &fell.scroll); // The question stays open.
             pressKey(i ? VK_RETURN : VK_ESCAPE, 0, 0);
-            MUST(!pop.kind && fell.phase == S_NONE && !indexHeld() && there(L"safe-00") && glade.ticks == 14);
+            MUST(!pop.kind && fell.phase == S_NONE && !indexHeld() && there(L"safe-00") && glade.ticks == 15);
         }
         run(CMD_TREES_CLEAR, 0);
         MUST(!glade.ticks);
@@ -1029,7 +1118,7 @@ static void pageSmoke(void) {
         run(CMD_TREES_CLEAR, 0);
         run(CMD_TREES_SAFE, 0);
         run(CMD_TREES_REMOVE, 0);
-        MUST(fell.n == 14);
+        MUST(fell.n == 15);
         pageRuns();
         MUST(!there(L"safe-00") && !there(L"safe-13") && hasBranch(L"main", L"safe-07") && there(L"main\\a.txt"));
         cancelPopup();
@@ -1041,11 +1130,30 @@ static void pageSmoke(void) {
         pageRuns();
         MUST(!there(L"main\\.git\\worktrees\\gone") && hasBranch(L"main", L"gone"));
         cancelPopup();
+        return;
+    case 4:
+        // One that the scan never saw, as on another drive, counts in what came back.
+        sprout(L"main", L"late", L"late");
+        putFolder(L"late\\node_modules");
+        putFolder(L"late\\node_modules\\a");
+        putFile(L"late\\node_modules\\a\\big.js", 300000);
+        writeText(L"late\\new.txt", "new\n");
+        MUST(!busy && !fellHolds());
+        findTrees();
+        pageLooks();
+        tickTree(rowOfTree(L"late"));
+        tickTree(rowOfTree(L"side-new")); // The scan did see this one.
+        run(CMD_TREES_FORCE, 0);
+        MUST(fell.n == 2 && fell.frees >= 300000);
+        run(CMD_FELL_AGREE, 0);
+        pageRuns();
+        MUST(!there(L"late") && !there(L"side-new") && fell.frees >= 300000);
+        cancelPopup();
         for (U i = 1; i < db.n; i++) { // The index has forgotten what is gone.
             WCHAR path[CAP];
             MUST(bit(removed, i) || !full(i, path) || (wcsncmp(path, inBed(L"safe-0"), wcslen(inBed(L"safe-0"))) && !wcsstr(path, L"\\worktrees\\safe-0")));
         }
-        puts("OK page: groups, sizes, ticks, both questions, a change stops force, results, index");
+        puts("OK page: groups, projects, scroll bars, sizes, ticks, both questions, a change stops force, results, index");
         PostQuitMessage(0);
     }
 }

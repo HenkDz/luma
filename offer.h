@@ -369,6 +369,7 @@ static void updateWords(WCHAR *title, WCHAR *body, int cap) {
         *title = *body = 0;
     }
 }
+static void slideNotes(double y) { up.scroll = (float)y; }
 static void drawUpdate(Box win) {
     WCHAR title[160], body[700], all[900];
     updateWords(title, body, len(body));
@@ -402,10 +403,7 @@ static void drawUpdate(Box win) {
         gfxWrap(up.offer.notes, -1, (Box){v.l + F(16), v.t + F(12) - up.scroll, v.l + F(16) + inner, 0}, type.body, ink.soft, 1);
         gfxPopClip();
         zone(KEY(K_FACT, 7), v, up.offer.notes, AS_TEXT);
-        if (up.all > list) {
-            float bar = max(F(24), list * list / up.all), t = v.t + (list - bar) * up.scroll / (up.all - list);
-            gfxRound((Box){v.r - F(7), t, v.r - F(3), t + bar}, F(2), contrast ? ink.text : 0xff5a5088);
-        }
+        slider(SL_NOTES, v, up.scroll, list, up.all, slideNotes);
     }
     float right = x + w - pad, by = pop.box.b - F(60);
     for (int i = 0; i < pop.count; i++) {

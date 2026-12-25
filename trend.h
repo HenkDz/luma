@@ -226,6 +226,7 @@ static void drawTrendNote(Box b, const WCHAR *icon, const WCHAR *title, const WC
     if (cmd)
         button(KEY(K_CMD, cmd), (Box){x - F(90), y + F(56) + h, x + F(90), y + F(92) + h}, NULL, label, PRIMARY, -1, 0);
 }
+static void slideTrend(double y) { trendTop = (int)(y + .5); }
 static void drawTrend(Box b) {
     card(b, F(12));
     trendFit = 0;
@@ -283,10 +284,7 @@ static void drawTrend(Box b) {
     for (int i = trendTop; i < (int)trendCount && i < trendTop + trendFit; i++)
         drawTrendRow(i, (Box){b.l, trendBody.t + (i - trendTop) * row, b.r, trendBody.t + (i - trendTop + 1) * row});
     gfxPopClip();
-    if ((int)trendCount > trendFit) {
-        float h = tall(trendBody), y = trendBody.t + h * trendTop / (int)trendCount;
-        gfxRound((Box){b.r - F(7), y, b.r - F(4), y + max(F(24), h * trendFit / (int)trendCount)}, F(1.5f), contrast ? ink.text : 0xff5a5088);
-    }
+    slider(SL_TREND, trendBody, trendTop, trendFit, trendCount, slideTrend);
 }
 // Under the map: what the colors mean, with the total of each.
 static void drawLegend(Box b) {

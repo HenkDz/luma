@@ -428,6 +428,7 @@ static void drawTray(Box b) {
     swprintf(both, len(both), L"%ls. %ls", s, line);
     zone(KEY(K_FACT, 11), (Box){b.l, b.t, right, b.b}, keep(both), AS_TEXT);
 }
+static void slideTidy(double y) { scrollTidy((float)y); }
 static void drawTidy(Box b) {
     card(b, F(12));
     tidyBody = (Box){0};
@@ -497,10 +498,7 @@ static void drawTidy(Box b) {
         }
     }
     gfxPopClip();
-    if (tidyTall > tidyPage()) {
-        float h = tall(tidyBody), y = tidyBody.t + h * tidyScroll / tidyTall;
-        gfxRound((Box){b.r - F(7), y, b.r - F(4), y + max(F(24), h * tidyPage() / tidyTall)}, F(1.5f), contrast ? ink.text : 0xff5a5088);
-    }
+    slider(SL_TIDY, tidyBody, tidyScroll, tidyPage(), tidyTall, slideTidy);
     drawTray(tray);
 }
 // Under the map: what the colors mean.

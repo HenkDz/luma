@@ -133,6 +133,39 @@ static void button(U key, Box b, const WCHAR *icon, const WCHAR *label, int styl
     if (focused(key))
         ring(grow4(b, F(2), F(2)), radius + F(2));
 }
+// Scroll bars. Each frame a list says where it stands, and the bar calls back while it is dragged. The strip that
+// takes the pointer is wider than the bar, and the bar grows as soon as the pointer is on it.
+enum { SL_ROWS, SL_TYPES, SL_TREND, SL_TIDY, SL_TREES, SL_ITEMS, SL_LINES, SL_FELL, SL_SWEEP, SL_NOTES, SLIDES };
+typedef struct {
+    Box track, thumb;
+    double most;
+    void (*to)(double);
+} Slide;
+static Slide slides[SLIDES];
+static float grabbed; // Distance from the thumb's top, or from the divider.
+static void slider(U n, Box b, double where, double page_, double all, void (*to)(double)) { // After the rows: the last zone wins.
+    Slide *s = slides + n;
+    double most = all - page_;
+    *s = (Slide){0};
+    if (most <= 0 || tall(b) < F(12))
+        return;
+    U key = KEY(K_SCROLL, n);
+    float h = tall(b), size = min(h, max(F(28), (float)(h * page_ / all))), heat = pressed == key ? 1 : warmth(key), w = F(3) + F(6) * heat;
+    float y = b.t + (h - size) * (float)max(0, min(1, where / most));
+    *s = (Slide){{b.r - F(16), b.t, b.r, b.b}, {b.r - F(16), y, b.r, y + size}, most, to};
+    zone(key, s->track, NULL, AS_GRAPHIC);
+    if (heat > 0 && !contrast)
+        gfxRound((Box){b.r - F(4) - w, b.t + F(2), b.r - F(4), b.b - F(2)}, w / 2, blend(ink.panel, ink.lifted, heat));
+    gfxRound((Box){b.r - F(4) - w, y + F(2), b.r - F(4), y + size - F(2)}, w / 2,
+             pressed == key ? ink.violet : contrast ? ink.text : blend(0xff5a5088, ink.violet, heat * .5f));
+}
+static void slideTo(U n, float y) { // The pointer is at y.
+    const Slide *s = slides + n;
+    double room = tall(s->track) - tall(s->thumb);
+    if (s->to && room > 1)
+        s->to(max(0, min(1, (y - grabbed - s->track.t) / room)) * s->most);
+    redraw();
+}
 static void meter(Box b, float part, Ink c) {
     float r = tall(b) / 2;
     gfxRound(b, r, contrast ? ink.night : 0xff2f2955);

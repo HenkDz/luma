@@ -448,22 +448,11 @@ static void drawRow(RowView *v, Box r, int even) {
         }
     }
 }
-static Box thumb;
-static void drawScrollbar(Box b) {
-    double limit = scrollLimit(), at = scrollPos + glideAt(&drift);
-    thumb = (Box){0};
-    if (limit <= 0)
-        return;
-    double page = tall(b), all = limit + page;
-    float h = max(F(28), (float)(page * page / all)), y = b.t + (float)((page - h) * (at / limit));
-    y = max(b.t, min(y, b.b - h));
-    U key = KEY(K_SCROLL, 0);
-    float w = F(3) + F(3) * (pressed == key ? 1 : warmth(key));
-    thumb = (Box){b.r - F(12), y, b.r, y + h};
-    zone(key, (Box){b.r - F(12), b.t, b.r, b.b}, NULL, AS_GRAPHIC);
-    gfxRound((Box){b.r - F(4) - w, y + F(2), b.r - F(4), y + h - F(2)}, w / 2,
-             pressed == key ? ink.violet : contrast ? ink.text : 0xff5a5088);
+static void slideRows(double y) {
+    drift = (Glide){0};
+    scrollPos = y;
 }
+static void drawScrollbar(Box b) { slider(SL_ROWS, b, scrollPos + glideAt(&drift), tall(b), scrollLimit() + tall(b), slideRows); }
 static void drawList(Box b) {
     card(b, F(12));
     Box inner = {b.l, b.t, b.r, b.t + F(36)};

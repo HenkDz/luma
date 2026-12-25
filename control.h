@@ -592,7 +592,7 @@ static void activate(U key) {
         break;
     case K_TREE:
         if (arg < glade.rows && glade.row[arg].head)
-            shutGroup(glade.row[arg].group, !glade.shut[glade.row[arg].group]);
+            shutGroup(glade.row[arg].group, !groupShut(glade.row[arg].group));
         else
             pickGlade(arg);
         break;
@@ -1018,7 +1018,6 @@ static int pressKey(int vk, int mods, int repeat) {
 }
 
 // Mouse ------------------------------------------------------------------------------------
-static float grabbed; // Distance from the thumb's top, or from the divider.
 static void setHot(U key) {
     if (key == hot)
         return;
@@ -1045,11 +1044,7 @@ static U under(POINT p) {
 static void mouseMove(POINT p, int buttons) {
     mouse = p;
     if (buttons & MK_LBUTTON && KIND(pressed) == K_SCROLL) {
-        double room = tall(listBody) - tall(thumb);
-        drift = (Glide){0};
-        if (room > 1)
-            scrollPos = max(0, min(1, (p.y - grabbed - listBody.t) / room)) * scrollLimit();
-        redraw();
+        slideTo(ARG(pressed), (float)p.y);
         return;
     }
     if (buttons & MK_LBUTTON && KIND(pressed) == K_SPLIT) {
@@ -1070,9 +1065,9 @@ static void mouseMove(POINT p, int buttons) {
 static void mouseDown(POINT p, int mods, int twice) {
     keyboardUsed = 0;
     U key = under(p);
-    if (pop.kind == P_UPDATE && updateBusy() && KIND(key) != K_ITEM)
+    if (pop.kind == P_UPDATE && updateBusy() && KIND(key) != K_ITEM && KIND(key) != K_SCROLL)
         return; // A stray click must not cancel a download.
-    if (pop.kind && KIND(key) != K_ITEM && KIND(key) != K_POPUP && KIND(key) != K_FACT) {
+    if (pop.kind && KIND(key) != K_ITEM && KIND(key) != K_POPUP && KIND(key) != K_FACT && !(modal() && KIND(key) == K_SCROLL)) {
         int was = pop.kind;
         cancelPopup();
         if (was != P_SUGGEST)
@@ -1089,8 +1084,10 @@ static void mouseDown(POINT p, int mods, int twice) {
         focusKey = key;
     switch (KIND(key)) {
     case K_SCROLL:
-        grabbed = within(thumb, p) || p.y == thumb.t ? p.y - thumb.t : tall(thumb) / 2;
-        mouseMove(p, MK_LBUTTON);
+        grabbed = p.y - slides[ARG(key)].thumb.t;
+        if (grabbed < 0 || grabbed > tall(slides[ARG(key)].thumb)) // Beside the thumb: its middle comes here.
+            grabbed = tall(slides[ARG(key)].thumb) / 2;
+        slideTo(ARG(key), (float)p.y);
         break;
     case K_SPLIT:
         grabbed = p.x - (at.grip.l + at.grip.r) / 2;
@@ -1272,7 +1269,7 @@ static void wheel(POINT p, int delta) {
         wheelGlade(p, delta);
         return;
     }
-    if (within(typeArea, p) && wide(at.types) > 0)
+    if ((within(typeArea, p) || hot == KEY(K_SCROLL, SL_TYPES)) && wide(at.types) > 0)
         typeOffset = max(0, typeOffset + lines), redraw();
     else if (within(at.map, p) && !busy) {
         int i = tileAt(p);

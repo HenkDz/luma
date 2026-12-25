@@ -234,6 +234,7 @@ static void fillPalette(void) {
         OFFER(CMD_VIEW_TREES, 0, L"\xe8f1", L"Git worktrees: see and remove them", L"Ctrl+6");
         if (view == V_TREES) {
             OFFER(CMD_TREES_SAFE, 0, L"\xe73a", L"Select safe worktrees", NULL);
+            OFFER(CMD_TREES_GROUP, !treesByProject, L"\xe8b7", treesByProject ? L"Group worktrees by state" : L"Group worktrees by project", NULL);
             OFFER(CMD_TREES_AGAIN, 0, L"\xe72c", L"Check the worktrees again", NULL);
             OFFER(CMD_TREES_TIDY, 0, L"\xe74c", L"Tidy up worktrees whose folder is gone...", NULL);
         }

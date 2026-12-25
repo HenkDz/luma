@@ -54,6 +54,7 @@ static void typeCell(int i, Box b, Q total, int roomy) {
     if (focused(key))
         ring(b, F(6));
 }
+static void slideTypes(double y) { typeOffset = (int)(y + .5); }
 static void typeGrid(Box b, Q total, float cellWidth, int roomy) {
     float row = F(26);
     int across = max(1, (int)((wide(b) + F(6)) / cellWidth)), down = max(1, (int)(tall(b) / row));
@@ -71,11 +72,7 @@ static void typeGrid(Box b, Q total, float cellWidth, int roomy) {
                 typeCell(i, (Box){x, y, x + w, y + row - F(1)}, total, roomy);
             }
         }
-    if (rows > down) {
-        float h = tall(b), part = (float)down / rows, y = b.t + (h * typeOffset) / rows;
-        gfxRound((Box){b.r + F(5), y, b.r + F(8), y + max(F(14), h * part)}, F(1.5f),
-                 contrast ? ink.text : 0xff5a5088);
-    }
+    slider(SL_TYPES, (Box){b.l, b.t, b.r + F(12), b.b}, typeOffset, down, rows, slideTypes);
     if (!kindCount)
         text(b, L"No file extensions in this scan", type.body, ink.soft, TEXT_CENTER);
 }

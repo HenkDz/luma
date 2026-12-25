@@ -11,7 +11,7 @@ enum { // Commands. The palette, menus, keys and buttons all go through run().
     CMD_UPDATES, CMD_UPDATES_ON, CMD_UPDATES_OFF, CMD_UPDATE_CHECK, CMD_UPDATE_SHOW, CMD_UPDATE_GET, CMD_UPDATE_LATER, CMD_UPDATE_SKIP,
     CMD_UPDATE_CANCEL, CMD_UPDATE_PAGE,
     CMD_TREES_AGAIN, CMD_TREES_STOP, CMD_TREES_SAFE, CMD_TREES_CLEAR, CMD_TREES_REMOVE, CMD_TREES_FORCE, CMD_TREES_SLIM, CMD_TREES_TIDY, CMD_TREES_SHOW,
-    CMD_TREES_COPY, CMD_TREES_PICK, CMD_FELL_GO, CMD_FELL_STOP, CMD_FELL_END, CMD_FELL_AGREE, CMD_FELL_OWN, CMD_FELL_AGAIN,
+    CMD_TREES_COPY, CMD_TREES_PICK, CMD_TREES_GROUP, CMD_FELL_GO, CMD_FELL_STOP, CMD_FELL_END, CMD_FELL_AGREE, CMD_FELL_OWN, CMD_FELL_AGAIN,
     CMD_SELECTION = 300 // From here on: actions on the selection, see actions.h.
 };
 typedef struct {
@@ -30,6 +30,7 @@ static struct {
     int danger;
     U answer; // What Yes runs.
 } pop;
+static int treesByProject; // How the Worktrees view groups its list.
 static WCHAR rootsSeen[6][CAP > 520 ? 520 : CAP];
 static int rootsCount;
 static void run(U cmd, U arg);

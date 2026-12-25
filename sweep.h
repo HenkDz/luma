@@ -580,6 +580,7 @@ static void scrollSweep(float by) {
     sweep.scroll = max(0, sweep.scroll + by);
     redraw();
 }
+static void slideSweep(double y) { sweep.scroll = (float)y; }
 static void drawSweep(Box win) {
     float w = min(F(820), wide(win) - F(40)), pad = F(26), x = (win.l + win.r - w) / 2;
     WCHAR title[160], body[600], size[40], all[900];
@@ -629,10 +630,7 @@ static void drawSweep(Box win) {
         zone(KEY(K_FACT, 4000 + min(i, 100000)), (Box){r.l, max(r.t, view_.t), r.r, min(r.b, view_.b)}, keep(all), AS_TEXT);
     }
     gfxPopClip();
-    if (sweep.all > list) {
-        float bar = max(F(24), list * list / sweep.all), at_ = view_.t + (list - bar) * sweep.scroll / (sweep.all - list);
-        gfxRound((Box){view_.r - F(7), at_, view_.r - F(3), at_ + bar}, F(2), contrast ? ink.text : 0xff5a5088);
-    }
+    slider(SL_SWEEP, view_, sweep.scroll, list, sweep.all, slideSweep);
     float right = x + w - pad, by = pop.box.b - F(58);
     for (int i = 0; i < pop.count; i++) { // "No" is first and sits on the right, where Enter lands.
         Item *it = pop.item + i;
