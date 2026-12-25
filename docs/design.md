@@ -176,6 +176,9 @@ Until 0.8 Luma never used the network. Now it does, for its own updates and noth
 6. The old window closes. The new program renames its own file over Luma.exe, in one step of the file system.
 
 Until step 6 the old Luma.exe has not been touched, so the way back is to delete the new file. There is no moment without a Luma.exe and no backup copy to restore.
+If the old window crashes in step 5, one of two things happens. The new program looks at who started it before anything else. When the old one is
+already dead by then, the new one ends, the old Luma.exe stays, and the next start removes the leftover. When the old one dies later, the new one was
+already accepted and finishes the update alone. Luma.exe is whole both times.
 If another program holds Luma.exe in step 6, the new version runs under its temporary name and keeps trying. Clean-up only removes the file
 named in `update-file.txt`, and only if the name has the exact form Luma gives and it is a plain file.
 
@@ -219,5 +222,7 @@ in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe 
 - **Links first.** `git worktree remove` can empty the target of a junction in an ignored folder. Luma takes junctions off before Git runs and puts them back if Git refuses.
 - **Foreign code stays off.** A repository's settings can name programs. Luma runs Git with hooks, monitors, filters, external diffs and pagers
   switched off, without a shell, and with a time limit.
+- **Settings as the worktree sees them.** A condition in the settings can add a filter for one worktree only. So Luma asks for the names from that
+  worktree's own Git folder, each time, and keeps Git out of it when a name cannot be passed on byte for byte.
 - **Missing is not gone.** A folder is gone only when its drive is there and the folder is not.
 - **Cost.** Four workers. Nothing runs until the view is opened.

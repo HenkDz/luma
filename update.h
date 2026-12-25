@@ -289,6 +289,11 @@ static int startNew(const WCHAR *file, HANDLE lock) {
         if (UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pass, sizeof pass, NULL, NULL) &&
             CreateProcessW(file, cmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo, &pi)) {
             stopPoint(6);
+#ifdef LUMA_TEST
+            if (rig.stop == 7)
+                WaitForSingleObject(rigMoment(), 20000);
+#endif
+            stopPoint(7);
             HANDLE any[] = {ready, pi.hProcess, up.cancel};
             AllowSetForegroundWindow(pi.dwProcessId);
             DWORD patience = 60000;
@@ -449,6 +454,10 @@ static int beginTaking(const WCHAR *arg) {
     for (int i = 0; i < 3; i++)
         if (!SetHandleInformation((HANDLE)h[i], HANDLE_FLAG_INHERIT, 0))
             return 0;
+#ifdef LUMA_TEST
+    if (rig.stop == 6)
+        WaitForSingleObject(taking.old, 20000);
+#endif
     int ok = imagePath(GetCurrentProcess(), own) && imagePath(taking.old, taking.target) && isUpdateName(own) && sameFolder(own, taking.target) &&
              _wcsicmp(own, taking.target);
     if (ok) {
@@ -459,6 +468,12 @@ static int beginTaking(const WCHAR *arg) {
             CloseHandle(f);
     }
     free(own);
+#ifdef LUMA_TEST
+    if (rig.stop == 7 && ok) {
+        SetEvent(rigMoment());
+        WaitForSingleObject(taking.old, 20000);
+    }
+#endif
     return ok;
 }
 static int swapNow(void) {

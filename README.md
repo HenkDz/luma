@@ -1,6 +1,6 @@
-# Luma for Windows x64 - 0.9.1
+# Luma for Windows x64 - 0.10.0
 
-See what fills a disk, find files at once, see what changed, and clean up what can be made again. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
+See what fills a disk, find files at once, see what changed, and clean up what can be made again and Git worktrees that are no longer needed. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
 
 ## Download
 Get **Luma.exe** from the [latest release](https://github.com/HenkDz/luma/releases/latest), put it anywhere and start it. To remove it, delete it and the folder `%LOCALAPPDATA%\Luma`, which holds your answers and any saved scans.
@@ -16,6 +16,8 @@ From 0.9.0 on Luma can update itself, see [Updates](#updates). Version 0.8.0 and
 ```
 
 ![Cleanup: what may be worth removing, why, and how to get it back](docs/images/cleanup.png)
+
+![Worktrees: which can go, why, and what would be lost](docs/images/worktrees.png)
 
 ![What changed since last week, as a list and on the map](docs/images/changes.png)
 
@@ -88,7 +90,7 @@ Each row has the size, the branch, the date of the last commit, and how much of 
 
 **Slim** keeps the worktree and moves only its dependencies and build output to the Recycle Bin, by the rules of Cleanup. A folder that holds a file Git tracks stays. **Tidy** drops entries whose folder is gone, after showing them.
 
-Repositories are treated as untrusted: Luma switches off their hooks, file monitors, filters, external diff programs and pagers, and does not change your Git settings. Links inside a worktree are removed as links; what they point to stays.
+Repositories are treated as untrusted: Luma switches off their hooks, file monitors, filters, external diff programs and pagers, and does not change your Git settings. When a repository names a filter that Luma cannot switch off, Git does not look into that worktree and Luma does not remove it. Links inside a worktree are removed as links; what they point to stays.
 
 Limits: Luma cannot see which files a program of another Windows account, or one with admin rights, has open. Because filters are off, a file that uses one, such as Git LFS, can appear as changed. Commits that only the reflog of a detached worktree knows are not counted. Worktrees on network paths, and worktrees that hold another worktree, cannot be removed here. Up to 80 worktrees can be force deleted at once. Lists stop at 200 commits, and differences at 2 MB or 20,000 lines.
 
