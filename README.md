@@ -1,4 +1,4 @@
-# Luma for Windows x64 - 0.10.0
+# Luma for Windows x64 - 0.11.0
 
 See what fills a disk, find files at once, see what changed, and clean up what can be made again and Git worktrees that are no longer needed. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
 
