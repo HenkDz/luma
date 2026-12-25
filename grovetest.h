@@ -1133,6 +1133,72 @@ static U headOf(const WCHAR *tail) { // The row of the group that this worktree 
         i--;
     return i;
 }
+static void pageRanges(void) { // Shift, the tick of Check first, and the menu that selects.
+    static const int what[] = {CMD_TREES_SAFE, CMD_TREES_LOOKS, CMD_TREES_LEAN};
+    U first = rowOfTree(L"safe-00"), last = 0, look = 0, looks = 0;
+    for (U i = 0; i < glade.rows; i++) {
+        const GladeRow *r = glade.row + i;
+        if (r->head)
+            continue;
+        first = groupOfTree(grove.tree + r->tree) == T_SAFE ? min(first, i) : first;
+        last = groupOfTree(grove.tree + r->tree) == T_SAFE ? max(last, i) : last;
+        if (groupOfTree(grove.tree + r->tree) == T_LOOK)
+            look = look ? look : i, looks += wayOf(grove.tree + r->tree) != WAY_NEVER;
+    }
+    MUST(last > first + 5 && look == last + 2 && looks > 1);
+    run(CMD_TREES_CLEAR, 0);
+    SetFocus(app);
+    focusKey = KEY(K_LIST, 6);
+    pickGlade(first + 1);
+    pressKey(VK_DOWN, SHIFT, 0);
+    pressKey(VK_DOWN, SHIFT, 0);
+    MUST(glade.ticks == 3 && glade.at == first + 3 && grove.tree[glade.row[first + 1].tree].ticked);
+    pressKey(VK_UP, SHIFT, 0); // Shorter again, then past its start to the other side.
+    MUST(glade.ticks == 2 && !grove.tree[glade.row[first + 3].tree].ticked);
+    pressKey(VK_UP, SHIFT, 0);
+    pressKey(VK_UP, SHIFT, 0);
+    MUST(glade.ticks == 2 && grove.tree[glade.row[first].tree].ticked && !grove.tree[glade.row[first + 2].tree].ticked);
+    run(CMD_TREES_CLEAR, 0);
+    glade.scroll = 0;
+    drawNow();
+    for (int i = 0; i < 2; i++) { // The tick box, then the row. The first click without Shift, the next with it.
+        Box a = boxOf(KEY(i ? K_TREE : K_PICK, first)), b = boxOf(KEY(i ? K_TREE : K_PICK, first + 2));
+        mouseDown((POINT){(int)(a.l + a.r) / 2, (int)(a.t + a.b) / 2}, 0, 0);
+        mouseUp((POINT){0, 0});
+        mouseDown((POINT){(int)(b.l + b.r) / 2, (int)(b.t + b.b) / 2}, SHIFT, 0);
+        mouseUp((POINT){0, 0});
+        MUST(glade.ticks == 3 && glade.at == first + 2);
+        if (i)
+            break;
+        tickTree(first); // Cleared: Shift now clears as well.
+        tickRange(first + 2);
+        MUST(!glade.ticks);
+    }
+    tickRange(look); // Over a heading, into the next group.
+    MUST(grove.tree[glade.row[look].tree].ticked == (wayOf(grove.tree + glade.row[look].tree) != WAY_NEVER) && glade.ticks >= last - first + 1);
+    pickGlade(first);
+    tickRange(glade.rows - 1);
+    MUST(!treeAt(L"gone")->ticked); // Never one that no button could take.
+    run(CMD_TREES_CLEAR, 0);
+    tickTree(headOf(L"ahead"));
+    MUST(glade.ticks == looks && glade.forces && glade.removes + glade.forces == looks && treeAt(L"ahead")->ticked && !treeAt(L"locked")->ticked);
+    tickTree(headOf(L"ahead"));
+    MUST(!glade.ticks);
+    drawNow();
+    activate(KEY(K_CMD, CMD_TREES_CHOOSE));
+    MUST(pop.kind == P_MENU && pop.count == 4);
+    drawNow();
+    checkZones();
+    cancelPopup();
+    for (int k = 0; k < len(what); k++) {
+        U n = takable(k);
+        run(what[k], 0);
+        MUST(glade.ticks == n && !treeAt(L"locked")->ticked && (k != TAKE_LOOK || n == looks));
+        for (U i = 0; i < grove.n; i++)
+            MUST(!grove.tree[i].ticked || k != TAKE_SLIM || slimmable(grove.tree + i));
+        run(CMD_TREES_CLEAR, 0);
+    }
+}
 static void pageProjects(void) { // The same list by project.
     pickGlade(rowOfTree(L"ahead"));
     run(CMD_TREES_GROUP, 1);
@@ -1190,11 +1256,12 @@ static void pageSmoke(void) {
         drawNow();
         dragBar(SL_TREES, &glade.scroll);
         pageProjects();
+        pageRanges();
         // Select safe takes the safe ones and nothing else.
         run(CMD_TREES_SAFE, 0);
         MUST(glade.ticks == 15 && glade.removes == 15 && !glade.forces && !treeAt(L"dirty")->ticked && !treeAt(L"ahead")->ticked && !treeAt(L"locked")->ticked);
-        for (U i = 0; i < glade.rows; i++) // The tick of a group exists for Safe only.
-            if (glade.row[i].head && glade.row[i].group != T_SAFE)
+        for (U i = 0; i < glade.rows; i++) // The tick of a group exists for Safe and Check first only.
+            if (glade.row[i].head && glade.row[i].group != T_SAFE && glade.row[i].group != T_LOOK)
                 tickTree(i);
         MUST(glade.ticks == 15 && fell.phase == S_NONE);
         tickTree(rowOfTree(L"gone"));
@@ -1311,6 +1378,10 @@ static void pageSmoke(void) {
         tickTree(rowOfTree(L"locked"));
         drawNow();
         MUST(glade.slims == 1 && !findZone(KEY(K_CMD, CMD_TREES_SLIMS))->off);
+        run(CMD_TREES_CLEAR, 0);
+        run(CMD_TREES_LEAN, 0);
+        MUST(glade.ticks == 1 && treeAt(L"side-new")->ticked);
+        tickTree(rowOfTree(L"locked"));
         activate(KEY(K_CMD, CMD_TREES_SLIMS));
         MUST(pop.kind == P_FELL && fell.kind == AX_SLIM && fell.n == 2 && !pop.cur && !pop.item[1].off && !needsWord());
         drawNow();

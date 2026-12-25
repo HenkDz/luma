@@ -380,11 +380,23 @@ static void runGlade(U cmd, U arg) {
         break;
     case CMD_TREES_SAFE:
         if (view == V_TREES && !fellHolds())
-            tickSafeTrees(1, ALL), sayTrees(L"Selected the safe ones");
+            tickMany(TAKE_SAFE, 1, ALL), sayTrees(L"Selected the safe ones");
+        break;
+    case CMD_TREES_LOOKS:
+        if (view == V_TREES && !fellHolds())
+            tickMany(TAKE_LOOK, 1, ALL), sayTrees(L"Selected those under Check first");
+        break;
+    case CMD_TREES_LEAN:
+        if (view == V_TREES && !fellHolds())
+            tickMany(TAKE_SLIM, 1, ALL), sayTrees(L"Selected those that can be slimmed");
+        break;
+    case CMD_TREES_CHOOSE:
+        chooseMenu();
         break;
     case CMD_TREES_CLEAR:
         for (U i = 0; i < grove.n && !fellHolds(); i++)
             grove.tree[i].ticked = 0;
+        glade.anchor = glade.reach = 0;
         tallyTrees();
         break;
     case CMD_TREES_PICK:

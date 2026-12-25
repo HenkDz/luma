@@ -217,7 +217,8 @@ in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe 
 - **Two orders, one rule.** By project only changes the grouping. The tick of a project takes its Safe worktrees, never one that needs force.
 - **The row says why.** One leading reason per worktree. The preview shows the rest.
 - **Two ways out, far apart.** Remove takes what loses nothing. Force delete has its own button, its own question and a tick to agree, and
-  is never part of Select safe. Nothing is ticked when the view opens, unlike Cleanup, because there is no Recycle Bin here.
+  is never what the tick of a project means. Only a choice that says so ticks what needs force: the heading of Check first, two entries of
+  Select..., and Shift over the rows themselves. Nothing is ticked when the view opens, unlike Cleanup, because there is no Recycle Bin here.
 - **Say what is really lost.** A branch keeps its commits, so they are not listed as lost. Those of a detached worktree are, when nothing else holds them.
 - **Check late.** Each worktree is looked at again right before it goes. For force, a digest of every changed and ignored file must be the one that was shown.
 - **A mark is a promise about a folder, not about its files.** Names of keys, databases and documents still count inside a marked folder. One of them keeps the whole folder out of Slim.

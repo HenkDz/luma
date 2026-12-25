@@ -23,6 +23,8 @@ static struct {
     Peek *commits, *file;
     U wantCommits, wantFile;
     U ticks, removes, forces, slims; // Ticked, and how many of them each button takes.
+    U anchor, reach;            // For Shift: the tree it counts from plus one, and the row it last went to plus one.
+    int anchorOff;              // That one was cleared, so Shift clears too.
     U back;                     // Chosen before its project was looked at again, plus one.
     Q tickSize;
 } glade = {.itemAt = ALL};
@@ -93,6 +95,7 @@ static void listGlade(void) {
     glade.row = NULL;
     glade.rows = 0;
     glade.tall = 0;
+    glade.reach = 0;
     if (!rows || !sorted) {
         free(rows);
         free(sorted);
@@ -282,6 +285,8 @@ static void pickGlade(U row) {
     glade.at = row;
     showGladeRow();
     announce(KEY(K_TREE, row));
+    if (!glade.row[row].head)
+        glade.anchor = glade.row[row].tree + 1, glade.anchorOff = glade.reach = 0;
     U was = glade.sel;
     glade.sel = glade.row[row].head ? 0 : glade.row[row].tree + 1;
     if (was != glade.sel)
@@ -322,15 +327,28 @@ static void sayTrees(const WCHAR *first) {
         swprintf(s, len(s), L"%ls. Nothing is ticked", first);
     say(s);
 }
-static int safeIn(const Tree *t, U g) { // Is it one that the tick of this group takes? ALL: of every group.
-    return t->ready && !t->dropped && groupOfTree(t) == T_SAFE && wayOf(t) == WAY_REMOVE && (g == ALL || groupKey(t) == g);
+enum { TAKE_SAFE, TAKE_LOOK, TAKE_SLIM };
+static int slimmable(const Tree *t);
+static int takes(int what, const Tree *t, U g) { // Is it one that this choice ticks? g: in this group only, or ALL.
+    if (!t->ready || t->dropped || (g != ALL && groupKey(t) != g))
+        return 0;
+    return what == TAKE_SAFE ? groupOfTree(t) == T_SAFE && wayOf(t) == WAY_REMOVE : wayOf(t) != WAY_NEVER && (what == TAKE_LOOK ? groupOfTree(t) == T_LOOK : slimmable(t));
 }
-static void tickSafeTrees(int on_, U g) { // Safe ones only, whatever the search shows. Never one that needs force.
+// The tick of a project means its safe ones. That of Check first says what it takes, so it may take them.
+static int headTakes(U g) { return !treesByProject && g == T_LOOK ? TAKE_LOOK : TAKE_SAFE; }
+static U takable(int what) {
+    U n = 0;
+    for (U i = 0; i < grove.n; i++)
+        n += takes(what, grove.tree + i, ALL) && treeFits(grove.tree + i);
+    return n;
+}
+static void tickMany(int what, int on_, U g) { // Ticks only what the search shows.
     for (U i = 0; i < grove.n; i++) {
         Tree *t = grove.tree + i;
-        if (safeIn(t, g) && (!on_ || treeFits(t)))
+        if (takes(what, t, g) && (!on_ || treeFits(t)))
             t->ticked = (BYTE)on_;
     }
+    glade.anchor = glade.reach = 0;
     tallyTrees();
 }
 static void tickTree(U row) {
@@ -340,24 +358,72 @@ static void tickTree(U row) {
     Tree *t = r->head ? NULL : grove.tree + r->tree;
     int on_;
     if (r->head) {
-        U safe = 0;
+        U can = 0;
+        int what = headTakes(r->group);
         on_ = 0;
         for (U i = 0; i < grove.n; i++)
-            if (safeIn(grove.tree + i, r->group) && treeFits(grove.tree + i))
-                safe++, on_ |= !grove.tree[i].ticked;
-        if (!safe) {
+            if (takes(what, grove.tree + i, r->group) && treeFits(grove.tree + i))
+                can++, on_ |= !grove.tree[i].ticked;
+        if (!can) {
             if (treesByProject)
                 say(L"This project has no safe worktree. Tick the others one by one.");
             return;
         }
-        tickSafeTrees(on_, r->group);
+        tickMany(what, on_, r->group);
     } else if (wayOf(t) == WAY_NEVER) {
         say(groupOfTree(t) == T_GONE ? L"Only Git's record is left. Tidy up drops it." : L"Luma cannot remove this one. Its reasons are on the right.");
         return;
-    } else
+    } else {
         on_ = t->ticked ^= 1;
+        glade.anchor = r->tree + 1, glade.anchorOff = !on_, glade.reach = 0;
+    }
     tallyTrees();
     sayTrees(on_ ? L"Ticked" : L"No longer ticked");
+}
+// With Shift: all rows from the last one chosen or ticked to this one get what that one got. Folded rows are not touched.
+static void tickRange(U row) {
+    if (row >= glade.rows || fellHolds())
+        return;
+    U from = ALL, anchor = glade.anchor, reach = glade.reach;
+    for (U i = 0; i < glade.rows && anchor; i++)
+        if (!glade.row[i].head && glade.row[i].tree + 1 == anchor)
+            from = i;
+    if (from == ALL) {
+        from = row, reach = 0;
+        glade.anchorOff = 0;
+        anchor = glade.row[row].head ? 0 : glade.row[row].tree + 1;
+    }
+    int on_ = !glade.anchorOff;
+    U lo = min(from, row), hi = max(from, row);
+    for (U i = 0; i < glade.rows; i++) {
+        Tree *t = glade.row[i].head ? NULL : grove.tree + glade.row[i].tree;
+        if (!t || wayOf(t) == WAY_NEVER)
+            continue;
+        if (i >= lo && i <= hi)
+            t->ticked = (BYTE)on_;
+        else if (on_ && reach && i >= min(from, reach - 1) && i <= max(from, reach - 1))
+            t->ticked = 0; // The range became shorter.
+    }
+    pickGlade(row);
+    glade.anchor = anchor, glade.reach = row + 1, glade.anchorOff = !on_;
+    tallyTrees();
+    sayTrees(on_ ? L"Ticked" : L"No longer ticked");
+}
+static void chooseMenu(void) {
+    static const WCHAR *names[] = {L"All safe ones", L"All under Check first", L"All that can be slimmed"};
+    static const int cmds[] = {CMD_TREES_SAFE, CMD_TREES_LOOKS, CMD_TREES_LEAN};
+    WCHAR s[80];
+    if (view != V_TREES || fellHolds())
+        return;
+    const Zone *z = findZone(KEY(K_CMD, CMD_TREES_CHOOSE));
+    openPopup(P_MENU, z ? z->box : (Box){glade.body.l + F(20), glade.body.t, glade.body.l + F(20), glade.body.t});
+    addHead(L"Tick, besides what is ticked now:");
+    for (int i = 0; i < len(names); i++) {
+        U n = takable(i);
+        swprintf(s, len(s), L"%ls (%u)", names[i], n);
+        addItem(cmds[i], 0, i == TAKE_SLIM ? L"\xe74c" : treeGroups[i == TAKE_SAFE ? T_SAFE : T_LOOK].icon, s, NULL)->off = !n;
+    }
+    pop.cur = 1;
 }
 // Keeping up --------------------------------------------------------------------------------------------------
 static void loseGlade(void) { // Another location, or a new look.
@@ -606,8 +672,9 @@ static void drawTreeRow(U i, Box r) {
             n++;
             state[groupOfTree(t)]++;
             sum += t->disk;
-            can += safeIn(t, v->group);
-            had += safeIn(t, v->group) && t->ticked;
+            int fits = takes(headTakes(v->group), t, v->group);
+            can += fits;
+            had += fits && t->ticked;
         }
         bytes(sum, a);
         swprintf(b, 60, L"%u", n);
@@ -622,7 +689,7 @@ static void drawTreeRow(U i, Box r) {
         swprintf(s, len(s), L"%ls, %ls worktrees, %ls, %ls%ls%.300ls", title, b, a, about, project ? L", " : L"", project && project->main ? project->main : L"");
         zone(key, r, keep(s), AS_ROW)->on = on_;
         if (can) {
-            swprintf(s, len(s), project ? L"All safe worktrees of %ls" : L"All safe worktrees", title);
+            swprintf(s, len(s), project ? L"All safe worktrees of %ls" : L"All worktrees under %ls", title);
             drawTick(KEY(K_PICK, i), tick, keep(s), had && had == can ? 1 : had ? 2 : 0, 0, lit);
         } else
             glyph((tick.l + tick.r) / 2, mid, project ? L"\xe8b7" : treeGroups[v->group].icon, type.icon, on(project ? ink.soft : groupInk(v->group), lit));
@@ -688,13 +755,13 @@ static void drawGladeTray(Box b) {
     right -= F(116);
     button(KEY(K_CMD, CMD_TREES_SLIMS), (Box){right - F(68), y, right, y + h}, NULL, L"Slim...", PLAIN, -1, !glade.slims || stop_);
     right -= F(76);
-    int fits = right - b.l > F(110); // In a narrow pane Select safe takes the place of Clear while nothing is ticked.
+    int fits = right - b.l > F(96), off = grove.phase == GROVE_FINDS || fellHolds(); // Else it stands above, beside Clear.
+    if (fits)
+        button(KEY(K_CMD, CMD_TREES_CHOOSE), (Box){b.l + F(14), y, b.l + F(92), y + h}, NULL, L"Select...", GHOST, -1, off);
     right = b.r - F(14);
-    if (fits || !glade.ticks) {
-        Box safe = fits ? (Box){b.l + F(14), y, b.l + F(110), y + h} : (Box){right - F(96), b.t + F(9), right, b.t + F(43)};
-        button(KEY(K_CMD, CMD_TREES_SAFE), safe, NULL, L"Select safe", GHOST, -1, grove.phase == GROVE_FINDS || fellHolds());
-        if (!fits)
-            right -= F(104);
+    if (!fits) {
+        button(KEY(K_CMD, CMD_TREES_CHOOSE), (Box){right - F(78), b.t + F(9), right, b.t + F(43)}, NULL, L"Select...", GHOST, -1, off);
+        right -= F(82);
     }
     if (glade.ticks) {
         button(KEY(K_CMD, CMD_TREES_CLEAR), (Box){right - F(64), b.t + F(9), right, b.t + F(43)}, NULL, L"Clear", GHOST, -1, 0);
@@ -1083,20 +1150,21 @@ static void drawGladeBar(Box b) { // In place of the filters, which only fit the
     text((Box){b.l + F(4), b.t, go.l - F(12), b.b}, s, type.body, ink.soft, TEXT_LEFT);
     zone(KEY(K_FACT, 14), (Box){b.l, b.t, go.l - F(12), b.b}, keep(s), AS_TEXT);
 }
-static int gladeKey(int vk) { // Returns 1 when the key was used.
+static int gladeKey(int vk, int shift) { // Returns 1 when the key was used.
     int up_ = vk == VK_UP || vk == VK_PRIOR || vk == VK_HOME, moves = up_ || vk == VK_DOWN || vk == VK_NEXT || vk == VK_END;
     if (focusKey == KEY(K_LIST, 6) && glade.rows) {
         const GladeRow *r = glade.row + min(glade.at, glade.rows - 1);
         int step = max(1, (int)(gladePage() / 66) - 1), to = (int)glade.at;
         if (vk == VK_SPACE)
-            tickTree(glade.at);
+            shift ? tickRange(glade.at) : tickTree(glade.at);
         else if (vk == VK_RETURN && !r->head)
             pickGlade(glade.at), focusKey = glade.itemAt != ALL ? KEY(K_LIST, 7) : focusKey;
         else if ((vk == VK_RETURN && r->head) || (r->head && (vk == VK_LEFT || vk == VK_RIGHT)))
             shutGroup(r->group, vk == VK_RETURN ? !groupShut(r->group) : vk == VK_LEFT);
         else if (moves) {
             to += vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -step : vk == VK_NEXT ? step : 0;
-            pickGlade(vk == VK_HOME ? 0 : vk == VK_END ? glade.rows - 1 : (U)max(0, min(to, (int)glade.rows - 1)));
+            U next = vk == VK_HOME ? 0 : vk == VK_END ? glade.rows - 1 : (U)max(0, min(to, (int)glade.rows - 1));
+            shift ? tickRange(next) : pickGlade(next);
         } else
             return 0;
         return 1;

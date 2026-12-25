@@ -86,7 +86,7 @@ Each row has the size, the branch, the date of the last commit, and how much of 
 
 **Preview.** Select a worktree to see its changed, staged, new, deleted, renamed and conflicted files, the ignored files that matter, and the commits that are on no remote. Choose a file to see its differences, or a commit to see the files it touched. For `.env` and key files Luma shows only that they exist, their size and their date, never what is in them.
 
-**Remove** uses `git worktree remove` and keeps the branch. Nothing is ticked when the view opens; Select safe ticks the Safe group and nothing else. Just before each removal Luma checks that worktree again and skips it, with the reason, if anything changed. Removed worktrees do not go to the Recycle Bin.
+**Remove** uses `git worktree remove` and keeps the branch. Nothing is ticked when the view opens. Select... ticks all safe worktrees, all under Check first, or all that can be slimmed, and the headings of Safe and Check first have a tick of their own. Hold Shift to tick everything from the last row you chose to the one you click, or use Shift with the arrow keys. Ticking alone removes nothing. Just before each removal Luma checks that worktree again and skips it, with the reason, if anything changed. Removed worktrees do not go to the Recycle Bin.
 
 **Force delete** is for worktrees with changes. It is a separate button and a separate question, which says for each worktree how many files are lost and which commits exist nowhere else. Commits on a branch stay with the branch. Commits of a detached worktree that no branch, tag or remote holds are lost, and the question says so. The button works only after you tick that you agree. A worktree that is locked or in use has a choice of its own. If anything changed since you looked, Luma stops and shows it again. It never closes a program.
 
@@ -133,6 +133,7 @@ Ctrl+K opens the command palette. It runs every view, filter and tool by name, e
 | Tab, Shift+Tab, arrows | Reach and use every control, including the map |
 | Shift or Ctrl with arrows or clicks, Ctrl+A | Select several items |
 | Ctrl+E, Ctrl+C, Alt+Enter | Show in Explorer, copy paths, properties |
+| Shift with arrows, Space or clicks in Worktrees | Tick every worktree from the last one to this one |
 | Menu key or Shift+F10 | Actions for the selection |
 | F5 | Refresh. The current results stay usable meanwhile |
 | Esc | Close a menu, clear the search, or stop a scan. A first scan keeps what was read, a refresh keeps the earlier results |
