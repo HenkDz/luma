@@ -1,0 +1,274 @@
+/// What may happen to a linked Git worktree, decided from facts that grove.h collects. A worktree is only safe
+/// when every check was made and none of them found a reason to keep it. Doubt is never safe.
+///
+/// The order of the checks and the list of Git operations in progress started from Leech's worktrees.blood,
+/// Copyright (c) 2026 Cyril Tovena, MIT License. See THIRD_PARTY.md.
+namespace lens
+
+// Facts. grove.h has the same list.
+const T_MAIN: u32 = 1        // The repository's own checkout.
+const T_GONE: u32 = 2        // The folder does not exist any more.
+const T_AWAY: u32 = 4        // Its drive is not connected, or nobody can tell.
+const T_LINKED: u32 = 8      // It is a link, lies behind one, or is a protected folder.
+const T_HOLDS: u32 = 16      // Another worktree or a main checkout lies inside it.
+const T_FAILED: u32 = 32     // A check failed or took too long.
+const T_LOCKED: u32 = 64
+const T_RUNS: u32 = 128      // A program runs from it.
+const T_OPEN: u32 = 256      // A program has something in it open.
+const T_RECENT: u32 = 512
+const T_CONFLICT: u32 = 1024
+const T_CHANGED: u32 = 2048
+const T_UNTRACKED: u32 = 4096
+const T_LOST: u32 = 8192     // Commits that no branch, tag or remote holds.
+const T_STEP: u32 = 16384    // A merge, rebase or the like is not finished.
+const T_IGNORED: u32 = 32768 // Ignored files that nothing can make again.
+const T_HIDDEN: u32 = 65536  // Files that Git was told not to look at.
+const T_MODULES: u32 = 131072
+const T_NESTED: u32 = 262144 // Another repository lies inside it.
+const T_REFS: u32 = 524288   // References that only this worktree has.
+const T_AHEAD: u32 = 1048576 // Commits that no remote holds, on a branch that stays.
+const T_OWNER: u32 = 2097152 // The folder belongs to another Windows account.
+
+const USED: u32 = 960            // LOCKED, RUNS, OPEN and RECENT.
+const LOSES: u32 = 1047552       // CONFLICT to REFS: deleting it loses something.
+const WARNS: u32 = 3145728       // AHEAD and OWNER: worth a look, but nothing is lost.
+
+const CHECKS: u32 = 127          // One bit for each check that must have been made. See grove.h.
+
+const SAFE: u32 = 1
+const LOOK: u32 = 2
+const BUSY: u32 = 3
+const GONE: u32 = 4
+const AWAY: u32 = 5
+
+const REMOVE: u32 = 1
+const FORCE: u32 = 2
+const OWN: u32 = 3               // Force, and only when it was chosen by itself.
+
+fn first(facts: u32) -> u32 {
+    for i in 0u32..32u32 { if ((facts >> i) & 1) == 1 { return i+1 } }
+    0
+}
+
+/// Group, then the way it may be removed in bits 4 to 7, then the number of the leading reason plus one in bits 8 to 15.
+@export("lens_judge")
+pub fn verdict(facts: u32, made: u32) -> u32 {
+    if (facts & T_MAIN) != 0 { return 256 }
+    if (facts & T_AWAY) != 0 { return AWAY | first(T_AWAY) << 8 }
+    if (facts & T_GONE) != 0 { return GONE | first(T_GONE) << 8 }
+    let all = if (made & CHECKS) == CHECKS { facts } else { facts | T_FAILED }
+    // What cannot be judged, or would take something else along, is never deleted, not even by force.
+    let never = (all & (T_LINKED | T_HOLDS | T_FAILED)) != 0
+    if (all & USED) != 0 {
+        return BUSY | (if never { 0 } else { OWN }) << 4 | first(all & USED) << 8
+    }
+    if never { return LOOK | first(all & (T_LINKED | T_HOLDS | T_FAILED)) << 8 }
+    if (all & LOSES) != 0 { return LOOK | FORCE << 4 | first(all & LOSES) << 8 }
+    if (all & WARNS) != 0 { return LOOK | REMOVE << 4 | first(all & WARNS) << 8 }
+    if all != 0 { return LOOK }
+    SAFE | REMOVE << 4
+}
+
+/// Used within the last day. Both in minutes. A date in the future counts as now, and no date as unknown.
+@export("lens_recent")
+pub fn recent(clock: u32, touched: u32) -> u32 {
+    if touched == 0 || touched >= clock || clock-touched < 1440 { 1 } else { 0 }
+}
+
+// The states of a file, from the two letters of `git status --porcelain=v2`.
+const S_MODIFIED: u32 = 1
+const S_ADDED: u32 = 2
+const S_DELETED: u32 = 3
+const S_RENAMED: u32 = 4
+const S_TYPE: u32 = 5
+const S_CONFLICT: u32 = 6
+const S_STAGED: u32 = 16 // Added to one of the above: the change is staged,
+const S_LATER: u32 = 32  // and there is another one that is not.
+
+fn letter(c: u8) -> u32 {
+    if c == 77 { S_MODIFIED } else if c == 65 { S_ADDED } else if c == 68 { S_DELETED }
+        else if c == 82 || c == 67 { S_RENAMED } else if c == 84 { S_TYPE } else if c == 85 { S_CONFLICT } else { 0 }
+}
+/// 0 when the letters are not known. The caller must take that as a failed check.
+@export("lens_state")
+pub fn state_of(x: u8, y: u8) -> u32 {
+    let a = letter(x)
+    let b = letter(y)
+    if a == 0 && x != 46 || b == 0 && y != 46 { return 0 }
+    if a == S_CONFLICT || b == S_CONFLICT { return S_CONFLICT }
+    if a == 0 { return b }
+    // A file that was staged and then deleted is gone. That matters more than what was staged.
+    (if b == S_DELETED { b } else { a }) | S_STAGED | if b != 0 { S_LATER } else { 0 }
+}
+
+fn ends(n: [u8], q: [u8]) -> bool { n.len() >= q.len() && equal(n[n.len()-q.len()..n.len()],q) }
+
+/// Files whose contents Luma never shows: settings with passwords, keys and logins.
+fn private(n: [u8]) -> bool {
+    if equal(n,b".env") || starts(n,b".env.") || starts(n,b".env-") || starts(n,b".env_") || ends(n,b".env") || equal(n,b".envrc") { return true }
+    if ends(n,b".pem") || ends(n,b".key") || ends(n,b".pfx") || ends(n,b".p12") || ends(n,b".p8") || ends(n,b".jks") || ends(n,b".keystore") ||
+        ends(n,b".ppk") || ends(n,b".kdbx") || ends(n,b".gpg") || ends(n,b".asc") || ends(n,b".der") || ends(n,b".tfvars") || ends(n,b".tfstate") ||
+        ends(n,b".tfstate.backup") || ends(n,b".mobileprovision") || ends(n,b".dev.vars") || starts(n,b".dev.vars.") { return true }
+    if starts(n,b"id_rsa") || starts(n,b"id_dsa") || starts(n,b"id_ecdsa") || starts(n,b"id_ed25519") { return !ends(n,b".pub") }
+    if equal(n,b".npmrc") || equal(n,b".netrc") || equal(n,b"_netrc") || equal(n,b".pgpass") || equal(n,b".htpasswd") || equal(n,b".pypirc") ||
+        equal(n,b".git-credentials") || equal(n,b"auth.json") || equal(n,b"oauth-private.key") || equal(n,b"key.properties") ||
+        equal(n,b"local.properties") || equal(n,b"wallet.dat") || equal(n,b"token.json") || equal(n,b"master.key") || equal(n,b"kubeconfig") { return true }
+    if starts(n,b"credentials") || starts(n,b"secrets.") || starts(n,b"secret.") || starts(n,b".secret") || starts(n,b"client_secret") ||
+        starts(n,b"service-account") || starts(n,b"service_account") || starts(n,b"serviceaccount") || starts(n,b"firebase-adminsdk") || has(n,b"-adminsdk-") {
+        // Source code may have such a name. Its text is what the reader came for.
+        return !(ends(n,b".php") || ends(n,b".ts") || ends(n,b".tsx") || ends(n,b".js") || ends(n,b".py") || ends(n,b".go") || ends(n,b".rs") || ends(n,b".cs") || ends(n,b".java") || ends(n,b".md"))
+    }
+    false
+}
+
+fn last(path: [u8]) -> [u8] {
+    let i = path.len()
+    while i > 0 && path[i-1] != 47 && path[i-1] != 92 { i -= 1 }
+    path[i..path.len()]
+}
+@export("lens_private")
+pub fn is_private(path: [u8]) -> u32 { if private(last(path)) { 1 } else { 0 } }
+
+fn database(n: [u8]) -> bool {
+    if equal(n,b"Thumbs.db") { return false }
+    ends(n,b".db") || ends(n,b".sqlite") || ends(n,b".sqlite3") || ends(n,b".db3") || ends(n,b".mdb") || ends(n,b".accdb") || ends(n,b".mdf") ||
+        ends(n,b".ldf") || ends(n,b".rdb") || ends(n,b".sql") || ends(n,b".dump") || ends(n,b"-wal") || ends(n,b"-shm") || ends(n,b"-journal") ||
+        ends(n,b".realm") || ends(n,b".duckdb") || (content(n) & HOLDS_DATABASE) != 0
+}
+
+const I_UNKNOWN: u32 = 0
+const I_AGAIN: u32 = 1   // A tool writes it again.
+const I_PRIVATE: u32 = 2
+const I_DATA: u32 = 3
+const I_PAPER: u32 = 4   // A document, where only output should be.
+
+// Folders that tools fill, for files that Git ignores. Both facts together are the evidence.
+fn output_folder(n: [u8]) -> bool {
+    equal(n,b"node_modules") || equal(n,b"__pycache__") || equal(n,b".pytest_cache") || equal(n,b".mypy_cache") || equal(n,b".ruff_cache") ||
+        equal(n,b".turbo") || equal(n,b".next") || equal(n,b".nuxt") || equal(n,b".svelte-kit") || equal(n,b".parcel-cache") || equal(n,b".angular") ||
+        equal(n,b".vite") || equal(n,b".gradle") || equal(n,b".dart_tool") || equal(n,b".phpunit.cache") || equal(n,b".nyc_output") || equal(n,b".tanstack") ||
+        equal(n,b".blood") || equal(n,b"coverage") || equal(n,b"dist") || equal(n,b"build") || equal(n,b"target") || equal(n,b"obj") ||
+        equal(n,b".output") || equal(n,b"test-results") || equal(n,b"playwright-report")
+}
+/// What an ignored file is. `path` is below the worktree, with either kind of slash.
+@export("lens_ignored")
+pub fn ignored(path: [u8]) -> u32 {
+    let n = last(path)
+    let top = path.len()-n.len()
+    let output = false
+    let start = 0u64
+    let up = 0u64   // Where the folder above the current one starts.
+    let deep = 0u32
+    for i in 0..top {
+        if path[i] != 47 && path[i] != 92 { continue }
+        let f = path[start..i]
+        if output_folder(f) { output = true }
+        if deep > 0 {
+            let over = path[up..start-1]
+            // Laravel keeps compiled views, sessions and its own caches here.
+            if equal(over,b"framework") && (equal(f,b"views") || equal(f,b"cache") || equal(f,b"testing") || equal(f,b"sessions")) { output = true }
+            if equal(over,b"bootstrap") && equal(f,b"cache") { output = true }
+        }
+        up = start
+        start = i+1
+        deep += 1
+    }
+    if private(n) { return I_PRIVATE }
+    if database(n) { return I_DATA }
+    if output { return if (content(n) & (HOLDS_DOCUMENT | HOLDS_DISK)) != 0 { I_PAPER } else { I_AGAIN } }
+    if equal(n,b".DS_Store") || equal(n,b"Thumbs.db") || equal(n,b"desktop.ini") || equal(n,b".phpunit.result.cache") || equal(n,b".eslintcache") ||
+        equal(n,b".stylelintcache") || equal(n,b".php-cs-fixer.cache") || equal(n,b"npm-debug.log") || ends(n,b".log") || ends(n,b".pyc") ||
+        ends(n,b".tsbuildinfo") || ends(n,b".pid") { return I_AGAIN }
+    I_UNKNOWN
+}
+
+/// Whether an ignored folder of this name is output that Slim may take, on top of the rules of clean.blood.
+@export("lens_output")
+pub fn output(n: [u8], beside: u32) -> u32 {
+    if (beside & HAS_PACKAGE) != 0 && (equal(n,b"dist") || equal(n,b"build") || equal(n,b"coverage")) { 1 } else { 0 }
+}
+
+test "a worktree is safe only when every check was made and found nothing" {
+    assert verdict(0,CHECKS) == SAFE | REMOVE << 4
+    for i in 0u32..7u32 { assert (verdict(0,CHECKS ^ (1u32 << i)) & 255) == LOOK }
+    assert (verdict(0,0) & 255) == LOOK
+    for i in 0u32..32u32 { assert (verdict(1u32 << i,CHECKS) & 15) != SAFE }
+}
+test "the main checkout, missing folders and unclear ones can never be removed" {
+    for i in 0u32..32u32 {
+        assert (verdict(T_MAIN | 1u32 << i,CHECKS) & 255) == 0
+        assert ((verdict(T_AWAY | 1u32 << i,CHECKS) >> 4) & 15) == 0
+        assert ((verdict(T_GONE | 1u32 << i,CHECKS) >> 4) & 15) == 0
+        assert ((verdict(T_FAILED | 1u32 << i,CHECKS) >> 4) & 15) == 0
+        assert ((verdict(T_HOLDS | 1u32 << i,CHECKS) >> 4) & 15) == 0
+        assert ((verdict(T_LINKED | 1u32 << i,CHECKS) >> 4) & 15) == 0
+    }
+    assert (verdict(T_AWAY | T_GONE,CHECKS) & 15) == AWAY
+}
+test "whatever would be lost needs force, and what is in use its own choice" {
+    let losing = [T_CONFLICT,T_CHANGED,T_UNTRACKED,T_LOST,T_STEP,T_IGNORED,T_HIDDEN,T_MODULES,T_NESTED,T_REFS]
+    for f in losing {
+        assert (f & LOSES) != 0
+        assert (verdict(f,CHECKS) & 255) == LOOK | FORCE << 4
+        assert (verdict(f | T_AHEAD,CHECKS) & 255) == LOOK | FORCE << 4
+        for u in [T_LOCKED,T_RUNS,T_OPEN,T_RECENT] { assert (verdict(f | u,CHECKS) & 255) == BUSY | OWN << 4 }
+    }
+    for w in [T_AHEAD,T_OWNER] { assert (verdict(w,CHECKS) & 255) == LOOK | REMOVE << 4 }
+    assert (verdict(T_LOCKED,CHECKS) >> 8) == 7
+    assert (verdict(T_CHANGED | T_IGNORED,CHECKS) >> 8) == 12
+}
+test "recent use" {
+    assert recent(10000,9000) == 1 && recent(10000,8561) == 1 && recent(10000,8560) == 0
+    assert recent(10000,0) == 1 && recent(10000,20000) == 1
+}
+test "states of a file" {
+    assert state_of(46,77) == S_MODIFIED && state_of(77,46) == S_MODIFIED | S_STAGED && state_of(77,77) == S_MODIFIED | S_STAGED | S_LATER
+    assert state_of(65,46) == S_ADDED | S_STAGED && state_of(46,68) == S_DELETED && state_of(82,46) == S_RENAMED | S_STAGED
+    assert state_of(65,68) == S_DELETED | S_STAGED | S_LATER
+    assert state_of(85,85) == S_CONFLICT && state_of(65,85) == S_CONFLICT && state_of(90,46) == 0 && state_of(46,63) == 0
+}
+test "private files" {
+    assert private(b".env")
+    assert private(b".env.production")
+    assert private(b"prod.env")
+    assert private(b"server.key")
+    assert private(b"cert.PEM")
+    assert private(b"id_ed25519")
+    assert private(b".npmrc")
+    assert private(b"credentials.json")
+    assert private(b"app-adminsdk-x1.json")
+    assert private(b"terraform.tfvars")
+    assert !private(b"environment.ts")
+    assert !private(b"id_rsa.pub")
+    assert !private(b"keyboard.c")
+    assert !private(b"CredentialsController.php")
+    assert !private(b"credentials.ts")
+    assert !private(b"env.d.ts")
+    assert !private(b"README.md")
+    assert is_private(b"config/prod/.env.local") == 1 && is_private(b".env/readme.md") == 0
+}
+test "ignored files" {
+    assert ignored(b".env") == I_PRIVATE && ignored(b"dist/.env") == I_PRIVATE && ignored(b"database/database.sqlite") == I_DATA
+    assert ignored(b"build/data.db-wal") == I_DATA && ignored(b"build/thesis.docx") == I_PAPER
+    assert ignored(b"public/build/assets/app.js") == I_AGAIN && ignored(b"apps\\web\\dist\\a.js") == I_AGAIN
+    assert ignored(b".output/server/index.mjs") == I_AGAIN && ignored(b"test-results/a/shot.png") == I_AGAIN && ignored(b"output/shot.png") == I_UNKNOWN
+    assert ignored(b"storage/framework/views/0a.php") == I_AGAIN && ignored(b"bootstrap/cache/services.php") == I_AGAIN
+    assert ignored(b"storage/app/report.php") == I_UNKNOWN && ignored(b"views/notes.php") == I_UNKNOWN && ignored(b"cache/x") == I_UNKNOWN
+    assert ignored(b"storage/logs/laravel.log") == I_AGAIN && ignored(b"storage/logs/probe.tsx") == I_UNKNOWN
+    assert ignored(b"notes.txt") == I_UNKNOWN && ignored(b"dist") == I_UNKNOWN && ignored(b"Thumbs.db") == I_AGAIN
+}
+test "output folders need a project file beside them" {
+    assert output(b"dist",HAS_PACKAGE) == 1 && output(b"dist",0) == 0 && output(b"src",HAS_PACKAGE) == 0
+}
+
+/// May this entry be dropped from Git's list? 0: no. 1: yes. 2: yes, but it takes commits along, or nobody can tell.
+/// Only a folder that is certainly gone counts. A lock says that somebody still wants it.
+@export("lens_tidy")
+pub fn tidy(facts: u32, made: u32) -> u32 {
+    if (facts & T_GONE) == 0 || (facts & (T_MAIN | T_AWAY | T_LOCKED)) != 0 { return 0 }
+    if (facts & (T_LOST | T_FAILED)) != 0 || (made & 8) == 0 { 2 } else { 1 }
+}
+test "only entries whose folder is certainly gone can be dropped" {
+    assert tidy(T_GONE,8) == 1 && tidy(T_GONE | T_AHEAD,8) == 1 && tidy(T_GONE | T_LOST,8) == 2 && tidy(T_GONE,0) == 2
+    assert tidy(T_GONE | T_AWAY,8) == 0 && tidy(T_GONE | T_LOCKED,8) == 0 && tidy(T_GONE | T_MAIN,8) == 0 && tidy(0,8) == 0
+}

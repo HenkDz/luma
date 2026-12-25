@@ -353,7 +353,7 @@ static void performSelection(int command) {
     if (acting || busy || page || modal())
         return;
     U n = pickedCount;
-    if (!n)
+    if (!n || view == V_TREES) // There, what is picked in the index is not on screen.
         return;
     if ((command == RECYCLE_ITEMS || command == ERASE_ITEMS || command == RECYCLE_CONTENTS) && rootPicked()) {
         say(L"The scan root is protected. Select items below it.");
@@ -475,7 +475,7 @@ static void actionDone(void) {
 }
 // The right-click menu. pt is in client pixels, or -1,-1 for the keyboard.
 static void selectionMenu(POINT pt) {
-    if (busy || page || acting || !pickedCount)
+    if (busy || page || acting || !pickedCount || view == V_TREES)
         return;
     if (pt.x == -1 && pt.y == -1) {
         Zone *z = findZone(KEY(K_ROW, cursor));

@@ -20,6 +20,12 @@ static void stopPoint(int n) { // Like a power cut: no cleanup of any kind.
     if (rig.stop == n)
         TerminateProcess(GetCurrentProcess(), 200 + n);
 }
+// The old version can die before the new one has looked at it, or after. Which one comes first is chance, so a test says it.
+static HANDLE rigMoment(void) {
+    WCHAR name[40];
+    swprintf(name, sizeof name / sizeof *name, L"LumaRigMoment%d", rig.port);
+    return CreateEventW(NULL, TRUE, FALSE, name);
+}
 #else
 #define stopPoint(n) ((void)0)
 #endif

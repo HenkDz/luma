@@ -6,6 +6,7 @@ enum { SWEEP_STEP = WM_APP + 13 };
 enum { T_WAITS, T_MOVED, T_SKIPPED, T_FAILED };
 typedef struct {
     size_t path; // Offset in sweep.text.
+    const WCHAR *own; // Or the path itself, for fell.h.
     U id, count;
     Q disk, size, digest;
     FILE_ID_INFO file;
@@ -26,7 +27,7 @@ static struct {
     float scroll, all, width;
 } sweep;
 static int sweepHolds(void) { return sweep.phase == S_REVIEW || sweep.phase == S_RUNS; }
-static const WCHAR *tossPath(const Toss *t) { return sweep.text + t->path; }
+static const WCHAR *tossPath(const Toss *t) { return t->own ? t->own : sweep.text + t->path; }
 
 // The digest. Order does not matter, because a listing may come back in another one.
 static Q mixIn(Q h, const void *p, size_t n) {
@@ -487,6 +488,22 @@ static void startSweep(void) {
     }
     redraw();
 }
+// Takes what is gone out of the index and out of everything that was made from it. Returns 0 when that failed.
+static int forgetItems(U *ids, U n) {
+    if (!pruneItems(ids, n))
+        return 0;
+    clearPicks();
+    mapDirty = typesDirty = 1;
+    while (bit(removed, mapRoot))
+        mapRoot = parentId(mapRoot);
+    for (U i = 0; i < clean.n; i++) // What is gone is done. The rest stays ticked for another try.
+        if (bit(removed, clean.find[i].id))
+            clean.find[i].ticked = 0;
+    loseClean();
+    resetTrend();
+    planChange();
+    return 1;
+}
 static void sweepDone(void) {
     U *ids = malloc((sweep.n + 1ull) * 4), n = 0, partly = 0, count[4] = {0};
     Q space = 0, stays = 0;
@@ -499,20 +516,10 @@ static void sweepDone(void) {
     }
     if (n)
         space = reclaim(ids, n, &stays);
-    int ok = !n || (ids && pruneItems(ids, n));
+    int ok = !n || (ids && forgetItems(ids, n));
     if (n && ok) {
         cleanedSpace += space;
         cleanedItems += n;
-        for (U i = 0; i < clean.n; i++) // What moved is done. The rest stays ticked for another try.
-            if (bit(removed, clean.find[i].id))
-                clean.find[i].ticked = 0;
-        clearPicks();
-        mapDirty = typesDirty = 1;
-        while (bit(removed, mapRoot))
-            mapRoot = parentId(mapRoot);
-        loseClean();
-        resetTrend();
-        planChange();
     }
     free(ids);
     tidyOwn = 1; // What is left was left for a reason.
@@ -573,6 +580,7 @@ static void scrollSweep(float by) {
     sweep.scroll = max(0, sweep.scroll + by);
     redraw();
 }
+static void slideSweep(double y) { sweep.scroll = (float)y; }
 static void drawSweep(Box win) {
     float w = min(F(820), wide(win) - F(40)), pad = F(26), x = (win.l + win.r - w) / 2;
     WCHAR title[160], body[600], size[40], all[900];
@@ -622,10 +630,7 @@ static void drawSweep(Box win) {
         zone(KEY(K_FACT, 4000 + min(i, 100000)), (Box){r.l, max(r.t, view_.t), r.r, min(r.b, view_.b)}, keep(all), AS_TEXT);
     }
     gfxPopClip();
-    if (sweep.all > list) {
-        float bar = max(F(24), list * list / sweep.all), at_ = view_.t + (list - bar) * sweep.scroll / (sweep.all - list);
-        gfxRound((Box){view_.r - F(7), at_, view_.r - F(3), at_ + bar}, F(2), contrast ? ink.text : 0xff5a5088);
-    }
+    slider(SL_SWEEP, view_, sweep.scroll, list, sweep.all, slideSweep);
     float right = x + w - pad, by = pop.box.b - F(58);
     for (int i = 0; i < pop.count; i++) { // "No" is first and sits on the right, where Enter lands.
         Item *it = pop.item + i;

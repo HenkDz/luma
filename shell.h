@@ -1,7 +1,7 @@
 // The window around the results: title band, search row, filter bar, panes and footer.
 static float split = .44f; // Width of the tree next to the map.
 static struct {
-    Box win, search, bar, list, crumbs, map, types, foot, grip;
+    Box win, search, bar, list, crumbs, map, types, foot, grip, pane;
     float head;
 } at;
 static Scene bandScene;
@@ -27,17 +27,22 @@ static void layout(void) {
     at.win = (Box){0, 0, w, h};
     at.head = F(108);
     at.foot = (Box){0, h - F(50), w, h};
-    float units = F(150), views = F(w < F(980) ? 240 : 474);
+    float units = F(150), views = F(w < F(1060) ? 270 : 584);
     at.search = (Box){m, F(54), w - m - units - views - F(20), F(96)};
     at.bar = (Box){m, at.head + F(6), w - m, at.head + F(44)};
     float top = at.bar.b + F(6), bottom = at.foot.t - F(2);
-    at.list = at.map = at.types = at.crumbs = at.grip = (Box){0};
+    at.list = at.map = at.types = at.crumbs = at.grip = at.pane = (Box){0};
     if (view == V_LIST) {
         int side = w > F(980);
         float right = side ? w - m - F(304) : w - m;
         at.list = (Box){m, top, right, bottom};
         if (side)
             at.types = (Box){right + F(12), top, w - m, bottom};
+    } else if (view == V_TREES) {
+        float left = floorf(m + (w - 2 * m) * split);
+        at.list = (Box){m, top, left - F(6), bottom};
+        at.grip = (Box){left - F(6), top, left + F(6), bottom};
+        at.pane = (Box){left + F(6), top, w - m, bottom};
     } else {
         float left = m;
         if (view != V_MAP) {
@@ -82,7 +87,7 @@ static void showPage(int to) {
     layout();
     if (!testing) {
         SetFocus(page ? app : edit);
-        focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : !page && view == V_DIFF ? KEY(K_LIST, 3) : !page && view == V_CLEAN ? KEY(K_LIST, 4) : 0;
+        focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : !page && view == V_DIFF ? KEY(K_LIST, 3) : !page && view == V_CLEAN ? KEY(K_LIST, 4) : !page && view == V_TREES ? KEY(K_LIST, 6) : 0;
     }
     redraw();
 }
@@ -170,14 +175,14 @@ static void drawSearch(void) {
     if (n)
         button(KEY(K_CMD, CMD_CLEAR), (Box){b.r - F(36), b.t + F(6), b.r - F(6), b.b - F(6)}, L"\xe711", L"Clear search (Esc)", GHOST, -1, 0);
     // Views and units.
-    static const WCHAR *names[] = {L"Tree", L"Map", L"List", L"Changes", L"Cleanup"}, *icons[] = {L"\xe8b7", L"\xe809", L"\xe8fd", L"\xe81c", L"\xe74c"};
-    float cell = F(at.win.r < F(980) ? 48 : 94), x = b.r + F(10);
-    Box group = {x, b.t, x + 5 * cell, b.b};
+    static const WCHAR *names[] = {L"Tree", L"Map", L"List", L"Changes", L"Cleanup", L"Worktrees"}, *icons[] = {L"\xe8b7", L"\xe809", L"\xe8fd", L"\xe81c", L"\xe74c", L"\xe8f1"};
+    float cell = F(at.win.r < F(1060) ? 45 : 94), more = at.win.r < F(1060) ? 0 : F(20), x = b.r + F(10);
+    Box group = {x, b.t, x + VIEWS * cell + more, b.b};
     gfxRound(group, F(10), contrast ? ink.night : 0xf21c1739);
     if (contrast)
         gfxOutline(group, F(10), 1, ink.line);
-    for (int i = 0; i < 5; i++)
-        button(KEY(K_CMD, CMD_VIEW_TREE + i), (Box){x + i * cell + F(3), b.t + F(4), x + (i + 1) * cell - F(3), b.b - F(4)},
+    for (int i = 0; i < VIEWS; i++)
+        button(KEY(K_CMD, CMD_VIEW_TREE + i), (Box){x + i * cell + F(3), b.t + F(4), x + (i + 1) * cell + (i == V_TREES ? more : 0) - F(3), b.b - F(4)},
                icons[i], names[i], GHOST, view == i, 0);
     x = group.r + F(10);
     button(KEY(K_CMD, CMD_UNITS), (Box){x, b.t, at.win.r - F(16), b.b}, L"\xe8ab", logical ? L"Logical size" : L"Size on disk", SOLID, -1, 0);
@@ -200,6 +205,10 @@ static float chip(U key, float x, const WCHAR *label, int active, int menu) {
     return b.r + F(8);
 }
 static void drawBar(void) {
+    if (view == V_TREES) {
+        drawGladeBar(at.bar);
+        return;
+    }
     WCHAR q[1024], t[80], label[100];
     GetWindowTextW(edit, q, len(q));
     float x = at.bar.l, room = at.bar.r - F(190);
@@ -314,6 +323,11 @@ static void drawFoot(Box win) {
     if (frameTime - saidAt < 5000 && *said) {
         zone(KEY(K_FACT, 2), (Box){x, b.t, right, b.b}, said, AS_TEXT);
         text((Box){x, b.t, right, b.b}, said, type.strong, ink.sun, TEXT_LEFT);
+        return;
+    }
+    if (view == V_TREES) {
+        const Tree *t = chosenTree();
+        text((Box){x, b.t, right, b.b}, t ? t->path : L"Luma only reads here until you confirm what to remove.", t ? type.strong : type.body, t ? ink.text : ink.dim, TEXT_LEFT);
         return;
     }
     if (!pickedCount || busy) {
@@ -476,14 +490,17 @@ static void drawResults(Box win) {
     drawTop(win);
     drawSearch();
     drawBar();
-    lightTypes();
+    if (view != V_TREES)
+        lightTypes();
     if (view == V_DIFF)
         drawTrend(at.list);
     else if (view == V_CLEAN)
         drawTidy(at.list);
+    else if (view == V_TREES)
+        drawGlade(at.list), drawPane(at.pane);
     else if (view != V_MAP)
         drawList(at.list); // Before the map, so a screen reader meets the results first.
-    if (view != V_LIST) {
+    if (view != V_LIST && view != V_TREES) {
         drawCrumbs();
         drawMap(at.map);
     }

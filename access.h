@@ -85,6 +85,10 @@ static U focusNow(void) {
         return KEY(K_CHANGE, trendAt);
     if (focusKey == KEY(K_LIST, 4))
         return KEY(K_CLEAN, tidyAt);
+    if (focusKey == KEY(K_LIST, 6))
+        return KEY(K_TREE, glade.at);
+    if (focusKey == KEY(K_LIST, 7) && glade.itemAt != ALL)
+        return KEY(K_FILE, glade.itemAt);
     if (focusKey == KEY(K_LIST, 5) && historyBase >= 0)
         return KEY(K_BAR, historyBase);
     return focusKey;
@@ -196,7 +200,7 @@ static HRESULT STDMETHODCALLTYPE aKeys(Acc *a, VARIANT v, BSTR *out) {
     static const struct {
         U cmd;
         const WCHAR *key;
-    } keys[] = {{CMD_VIEW_TREE, L"Ctrl+1"}, {CMD_VIEW_MAP, L"Ctrl+2"}, {CMD_VIEW_LIST, L"Ctrl+3"}, {CMD_VIEW_DIFF, L"Ctrl+4"}, {CMD_VIEW_CLEAN, L"Ctrl+5"}, {CMD_PLACE, L"Ctrl+L"},
+    } keys[] = {{CMD_VIEW_TREE, L"Ctrl+1"}, {CMD_VIEW_MAP, L"Ctrl+2"}, {CMD_VIEW_LIST, L"Ctrl+3"}, {CMD_VIEW_DIFF, L"Ctrl+4"}, {CMD_VIEW_CLEAN, L"Ctrl+5"}, {CMD_VIEW_TREES, L"Ctrl+6"}, {CMD_TREES_COPY, L"Ctrl+C"}, {CMD_TREES_SHOW, L"Ctrl+E"}, {CMD_PLACE, L"Ctrl+L"},
                 {CMD_RESCAN, L"F5"}, {CMD_CLEAR, L"Esc"}, {RECYCLE_ITEMS, L"Delete"}, {COPY_PATHS, L"Ctrl+C"},
                 {REVEAL_ITEMS, L"Ctrl+E"}};
     *out = NULL;
@@ -242,6 +246,10 @@ static HRESULT STDMETHODCALLTYPE aSelect(Acc *a, long flags, VARIANT v) {
         pickTrend(ARG(z->key));
     else if (KIND(z->key) == K_CLEAN)
         pickTidy(ARG(z->key));
+    else if (KIND(z->key) == K_TREE)
+        pickGlade(ARG(z->key));
+    else if (KIND(z->key) == K_FILE)
+        pickItem(ARG(z->key));
     else if (KIND(z->key) == K_BAR)
         pickBar((int)ARG(z->key));
     else if (z->tab) {

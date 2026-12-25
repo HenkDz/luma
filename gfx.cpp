@@ -553,7 +553,8 @@ static const WCHAR *family(int face) {
         static const WCHAR *wanted[FACES][3] = {
             {L"Segoe UI Variable Text", L"Segoe UI", L"Segoe UI"},
             {L"Sitka Display", L"Sitka", L"Georgia"},
-            {L"Segoe Fluent Icons", L"Segoe MDL2 Assets", L"Segoe UI Symbol"}};
+            {L"Segoe Fluent Icons", L"Segoe MDL2 Assets", L"Segoe UI Symbol"},
+            {L"Cascadia Mono", L"Consolas", L"Courier New"}};
         int i = 0;
         while (i < 2 && !installed(wanted[face][i]))
             i++;

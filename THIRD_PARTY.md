@@ -4,7 +4,7 @@ Luma is MIT licensed, see LICENSE. Luma.exe also holds the work below.
 
 ## Leech
 
-The Cleanup rules in `clean.blood` follow ideas and rule text from Leech (`bloat.blood`), and the way hard links are found started from its method. Used under this license:
+The Cleanup rules in `clean.blood` follow ideas and rule text from Leech (`bloat.blood`), the order of the checks in `worktrees.blood` started from its `worktrees.blood`, and the way hard links are found started from its method. Used under this license:
 
 ```text
 MIT License

@@ -176,6 +176,9 @@ Until 0.8 Luma never used the network. Now it does, for its own updates and noth
 6. The old window closes. The new program renames its own file over Luma.exe, in one step of the file system.
 
 Until step 6 the old Luma.exe has not been touched, so the way back is to delete the new file. There is no moment without a Luma.exe and no backup copy to restore.
+If the old window crashes in step 5, one of two things happens. The new program looks at who started it before anything else. When the old one is
+already dead by then, the new one ends, the old Luma.exe stays, and the next start removes the leftover. When the old one dies later, the new one was
+already accepted and finishes the update alone. Luma.exe is whole both times.
 If another program holds Luma.exe in step 6, the new version runs under its temporary name and keeps trying. Clean-up only removes the file
 named in `update-file.txt`, and only if the name has the exact form Luma gives and it is a plain file.
 
@@ -206,3 +209,21 @@ in LumaBench.exe, which is compiled separately, and the build fails if Luma.exe 
 - **What is gone keeps its past.** Selecting something that was deleted shows its bars up to the day it went.
 - **No forecast.** A handful of scans at odd times cannot say when a drive will be full, so Luma does not guess.
 - **Cost.** Up to twelve summaries are read when the view opens, about 10 ms on the worker for the largest ones. Scanning does nothing extra.
+
+# Worktrees
+
+- **Git's records, not folder names.** Every repository in the index is asked for its list. Names such as `.worktrees` prove nothing.
+- **Safe has to be earned.** `worktrees.blood` gets the facts and one bit for each check that was made. A missing bit is a failed check, and a failed check is never Safe.
+- **Two orders, one rule.** By project only changes the grouping. The tick of a project takes its Safe worktrees, never one that needs force.
+- **The row says why.** One leading reason per worktree. The preview shows the rest.
+- **Two ways out, far apart.** Remove takes what loses nothing. Force delete has its own button, its own question and a tick to agree, and
+  is never part of Select safe. Nothing is ticked when the view opens, unlike Cleanup, because there is no Recycle Bin here.
+- **Say what is really lost.** A branch keeps its commits, so they are not listed as lost. Those of a detached worktree are, when nothing else holds them.
+- **Check late.** Each worktree is looked at again right before it goes. For force, a digest of every changed and ignored file must be the one that was shown.
+- **Links first.** `git worktree remove` can empty the target of a junction in an ignored folder. Luma takes junctions off before Git runs and puts them back if Git refuses.
+- **Foreign code stays off.** A repository's settings can name programs. Luma runs Git with hooks, monitors, filters, external diffs and pagers
+  switched off, without a shell, and with a time limit.
+- **Settings as the worktree sees them.** A condition in the settings can add a filter for one worktree only. So Luma asks for the names from that
+  worktree's own Git folder, each time, and keeps Git out of it when a name cannot be passed on byte for byte.
+- **Missing is not gone.** A folder is gone only when its drive is there and the folder is not.
+- **Cost.** Four workers. Nothing runs until the view is opened.

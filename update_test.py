@@ -235,6 +235,14 @@ fails('new_one_crashes', START, rig={'stop': 10})
 fails('new_one_hangs', START, rig={'stop': 20, 'timeout': 4})
 
 @case
+def two_digits():
+    """0.10.0 is newer than 0.9.1, although it comes first in the alphabet, and not the other way round."""
+    for i, (mine, theirs) in enumerate((('0.9.1', '0.10.0'), ('0.10.0', '0.9.1'))):
+        h = Home(f'two_digits_{i}', Release(version=theirs))
+        h.exe.write_bytes(stamped(f'digits-{i}.exe', mine))
+        h.run(LOOK)
+        assert h.log() == ('current\n' if i else f'offer 0.10.0 {len(new)}\n'), h.log()
+@case
 def offline():
     r = Release()
     r.server.shutdown(); r.server.server_close()
@@ -372,7 +380,7 @@ def blocked_at_the_end():
         time.sleep(.1)
     assert h.now() == 'new'; h.clean()
     subprocess.run(['taskkill', '/f', '/pid', str(find(h.exe))], check=True, capture_output=True)
-def find(exe):
+def find(exe, same=lambda path, exe: path == exe):
     k.OpenProcess.restype = w.HANDLE
     pids, used = (w.DWORD * 4096)(), w.DWORD()
     ctypes.WinDLL('psapi').EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(used))
@@ -382,22 +390,28 @@ def find(exe):
             s, n = ctypes.create_unicode_buffer(2000), w.DWORD(2000)
             ok = k.QueryFullProcessImageNameW(w.HANDLE(p), 0, s, ctypes.byref(n))
             k.CloseHandle(w.HANDLE(p))
-            if ok and s.value.lower() == str(exe).lower(): return pid
+            if ok and same(s.value.lower(), str(exe).lower()): return pid
+def ended(folder):
+    """Waits until nothing that started in this folder runs any more, so what is there now stays."""
+    for i in range(300):
+        if not find(folder, lambda path, folder: path.startswith(folder + '\\')): return
+        time.sleep(.1)
+    raise AssertionError('something still runs')
 def stops(n, want):
     """The power goes at step n. Luma.exe must work, and its next start tidies up."""
     def f():
         h = Home(f'stop_{n}', Release()).run(UPDATE, stop=n)
-        time.sleep(1 if n > 5 else .1)
+        ended(h.app) # The other of the two may go on alone.
         assert h.now() == want, h.now()
-        for i in range(40): # The other of the two may still be ending.
-            if not find(h.exe): break
-            time.sleep(.1)
+        assert ('homeless=0' in h.log()) == (n == 7), h.log()
         h.run(IDLE)
         assert 'watched' in h.log() and h.now() == want, h.log()
         h.clean()
     cases[f'stop_{n}'] = f
+# 6: the old version dies before the new one has looked at who started it. The new one then does not take over.
+# 7: it dies right after that. The new one is checked, and finishes the update alone.
 for n in (1, 2, 3, 4, 5, 6, 11, 12): stops(n, 'old')
-stops(13, 'new')
+for n in (7, 13): stops(n, 'new')
 @case
 def published():
     """The real Luma.exe knows none of the options above and makes no connection when the answer is no."""
