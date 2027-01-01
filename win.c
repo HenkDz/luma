@@ -906,6 +906,8 @@ unsigned lens_run(void) {
             forcedScale = max(100, min(400, percent));
         }
 #ifdef LUMA_TEST
+        if (!wcscmp(argv[i], L"--find-frozen"))
+            findTestFrozen = 1;
         if (!wcscmp(argv[i], L"--rig") && i + 1 < argc)
             readRig(argv[++i]);
 #endif
@@ -928,6 +930,10 @@ unsigned lens_run(void) {
             for (int k = from; forwarded && k <= i; k++)
                 quoteTo(forwarded, k > from && !wcscmp(argv[from], L"--data") ? dataHome : argv[k]);
     }
+#ifdef LUMA_TEST
+    if (findTestFrozen && !*dataHome)
+        return 12;
+#endif
     int inTree = testing < 3 && !inList; // Those two tests begin in the list.
     const WCHAR *cls = testing ? L"LumaSmokeV1" : windowClass;
     up.own = ownVersion();

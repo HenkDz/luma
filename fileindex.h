@@ -8,6 +8,7 @@ static WCHAR findHome[600];
 #ifdef LUMA_TEST
 static const WCHAR *findTestRoots[26];
 static const WCHAR *findTestTrace;
+static int findTestFrozen;
 #endif
 static const WCHAR *findRoot(int drive, WCHAR root[4]) {
 #ifdef LUMA_TEST
@@ -1261,11 +1262,22 @@ static void findStart(void) {
         if ((connected & (1u << i)) && GetDriveTypeW(root) == DRIVE_FIXED) {
             findMask |= 1u << i;
             findState[i] = FIND_QUEUED;
+#ifdef LUMA_TEST
+            if (findTestFrozen) {
+                WCHAR path[660];
+                packPath(i, path, len(path), L".sqlite");
+                findState[i] = GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES ? FIND_ERROR : FIND_READY;
+            }
+#endif
         }
     }
     findWake = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (findWake) {
         findReader = CreateThread(NULL, 0, findQueries, NULL, 0, NULL);
+#ifdef LUMA_TEST
+        if (findTestFrozen)
+            return;
+#endif
         findWriter = CreateThread(NULL, 0, findMaintain, NULL, 0, NULL);
         findPacker = CreateThread(NULL, 0, packMaintain, NULL, 0, NULL);
         if (findPacker)

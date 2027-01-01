@@ -43,7 +43,13 @@ static void findQueue(int resetPosition) {
         return;
     }
     findStart();
-    if (!findWake || !findReader || !findWriter)
+    if (!findWake || !findReader)
+        return;
+    if (!findWriter
+#ifdef LUMA_TEST
+        && !findTestFrozen
+#endif
+    )
         return;
     AcquireSRWLockExclusive(&findGate);
     findJob.serial = InterlockedIncrement(&findSerial);
