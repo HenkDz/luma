@@ -748,10 +748,13 @@ static int nativeEnsureFolder(int drive, WCHAR path[CAP], PackView *view, U *id)
         WIN32_FILE_ATTRIBUTE_DATA attr;
         WCHAR terminator = path[end];
         path[end] = 0;
-        ok = nativePath(path, native, len(native)) && GetFileAttributesExW(native, GetFileExInfoStandard, &attr) &&
-             (attr.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY &&
-             packLogPut(&writer, PACK_LOG_PUT | PACK_LOG_FOLDER, next, parent, 0,
-                        minutesOf(findTicks(attr.ftLastWriteTime)), path + pieces[i]);
+        ok = nativePath(path, native, len(native)) && GetFileAttributesExW(native, GetFileExInfoStandard, &attr);
+        if (ok && (attr.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            ok = 0;
+        }
+        if (ok) ok = packLogPut(&writer, PACK_LOG_PUT | PACK_LOG_FOLDER, next, parent, 0,
+                                 minutesOf(findTicks(attr.ftLastWriteTime)), path + pieces[i]);
         path[end] = terminator;
         if (ok) parent = next++;
         else if (!GetLastError()) SetLastError(ERROR_ACCESS_DENIED);
