@@ -50,6 +50,7 @@ static U packExtCode(const char *ext, size_t bytes) {
     return (hash >> PACK_PARENT_BITS) & 63u;
 }
 typedef struct { U hash, position; } PackDirectoryKey;
+typedef struct { U parent, first, end; } PackDirectorySpan;
 typedef struct PackMapping PackMapping;
 typedef struct {
     const PackHeader *header;
@@ -60,6 +61,8 @@ typedef struct {
     BY_HANDLE_FILE_INFORMATION key;
     PackDirectoryKey *keys;
     U keyCount;
+    PackDirectorySpan *spans;
+    U spanCount;
     PackMapping *mapping;
 } PackView;
 struct PackMapping { PackView view; int drive, users; };
@@ -147,6 +150,7 @@ static void packClose(PackView *view) {
         }
     }
     free(view->keys);
+    free(view->spans);
     *view = (PackView){0};
 }
 static int packSameFile(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FILE_INFORMATION *b) {
@@ -983,7 +987,12 @@ static void packMerge(FindPage *page, PackLane *lane) {
     }
 }
 static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int reverse, FindAnchor *anchor) {
+#ifdef LUMA_TEST
     PackView *view = packViews + drive;
+#else
+    PackView mapped = {0};
+    PackView *view = &mapped;
+#endif
     int standalone = findUsesPacked();
     if (standalone) AcquireSRWLockShared(packLiveGate + drive);
     int opened = packOpen(drive, view);
@@ -1153,6 +1162,8 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     packChangesClose(&changes);
 #ifdef LUMA_TEST
     sqlite3_close(s);
+#else
+    packClose(view);
 #endif
     return ok;
 }

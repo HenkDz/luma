@@ -174,6 +174,9 @@ static int nativeCopyPart(FILE *part, FILE *output, Q expected) {
     return 1;
 }
 
+static SRWLOCK nativeWrites[26];
+static volatile LONG nativeListing[26];
+
 static int nativeSealPack(NativePack *p, DWORD volume) {
     PackHeader h = {.magic = PACK_MAGIC, .count = p->count, .lastId = p->count, .volume = volume,
                     .epoch = p->epoch, .journal = p->journal, .cursor = p->cursor,
@@ -185,8 +188,16 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
     packPath(p->drive, target, len(target), L".packed");
     if (h.bytes > UINT32_MAX || (!p->replace && GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES))
         return 0;
-    HANDLE file = CreateFileW(stage, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE file = CreateFileW(stage, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(file, &info) || info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        !SetEndOfFile(file)) {
+        CloseHandle(file);
+        return 0;
+    }
     int fd = _open_osfhandle((intptr_t)file, _O_BINARY);
     FILE *output = fd >= 0 ? _fdopen(fd, "w+b") : NULL;
     if (!output) {
@@ -229,9 +240,11 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
     if (view) UnmapViewOfFile(view);
     if (map) CloseHandle(map);
     if (fclose(output)) ok = 0;
+    AcquireSRWLockExclusive(nativeWrites + p->drive);
     AcquireSRWLockExclusive(packLiveGate + p->drive);
     ok = ok && !findClosing && MoveFileExW(stage, target, MOVEFILE_WRITE_THROUGH | (p->replace ? MOVEFILE_REPLACE_EXISTING : 0));
     ReleaseSRWLockExclusive(packLiveGate + p->drive);
+    ReleaseSRWLockExclusive(nativeWrites + p->drive);
     if (!ok) DeleteFileW(stage);
     if (ok) {
 #ifdef LUMA_TEST
@@ -353,13 +366,16 @@ static int nativeMergedRow(const PackView *view, const PackChanges *changes, U i
     return 1;
 }
 
-static SRWLOCK nativeWrites[26];
-
 static int nativeCompact(int drive, int pause) {
     PackView view = {0};
     PackChanges changes = {0};
     if (!packOpen(drive, &view) ||
         !packLogLoad(drive, view.header->epoch, view.header->generation, &changes)) {
+        packClose(&view);
+        return 0;
+    }
+    if (!changes.count && !changes.journal) {
+        packChangesClose(&changes);
         packClose(&view);
         return 0;
     }
@@ -423,6 +439,9 @@ static int nativeCompact(int drive, int pause) {
     }
     AcquireSRWLockExclusive(nativeWrites + drive);
     AcquireSRWLockExclusive(packLiveGate + drive);
+    PackView current = {0};
+    ok = ok && packOpen(drive, &current) && current.header->epoch == h.epoch;
+    packClose(&current);
     ok = packOutputSwap(&output, ok);
     if (ok && pause == 2) {
         puts("merge swapped before log trim");
@@ -443,36 +462,31 @@ typedef struct {
     int dir, seen, ownsName;
 } NativeChild;
 
-typedef struct { U parent, first, end; } NativeSpan;
-
 typedef struct {
     PackView view;
     PackLogWriter log;
     U nextId;
-    NativeSpan *spans;
-    U spanCount;
 } NativeUpdate;
 
 static int nativeSpanOrder(const void *a, const void *b) {
-    U x = ((const NativeSpan *)a)->parent, y = ((const NativeSpan *)b)->parent;
+    U x = ((const PackDirectorySpan *)a)->parent, y = ((const PackDirectorySpan *)b)->parent;
     return (x > y) - (x < y);
 }
 
-static int nativeChildSpans(NativeUpdate *update) {
-    const PackView *view = &update->view;
+static void nativeChildSpans(PackView *view) {
+    if (view->spans) return;
     U count = 0;
     for (U i = 1; i < view->header->count; i++)
         if (i == 1 || packParent(view->rows + i) != packParent(view->rows + i - 1)) count++;
-    if (!count) return 1;
-    update->spans = malloc((size_t)count * sizeof(*update->spans));
-    if (!update->spans) return 0;
+    if (!count) return;
+    view->spans = malloc((size_t)count * sizeof(*view->spans));
+    if (!view->spans) return;
     for (U first = 1, end; first < view->header->count; first = end) {
         U parent = packParent(view->rows + first);
         for (end = first + 1; end < view->header->count && packParent(view->rows + end) == parent; end++) {}
-        update->spans[update->spanCount++] = (NativeSpan){parent, first, end};
+        view->spans[view->spanCount++] = (PackDirectorySpan){parent, first, end};
     }
-    qsort(update->spans, update->spanCount, sizeof(*update->spans), nativeSpanOrder);
-    return 1;
+    qsort(view->spans, view->spanCount, sizeof(*view->spans), nativeSpanOrder);
 }
 
 static int nativeChildOrder(const void *a, const void *b) {
@@ -497,16 +511,16 @@ static int nativeCurrentChildren(NativeUpdate *update, U parent, NativeChild **c
     PackView *view = &update->view;
     PackChanges *changes = &update->log.old;
     U dense = packIndexForId(view, parent), cap = 0;
-    U lo = 0, hi = update->spanCount;
+    U lo = 0, hi = view->spanCount;
     while (lo < hi) {
         U mid = lo + (hi - lo) / 2;
-        if (update->spans[mid].parent < dense) lo = mid + 1;
+        if (view->spans[mid].parent < dense) lo = mid + 1;
         else hi = mid;
     }
-    NativeSpan whole = {dense, 1, view->header->count};
-    U spans = update->spanCount ? update->spanCount : 1;
+    PackDirectorySpan whole = {dense, 1, view->header->count};
+    U spans = view->spanCount ? view->spanCount : 1;
     for (U span = lo; dense < view->header->count && span < spans; span++) {
-        const NativeSpan *range = update->spanCount ? update->spans + span : &whole;
+        const PackDirectorySpan *range = view->spanCount ? view->spans + span : &whole;
         if (range->parent != dense) break;
         for (U at = range->first; at < range->end; at++) {
             const PackRow *row = view->rows + at;
@@ -617,15 +631,14 @@ static int nativeUpdateFolder(int drive, U id, const WCHAR *path, int deep, Pack
         SetLastError(ERROR_INVALID_DATA);
         return 0;
     }
+    nativeChildSpans(view);
     update.view = *view;
     int ok = packLogBegin(&update.log, drive, update.view.header->epoch, update.view.header->generation);
     update.nextId = update.view.header->lastId;
     for (U i = 0; ok && i < update.log.old.count; i++)
         update.nextId = max(update.nextId, update.log.old.latest[i]->id + 1);
-    if (ok && deep) ok = nativeChildSpans(&update);
     ok = ok && nativeReadChanges(&update, id, path, 0, deep, 0);
     ok = packLogEnd(&update.log, ok);
-    free(update.spans);
     ReleaseSRWLockExclusive(nativeWrites + drive);
     return ok;
 }
@@ -914,6 +927,29 @@ static int nativeReadyState(int drive, const PackView *view, const NativeReplay 
     return unread || replay->unread || (view->header && (view->header->coverage & 0x80000000u)) ? FIND_PARTIAL : FIND_READY;
 }
 
+typedef struct {
+    int drive;
+    USN_JOURNAL_DATA_V0 boundary;
+    int journal;
+} NativeListing;
+
+static DWORD WINAPI nativeList(void *arg) {
+    NativeListing *listing = arg;
+    DWORD result = nativeBuildDrive(listing->drive, listing->journal ? &listing->boundary : NULL, 1);
+    InterlockedExchange(nativeListing + listing->drive, 0);
+    return result;
+}
+
+static HANDLE nativeStartListing(int drive, FindVolume *volume, NativeListing *listing, int saved) {
+    *listing = (NativeListing){.drive = drive};
+    listing->journal = findJournalHead(volume, &listing->boundary);
+    findStatus(drive, saved ? FIND_SAVED : FIND_BUILDING);
+    InterlockedExchange(nativeListing + drive, 1);
+    HANDLE worker = CreateThread(NULL, 0, nativeList, listing, 0, NULL);
+    if (!worker) InterlockedExchange(nativeListing + drive, 0);
+    return worker;
+}
+
 static int nativeRebuild(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, int saved) {
     USN_JOURNAL_DATA_V0 boundary;
     int journal = findJournalHead(volume, &boundary);
@@ -933,7 +969,7 @@ static DWORD WINAPI findNativePacker(void *unused) {
     while (!findClosing) {
         DWORD work = InterlockedExchange(&nativeMergeMask, 0);
         for (int drive = 0; work && drive < 26 && !findClosing; drive++) {
-            if (!(work & (1u << drive))) continue;
+            if (!(work & (1u << drive)) || nativeListing[drive]) continue;
             if (nativeCompact(drive, 0)) {
                 InterlockedIncrement(nativeSwapped + drive);
                 PostMessageW(app, FIND_CHANGED, 0, 0);
@@ -956,6 +992,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     PackView view = {0};
     NativeReplay replay = {0};
     int saved = nativeRestoreCursor(drive, &view, &replay) && view.header->volume == volume.volume;
+    InterlockedExchange(packBad + drive, 0);
     if (!saved && !view.header && legacyImport(drive, volume.volume))
         saved = nativeRestoreCursor(drive, &view, &replay) && view.header->volume == volume.volume;
     if (saved) {
@@ -966,15 +1003,32 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     int ok = saved || nativeRebuild(drive, &volume, &view, &replay, 0);
     int recovering = ok && !scoped && (saved || replay.journal);
     findStatus(drive, ok ? recovering ? FIND_SAVED : nativeReadyState(drive, &view, &replay) : FIND_ERROR);
+    NativeListing listing;
+    HANDLE build = NULL;
     if (recovering && !replay.journal) {
-        ok = nativeRebuild(drive, &volume, &view, &replay, 1);
-        recovering = ok && replay.journal;
-        if (ok && !recovering) findStatus(drive, nativeReadyState(drive, &view, &replay));
+        build = nativeStartListing(drive, &volume, &listing, 1);
+        ok = build != NULL;
+        recovering = 0;
     }
     double nextJournal = now() + 30000;
     double deviceCheck = 0;
     LONG generation = nativeSwapped[drive];
     while (ok && !findClosing && (GetLogicalDrives() & (1u << drive))) {
+        if (build && WaitForSingleObject(build, 0) == WAIT_OBJECT_0) {
+            DWORD result;
+            ok = GetExitCodeThread(build, &result) && !result;
+            CloseHandle(build);
+            build = NULL;
+            packClose(&view);
+            ok = ok && nativeRestoreCursor(drive, &view, &replay);
+            if (!ok) break;
+            recovering = !!replay.journal;
+            if (!recovering) {
+                InterlockedExchange(findRepair + drive, 0);
+                InterlockedExchange(findUncertain + drive, 1);
+                findStatus(drive, nativeReadyState(drive, &view, &replay));
+            }
+        }
         LONG swapped = nativeSwapped[drive];
         if (generation != swapped) {
             generation = swapped;
@@ -1000,6 +1054,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         }
         if (!ok) break;
         LONG recheck = InterlockedAnd(&findRecheck, ~(1u << drive));
+        if (InterlockedExchange(packBad + drive, 0)) recheck |= 1u << drive;
         if (lost || (recheck & (1u << drive))) {
             if (driven) fprintf(stderr, "search %c notification recovery: lost %d, recheck %d\n", 'A' + drive, lost, !!(recheck & (1u << drive)));
             InterlockedExchange(findRepair + drive, 1);
@@ -1013,26 +1068,25 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
                 }
                 if (ok) InterlockedExchange(findRepair + drive, 0);
                 changed = 1;
-            } else if (replay.journal && !(recheck & (1u << drive)))
-                recovering = 1;
-            else {
-                ok = nativeRebuild(drive, &volume, &view, &replay, 1);
-                recovering = ok && replay.journal;
-                if (ok && !recovering) {
-                    InterlockedExchange(findRepair + drive, 0);
-                    findStatus(drive, nativeReadyState(drive, &view, &replay));
+            } else if (!build) {
+                if (replay.journal && !(recheck & (1u << drive))) recovering = 1;
+                else {
+                    build = nativeStartListing(drive, &volume, &listing, 1);
+                    ok = build != NULL;
+                    recovering = 0;
                 }
             }
         }
-        if (ok && !scoped && replay.journal && (recovering || now() >= nextJournal)) {
+        if (ok && !build && !scoped && replay.journal && (recovering || now() >= nextJournal)) {
             int more = nativeReplaySlice(drive, &volume, &view, &replay);
             if (more < 0) {
                 InterlockedExchange(findRepair + drive, 1);
-                ok = nativeRebuild(drive, &volume, &view, &replay, 1);
-                more = ok && replay.journal;
+                build = nativeStartListing(drive, &volume, &listing, 1);
+                ok = build != NULL;
+                more = 0;
             }
             recovering = more > 0;
-            if (ok && !recovering) {
+            if (ok && !build && !recovering) {
                 nextJournal = now() + 30000;
                 InterlockedExchange(findRepair + drive, 0);
                 findStatus(drive, nativeReadyState(drive, &view, &replay));
@@ -1049,6 +1103,10 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         }
     }
     InterlockedExchange(findSearchable + drive, 0);
+    if (build) {
+        WaitForSingleObject(build, INFINITE);
+        CloseHandle(build);
+    }
     if (!ok) findStatus(drive, FIND_ERROR);
     packClose(&view);
     findCloseVolume(&volume);
