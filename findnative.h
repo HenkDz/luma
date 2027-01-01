@@ -527,10 +527,10 @@ typedef struct {
 } NativeChild;
 
 typedef struct {
-    PackView view;
+    PackView *view;
     PackLogWriter log;
     U nextId;
-    int unread;
+    int drive, unread;
 } NativeUpdate;
 
 static int nativeSpanOrder(const void *a, const void *b) {
@@ -573,7 +573,7 @@ static int nativeChildAdd(NativeChild **children, U *count, U *cap, NativeChild 
 }
 
 static int nativeCurrentChildren(NativeUpdate *update, U parent, NativeChild **children, U *count) {
-    PackView *view = &update->view;
+    PackView *view = update->view;
     PackChanges *changes = &update->log.old;
     U dense = packIndexForId(view, parent), cap = 0;
     U lo = 0, hi = view->spanCount;
@@ -620,7 +620,7 @@ typedef struct NativeRelist {
     WCHAR *path;
     Q size, before;
     U id, changed, oldChanged;
-    int fresh, missing;
+    int fresh, missing, kept;
     WCHAR name[];
 } NativeRelist;
 
@@ -645,6 +645,20 @@ static int nativeQueueRelist(NativeRelist **pending, NativeRelist *parent, const
 
 enum { NATIVE_RELIST_DEEP = 1, NATIVE_RELIST_EXACT_FILES = 2 };
 
+enum { NATIVE_UPDATED = 1, NATIVE_UPDATED_UNREADABLE };
+
+// Reads why Windows refused one file or folder. A deleted one, even while other programs still hold it open, is
+// covered by its own change. Any other refusal is noted as unread. Listing the drive again would meet it again.
+static int nativeRefusal(DWORD error) {
+    static LONG (NTAPI *status)(void);
+    if (error == ERROR_ACCESS_DENIED) {
+        if (!status) status = (LONG (NTAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetLastNtStatus");
+        if (status && status() == (LONG)0xC0000056) return NATIVE_UPDATED; // STATUS_DELETE_PENDING
+    }
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_INVALID_PARAMETER ?
+        NATIVE_UPDATED : NATIVE_UPDATED_UNREADABLE;
+}
+
 static int nativeFileMetadata(const WCHAR *path, Q *size, U *changed) {
     WCHAR native[CAP + 16];
     WIN32_FILE_ATTRIBUTE_DATA info;
@@ -665,35 +679,30 @@ static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, Nativ
     const WCHAR *path = folder->path;
     size_t prefix = wcslen(path);
     if (findClosing) { SetLastError(ERROR_OPERATION_ABORTED); return 0; }
-    if (!nativePath(path, native, len(native))) { SetLastError(ERROR_FILENAME_EXCED_RANGE); return 0; }
-    HANDLE file = CreateFileW(native, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    HANDLE file = nativePath(path, native, len(native)) ?
+        CreateFileW(native, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE;
     int denied = 0;
-    if (file != INVALID_HANDLE_VALUE) {
-        BY_HANDLE_FILE_INFORMATION info;
-        if (!GetFileInformationByHandle(file, &info)) {
-            DWORD error = GetLastError();
-            CloseHandle(file);
-            SetLastError(error);
-            return 0;
-        }
-        folder->missing =
-            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY ||
-            info.dwVolumeSerialNumber != update->view.header->volume;
-    } else {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (file == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         folder->missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY;
         denied = error == ERROR_ACCESS_DENIED;
-        if (!folder->missing && !denied) return 0;
-        update->unread |= denied;
-    }
+        folder->kept = !folder->missing && !denied;
+    } else if (GetFileInformationByHandle(file, &info))
+        folder->missing =
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY ||
+            info.dwVolumeSerialNumber != update->view->header->volume;
+    else folder->kept = 1;
     NativeChild *children = NULL;
     U count = 0;
     int ok = 1;
-    if (folder->missing && !folder->id) {
+    if (folder->missing && !folder->id) { folder->missing = 0; folder->kept = 1; }
+    update->unread |= denied || folder->kept;
+    if (folder->kept) {
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-        SetLastError(ERROR_PATH_NOT_FOUND);
-        return 0;
+        folder->size = folder->before;
+        return 1;
     }
     if (!folder->missing && !folder->fresh && !nativeCurrentChildren(update, folder->id, &children, &count)) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -702,7 +711,7 @@ static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, Nativ
     while (ok && !denied && !folder->missing) {
         if (!GetFileInformationByHandleEx(file, FileFullDirectoryInfo, buffer, 65536)) {
             DWORD error = GetLastError();
-            ok = error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND;
+            folder->kept = error != ERROR_NO_MORE_FILES && error != ERROR_FILE_NOT_FOUND;
             break;
         }
         FILE_FULL_DIR_INFO *item = (void *)buffer;
@@ -726,15 +735,16 @@ static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, Nativ
                     if (old && old->dir != dir) old = NULL;
                     if (old) old->seen = 1;
                     U changed = minutesOf(item->LastWriteTime.QuadPart), row = old ? old->id : update->nextId++;
-                    if (dir && ((mode & NATIVE_RELIST_DEEP) || !old)) {
+                    Q size = dir ? 0 : item->EndOfFile.QuadPart;
+                    // NTFS directory entries can retain a different hard-link name's old size and time.
+                    int gone = !dir && ((mode & NATIVE_RELIST_EXACT_FILES) || !old || old->size != size || old->changed != changed) &&
+                        !nativeFileMetadata(child, &size, &changed) && nativeRefusal(GetLastError()) == NATIVE_UPDATED;
+                    if (gone) {
+                        if (old) old->seen = 0;
+                    } else if (dir && ((mode & NATIVE_RELIST_DEEP) || !old)) {
                         ok = bytes && nativeQueueRelist(pending, folder, child, child + at, row, changed, old);
                     } else {
-                        Q size = dir ? old->size : item->EndOfFile.QuadPart;
-                        // NTFS directory entries can retain a different hard-link name's old size and time.
-                        if (!dir && ((mode & NATIVE_RELIST_EXACT_FILES) || !old || old->size != size || old->changed != changed)) {
-                            int exact = nativeFileMetadata(child, &size, &changed);
-                            if (!exact && (mode & NATIVE_RELIST_EXACT_FILES)) { ok = 0; break; }
-                        }
+                        if (dir) size = old->size;
                         folder->size += size;
                         if (!old || old->size != size || old->changed != changed)
                             ok = bytes && packLogPut(&update->log, PACK_LOG_PUT | (dir ? PACK_LOG_FOLDER : 0),
@@ -748,7 +758,9 @@ static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, Nativ
     }
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-    for (U i = 0; ok && i < count; i++)
+    // A listing that stopped early keeps the rows it did not reach.
+    if (folder->kept) { folder->size = folder->before; update->unread = 1; }
+    for (U i = 0; ok && !folder->kept && i < count; i++)
         if (!children[i].seen)
             ok = packLogPut(&update->log, PACK_LOG_DELETE, children[i].id, 0, 0, 0, NULL);
     for (U i = 0; i < count; i++)
@@ -759,7 +771,7 @@ static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, Nativ
 }
 
 static int nativeResizeParents(NativeUpdate *update, U id, Q size, int missing) {
-    const PackView *view = &update->view;
+    const PackView *view = update->view;
     const PackChanges *changes = &update->log.old;
     Q delta = 0;
     int first = 1;
@@ -816,7 +828,7 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
         NativeRelist *folder = listed;
         listed = folder->next;
         if (ok && !folder->parent)
-            ok = nativeResizeParents(update, folder->id, folder->size, folder->missing);
+            ok = folder->kept || nativeResizeParents(update, folder->id, folder->size, folder->missing);
         else if (ok && folder->missing && !folder->fresh)
             ok = packLogPut(&update->log, PACK_LOG_DELETE, folder->id, 0, 0, 0, NULL);
         else if (ok && !folder->missing) {
@@ -928,38 +940,69 @@ static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, const PackC
     return parent;
 }
 
-enum { NATIVE_UPDATED = 1, NATIVE_UPDATED_UNREADABLE };
+// Loading the log costs milliseconds and flushing it waits for the disk, so one open update takes many folders.
+static int nativeUpdateOpen(NativeUpdate *update, int drive, PackView *view) {
+    *update = (NativeUpdate){.view = view, .drive = drive};
+    AcquireSRWLockExclusive(nativeWrites + drive);
+    int ok = packOpen(drive, view);
+    if (!ok) SetLastError(ERROR_INVALID_DATA);
+    else {
+        nativeChildSpans(view);
+        ok = packLogBegin(&update->log, drive, view->header);
+        update->nextId = view->header->lastId;
+        for (U i = 0; ok && i < update->log.old.count; i++)
+            update->nextId = max(update->nextId, update->log.old.latest[i]->id + 1);
+    }
+    if (ok) return 1;
+    DWORD error = GetLastError();
+    if (update->log.file) packLogEnd(&update->log, 0);
+    ReleaseSRWLockExclusive(nativeWrites + drive);
+    SetLastError(error);
+    return 0;
+}
 
-static int nativeUpdateFolder(int drive, const WCHAR *path, int mode, PackView *view) {
+static int nativeUpdateClose(NativeUpdate *update) {
+    int ok = packLogEnd(&update->log, 1);
+    DWORD error = GetLastError();
+    ReleaseSRWLockExclusive(nativeWrites + update->drive);
+    SetLastError(error);
+    return ok;
+}
+
+// Each folder is one transaction. Returns 0 only when the search list itself could not take it.
+static int nativeRelist(NativeUpdate *update, const WCHAR *path, int mode) {
     WCHAR *target = _wcsdup(path);
     if (!target) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    NativeUpdate update = {0};
-    AcquireSRWLockExclusive(nativeWrites + drive);
-    if (!packOpen(drive, view)) {
-        ReleaseSRWLockExclusive(nativeWrites + drive);
-        free(target);
-        SetLastError(ERROR_INVALID_DATA);
-        return 0;
-    }
-    nativeChildSpans(view);
-    int ok = packLogBegin(&update.log, drive, view->header);
-    update.nextId = view->header->lastId;
-    for (U i = 0; ok && i < update.log.old.count; i++)
-        update.nextId = max(update.nextId, update.log.old.latest[i]->id + 1);
     size_t requested = wcslen(target);
-    U id = ok ? nativeResolveFolder(drive, target, view, &update.log.old) : UINT32_MAX;
-    update.view = *view;
+    update->unread = 0;
+    U id = nativeResolveFolder(update->drive, target, update->view, &update->log.old);
     // A deep target under an unresolved path is covered by walking that new branch only.
     if (requested != wcslen(target)) mode &= ~NATIVE_RELIST_DEEP;
-    ok = ok && id != UINT32_MAX && nativeReadChanges(&update, id, target, mode);
-    ok = packLogEnd(&update.log, ok);
+    int ok = 1;
+    if (id == UINT32_MAX) update->unread = 1;
+    else ok = nativeReadChanges(update, id, target, mode) && packLogCommit(&update->log);
+    if (!ok) {
+        DWORD error = GetLastError();
+        packLogDrop(&update->log);
+        SetLastError(error);
+    }
     free(target);
-    ReleaseSRWLockExclusive(nativeWrites + drive);
-    return ok ? (update.unread ? NATIVE_UPDATED_UNREADABLE : NATIVE_UPDATED) : 0;
+    return !ok ? 0 : update->unread ? NATIVE_UPDATED_UNREADABLE : NATIVE_UPDATED;
+}
+
+static int nativeUpdateFolder(int drive, const WCHAR *path, int mode, PackView *view) {
+    NativeUpdate update;
+    if (!nativeUpdateOpen(&update, drive, view)) return 0;
+    int result = nativeRelist(&update, path, mode);
+    DWORD error = GetLastError();
+    if (!nativeUpdateClose(&update) && result) return 0;
+    SetLastError(error);
+    return result;
 }
 
 typedef struct {
     WCHAR *path;
+    U hash;
     int mode;
 } NativeNotice;
 
@@ -971,8 +1014,6 @@ typedef struct {
     int count, capacity, capped, preferOld;
 } NativeNotices;
 
-enum { NATIVE_NOTICE_RENAME = 4 };
-
 static void nativeClearNotices(NativeNotices *list) {
     while (list->count) free(list->targets[--list->count].path);
     free(list->targets);
@@ -981,8 +1022,10 @@ static void nativeClearNotices(NativeNotices *list) {
 
 static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
     enum { NOTICE_LIMIT = 4096, NOTICE_PATH_BYTES = 2 * 1024 * 1024 };
+    U hash = 2166136261u;
+    for (const WCHAR *c = path; *c; c++) hash = (hash ^ *c) * 16777619u;
     int at = list->count;
-    while (at && wcscmp(list->targets[at - 1].path, path)) at--;
+    while (at && (list->targets[at - 1].hash != hash || wcscmp(list->targets[at - 1].path, path))) at--;
     NativeNotice target;
     if (at) {
         target = list->targets[--at];
@@ -995,16 +1038,14 @@ static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
             list->targets = targets;
             list->capacity = capacity;
         }
-        target = (NativeNotice){_wcsdup(path), mode};
+        target = (NativeNotice){_wcsdup(path), hash, mode};
         if (!target.path) return 0;
         size_t bytes = (wcslen(path) + 1) * sizeof(WCHAR);
         while (list->count == list->capacity || list->pathBytes + bytes > NOTICE_PATH_BYTES) {
             list->capped = 1;
-            int drop = 0;
-            while (drop + 1 < list->count && (list->targets[drop].mode & NATIVE_NOTICE_RENAME)) drop++;
-            list->pathBytes -= (wcslen(list->targets[drop].path) + 1) * sizeof(WCHAR);
-            free(list->targets[drop].path);
-            memmove(list->targets + drop, list->targets + drop + 1, (--list->count - drop) * sizeof(*list->targets));
+            list->pathBytes -= (wcslen(list->targets[0].path) + 1) * sizeof(WCHAR);
+            free(list->targets[0].path);
+            memmove(list->targets, list->targets + 1, --list->count * sizeof(*list->targets));
         }
         list->pathBytes += bytes;
         at = list->count++;
@@ -1067,8 +1108,7 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
         if (!leaf) leaf = path + rootChars;
         WCHAR separator = *leaf;
         *leaf = 0;
-        int rename = event->Action == FILE_ACTION_RENAMED_OLD_NAME || event->Action == FILE_ACTION_RENAMED_NEW_NAME;
-        int added = nativeNotifyPush(list, path, rename ? NATIVE_NOTICE_RENAME : 0);
+        int added = nativeNotifyPush(list, path, 0);
         *leaf = separator;
         int deep = event->Action == FILE_ACTION_ADDED || event->Action == FILE_ACTION_RENAMED_NEW_NAME;
         if (added && (deep || event->Action == FILE_ACTION_MODIFIED) &&
@@ -1076,7 +1116,7 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
             DWORD attrs = GetFileAttributesW(native);
             if (attrs != INVALID_FILE_ATTRIBUTES &&
                 (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY)
-                added = nativeNotifyPush(list, path, (deep ? NATIVE_RELIST_DEEP : 0) | (rename ? NATIVE_NOTICE_RENAME : 0));
+                added = nativeNotifyPush(list, path, deep ? NATIVE_RELIST_DEEP : 0);
 #ifdef NATIVE_NOTIFY_ALIASES
             if (event->Action == FILE_ACTION_MODIFIED && attrs != INVALID_FILE_ATTRIBUTES &&
                 !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
@@ -1099,50 +1139,49 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
     int complete = 1;
     double start = now();
     LONG generation = InterlockedCompareExchange(nativeSwapped + drive, 0, 0);
-    if (list->retryAt && list->retryGeneration == generation && start < list->retryAt) return 1;
+    if (!list->count || (list->retryAt && list->retryGeneration == generation && start < list->retryAt)) return 1;
     list->retryAt = 0;
+    NativeUpdate update;
+    int open = nativeUpdateOpen(&update, drive, view);
+    if (!open) {
+        if (driven) fprintf(stderr, "search %c could not open its list for changes (%lu)\n", 'A' + drive, GetLastError());
+        nativeClearNotices(list);
+        return 0;
+    }
     double deadline = start + 100;
-    while (list->count && !findClosing && now() < deadline) {
-        // Publish both sides of a move promptly, alternating with older work.
+    for (int first = 1; list->count && !findClosing && (first || now() < deadline); first = 0) {
+        // The newest folder goes first. Every other one is the oldest, so none waits for ever.
         int remaining = --list->count;
         int at = list->preferOld ? 0 : remaining;
-        if (!list->preferOld)
-            for (int i = remaining; i >= 0; i--)
-                if (list->targets[i].mode & NATIVE_NOTICE_RENAME) { at = i; break; }
         list->preferOld = !list->preferOld;
         NativeNotice target = list->targets[at];
         memmove(list->targets + at, list->targets + at + 1, (remaining - at) * sizeof(*list->targets));
         size_t pathBytes = (wcslen(target.path) + 1) * sizeof(WCHAR);
         list->pathBytes -= pathBytes;
         if (changed) *changed = 1;
-        const WCHAR *folder = target.path;
-        DWORD attrs = nativePath(folder, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
+        DWORD attrs = nativePath(target.path, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
         int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
-            nativeUpdateFolder(drive, folder, target.mode & ~NATIVE_NOTICE_RENAME, view) : NATIVE_UPDATED;
-        if (result == NATIVE_UPDATED_UNREADABLE) {
-            if (unread) *unread = 1;
-        } else if (!result) {
+            nativeRelist(&update, target.path, target.mode) : NATIVE_UPDATED;
+        if (result == NATIVE_UPDATED_UNREADABLE && unread) *unread = 1;
+        if (!result) {
             DWORD error = GetLastError();
-            if (error == ERROR_ACCESS_DENIED) {
-                if (unread) *unread = 1;
-            } else if (error == ERROR_BUFFER_OVERFLOW) {
-                // Keep the directory pending while compaction makes room for its transaction.
+            if (error == ERROR_BUFFER_OVERFLOW) {
+                // Keep the folder first in line while a merge makes room for its transaction.
                 list->targets[list->count++] = target;
                 list->pathBytes += pathBytes;
                 list->retryAt = now() + 1000;
                 list->retryGeneration = generation;
                 list->preferOld = 0;
                 InterlockedOr(&nativeMergeMask, 1u << drive);
-                return 0;
-            } else if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND && error != ERROR_DIRECTORY) {
-                if (error == ERROR_FILE_TOO_LARGE) InterlockedOr(&findRecheck, 1u << drive);
-                complete = 0;
-                if (driven) fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
+                break;
             }
+            if (error == ERROR_FILE_TOO_LARGE) InterlockedOr(&findRecheck, 1u << drive);
+            complete = 0;
+            if (driven) fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
         }
         free(target.path);
     }
-    return complete;
+    return nativeUpdateClose(&update) && complete;
 }
 
 #ifdef LUMA_TEST
@@ -1160,7 +1199,7 @@ static int nativeRestoreCursor(int drive, PackView *view, NativeReplay *replay) 
     PackChanges changes = {0};
     int ok = packOpen(drive, view) &&
              packLogLoad(drive, view->header, &changes);
-    *replay = (NativeReplay){0};
+    nativeReplayClear(replay);
     if (ok) {
         replay->journal = changes.journal ? changes.journal : view->header->journal;
         replay->cursor = changes.journal ? changes.cursor : view->header->cursor;
@@ -1169,78 +1208,55 @@ static int nativeRestoreCursor(int drive, PackView *view, NativeReplay *replay) 
     return ok;
 }
 
-static int nativeSaveCursor(int drive, PackView *view, NativeReplay *replay) {
-    AcquireSRWLockExclusive(nativeWrites + drive);
-    int ok = packOpen(drive, view) && packLogAppend(drive, view->header,
-                PACK_LOG_CURSOR, (U)replay->cursor, (U)(replay->cursor >> 32), replay->journal, 0, NULL);
-    ReleaseSRWLockExclusive(nativeWrites + drive);
-    return ok;
-}
-
+// Returns 1 while changes remain, 0 when the list is current and -1 when only a new listing can help.
 static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, Q end) {
-    double deadline = now() + 45;
-    for (int attempt = 0, directories = 0;
-         replay->at < replay->count && !findClosing && attempt < 64 && directories < 8 && (!attempt || now() < deadline);
-         attempt++, replay->at++) {
+    if (replay->at == replay->count) {
+        replay->cursor = replay->next;
+        return replay->cursor < end;
+    }
+    NativeUpdate update;
+    int open = nativeUpdateOpen(&update, drive, view), ok = open;
+    double deadline = now() + 100;
+    for (int first = 1; ok && replay->at < replay->count && !findClosing && (first || now() < deadline); first = 0, replay->at++) {
         NativeJournalTarget target = replay->targets[replay->at];
         if (target.flags & JOURNAL_ALIAS) {
-            if (!nativeJournalAliases(volume, drive, target, replay)) {
-                if (driven) fprintf(stderr, "search %c could not resolve journal hard-link names (%lu)\n",
-                                    'A' + drive, GetLastError());
-                return -1;
-            }
+            ok = nativeJournalAliases(volume, drive, target, replay);
+            if (!ok) break;
             continue;
         }
-        directories++;
-        WCHAR path[CAP], native[CAP + 16];
+        WCHAR path[CAP];
         int found = nativeJournalPath(volume, drive, target.ref, path);
         if (found < 0) replay->unread = 1;
         if (found <= 0 || findStoragePath(path)) continue;
         if (*findTestNativeScope && !findWithin(path, findTestNativeScope)) continue;
-        if (!nativePath(path, native, len(native))) continue;
-        DWORD attrs = GetFileAttributesW(native);
-        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        int result = nativeUpdateFolder(drive, path, target.flags, view);
-        if (!result) {
-            DWORD trouble = GetLastError();
-            attrs = GetFileAttributesW(native);
-            if (attrs != INVALID_FILE_ATTRIBUTES) {
-                if (driven) fprintf(stderr, "search %c journal relist failed (%lu)\n", 'A' + drive, trouble);
-                if (trouble == ERROR_BUFFER_OVERFLOW) {
-                    InterlockedOr(&nativeMergeMask, 1u << drive);
-                    Sleep(40);
-                    return 1;
-                }
-                if (trouble == ERROR_ACCESS_DENIED || trouble == ERROR_SHARING_VIOLATION) {
-                    replay->unread = 1;
-                    continue;
-                }
-                return -1;
-            }
-            continue;
-        }
+        int result = nativeRelist(&update, path, target.flags);
+        ok = result != 0;
+        if (!ok) break;
         replay->changed = 1;
         if (result == NATIVE_UPDATED_UNREADABLE) replay->unread = 1;
     }
-    if (findClosing) return 0;
-    if (replay->at == replay->count) {
-        Q before = replay->cursor;
-        replay->cursor = replay->next;
-        if (replay->changed && !nativeSaveCursor(drive, view, replay)) {
-            DWORD error = GetLastError();
-            replay->cursor = before;
-            if (error == ERROR_BUFFER_OVERFLOW) {
-                InterlockedOr(&nativeMergeMask, 1u << drive);
-                Sleep(40);
-                return 1;
-            }
-            if (driven) fprintf(stderr, "search %c could not save journal cursor (%lu)\n", 'A' + drive, error);
-            return -1;
-        }
-        replay->changed = 0;
-        return replay->cursor < end;
+    int finished = ok && !findClosing && replay->at == replay->count;
+    if (finished && replay->changed)
+        ok = packLogPut(&update.log, PACK_LOG_CURSOR, (U)replay->next, (U)(replay->next >> 32), replay->journal, 0, NULL);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    if (open && !nativeUpdateClose(&update) && ok) {
+        ok = 0;
+        error = GetLastError();
     }
-    return 1;
+    if (findClosing) return 0;
+    if (!ok && error == ERROR_BUFFER_OVERFLOW) {
+        InterlockedOr(&nativeMergeMask, 1u << drive);
+        Sleep(40);
+        return 1;
+    }
+    if (!ok) {
+        if (driven) fprintf(stderr, "search %c journal replay failed (%lu)\n", 'A' + drive, error);
+        return -1;
+    }
+    if (!finished) return 1;
+    replay->changed = 0;
+    replay->cursor = replay->next;
+    return replay->cursor < end;
 }
 
 static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, NativeReplay *replay) {
@@ -1392,14 +1408,15 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             while (pending) {
                 NativePacket *packet = pending;
                 pending = packet->next;
-                if (built && !recovering && !pendingLost)
-                    pendingLost = !nativeQueueNotifications(drive, packet->body, packet->bytes, &notices, &replay.unread);
+                if (built && !nativeQueueNotifications(drive, packet->body, packet->bytes, &notices, &replay.unread))
+                    pendingLost = 1;
                 free(packet);
             }
             pendingEnd = &pending;
             pendingBytes = 0;
-            if (built && !recovering && pendingLost) {
-                pendingLost = 0;
+            int again = built && !recovering && pendingLost;
+            pendingLost = 0;
+            if (again) {
                 build = nativeStartListing(drive, &volume, &listing, 1);
                 if (!build) { ok = 0; break; }
             } else if (built && !recovering) {
@@ -1434,18 +1451,25 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             if (copy) memcpy(copy, volume.buffer, bytes);
             ok = findArm(&volume);
             lost = !copy || (ok && !nativeQueueNotifications(drive, copy, bytes, &notices, &replay.unread));
-            if (build && !listing.journal) {
-                if (!copy || pendingBytes + bytes + sizeof(NativePacket) > FIND_WATCH_BYTES) pendingLost = 1;
-                if (!pendingLost) {
-                    NativePacket *packet = malloc(sizeof(*packet) + bytes);
-                    if (packet) {
-                        packet->next = NULL;
-                        packet->bytes = bytes;
-                        memcpy(packet->body, copy, bytes);
-                        *pendingEnd = packet;
-                        pendingEnd = &packet->next;
-                        pendingBytes += sizeof(*packet) + bytes;
-                    } else pendingLost = 1;
+            if (build) {
+                // The new listing may have passed these folders already. Keep the newest changes to apply to it at once,
+                // instead of after everything the journal holds since it began.
+                NativePacket *packet = copy ? malloc(sizeof(*packet) + bytes) : NULL;
+                if (packet) {
+                    packet->next = NULL;
+                    packet->bytes = bytes;
+                    memcpy(packet->body, copy, bytes);
+                    *pendingEnd = packet;
+                    pendingEnd = &packet->next;
+                    pendingBytes += sizeof(*packet) + bytes;
+                } else pendingLost = 1;
+                while (pendingBytes > FIND_WATCH_BYTES + sizeof(*packet)) {
+                    packet = pending;
+                    pending = packet->next;
+                    if (!pending) pendingEnd = &pending;
+                    pendingBytes -= sizeof(*packet) + packet->bytes;
+                    free(packet);
+                    pendingLost = 1;
                 }
             }
             free(copy);
@@ -1453,9 +1477,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         if (!ok) break;
         if (notices.count) {
             double started = now();
-            int retrying = notices.retryAt != 0;
             if (!nativeApplyNotifications(drive, &notices, &view, &changed, &replay.unread)) lost = 1;
-            if (retrying && !notices.retryAt) nextJournal = 0;
             if (driven && now() - started > 250)
                 fprintf(stderr, "search %c notification slice took %.0f ms\n", 'A' + drive, now() - started);
         }
@@ -1496,10 +1518,8 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             recovering = more > 0;
             if (ok && !build && !recovering) {
                 nextJournal = now() + 30000;
-                if (!notices.retryAt) {
-                    InterlockedExchange(findRepair + drive, 0);
-                    findStatus(drive, nativeReadyState(drive, &view, &replay));
-                }
+                InterlockedExchange(findRepair + drive, 0);
+                findStatus(drive, nativeReadyState(drive, &view, &replay));
             }
             changed = 1;
         }
@@ -1514,7 +1534,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             WIN32_FILE_ATTRIBUTE_DATA log;
             if (view.header) {
                 packLogPath(drive, path, len(path), view.header);
-                if (GetFileAttributesExW(path, GetFileExInfoStandard, &log) && log.nFileSizeLow >= 1024 * 1024)
+                if (GetFileAttributesExW(path, GetFileExInfoStandard, &log) && log.nFileSizeLow >= PACK_LOG_MERGE)
                     InterlockedOr(&nativeMergeMask, 1u << drive);
             }
         }
@@ -1530,6 +1550,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         pending = next;
     }
     nativeClearNotices(&notices);
+    nativeReplayClear(&replay);
     if (!ok) findStatus(drive, FIND_ERROR);
     packClose(&view);
     findCloseVolume(&volume);

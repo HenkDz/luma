@@ -12,10 +12,27 @@ typedef struct {
 
 typedef struct {
     Q journal, cursor, next;
-    NativeJournalTarget targets[2300];
-    U count, at;
+    NativeJournalTarget *targets;
+    U count, at, capacity;
     int changed, unread;
 } NativeReplay;
+
+static void nativeReplayClear(NativeReplay *replay) {
+    free(replay->targets);
+    *replay = (NativeReplay){0};
+}
+
+static int nativeReplayPush(NativeReplay *replay, Q ref, U flags) {
+    if (replay->count == replay->capacity) {
+        U capacity = max(1024u, replay->capacity * 2);
+        NativeJournalTarget *targets = realloc(replay->targets, capacity * sizeof(*targets));
+        if (!targets) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        replay->targets = targets;
+        replay->capacity = capacity;
+    }
+    replay->targets[replay->count++] = (NativeJournalTarget){ref, flags};
+    return 1;
+}
 
 static int nativeRefOrder(const void *a, const void *b) {
     const NativeJournalTarget *x = a, *y = b;
@@ -56,13 +73,12 @@ static int nativeJournalRefs(NativeReplay *replay, const BYTE *buffer, DWORD byt
         } else return 0;
         at += length;
         if (!(reason & ~USN_REASON_CLOSE)) continue;
-        if (!parent || replay->count + 2 > len(replay->targets)) return 0;
-        replay->targets[replay->count++] = (NativeJournalTarget){parent, 0};
+        if (!parent || !nativeReplayPush(replay, parent, 0)) return 0;
         if (flags & FILE_ATTRIBUTE_DIRECTORY) {
             DWORD deep = reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME |
                                    USN_REASON_REPARSE_POINT_CHANGE);
-            if (file && (deep || (reason & USN_REASON_SECURITY_CHANGE)))
-                replay->targets[replay->count++] = (NativeJournalTarget){file, deep ? NATIVE_RELIST_DEEP : 0};
+            if (file && (deep || (reason & USN_REASON_SECURITY_CHANGE)) &&
+                !nativeReplayPush(replay, file, deep ? NATIVE_RELIST_DEEP : 0)) return 0;
         } else if (!(flags & FILE_ATTRIBUTE_REPARSE_POINT) &&
                    (reason & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION |
                               USN_REASON_BASIC_INFO_CHANGE | USN_REASON_HARD_LINK_CHANGE | USN_REASON_FILE_DELETE))) {
@@ -70,7 +86,7 @@ static int nativeJournalRefs(NativeReplay *replay, const BYTE *buffer, DWORD byt
             U aliases = JOURNAL_ALIAS;
             if (reason & USN_REASON_HARD_LINK_CHANGE) aliases |= JOURNAL_LINK_CHANGE;
             if (reason & USN_REASON_FILE_DELETE) aliases |= JOURNAL_FILE_DELETE;
-            replay->targets[replay->count++] = (NativeJournalTarget){file, aliases};
+            if (!nativeReplayPush(replay, file, aliases)) return 0;
         }
     }
     qsort(replay->targets, replay->count, sizeof(*replay->targets), nativeRefOrder);
@@ -121,7 +137,7 @@ static int nativeJournalName(HANDLE file, int drive, WCHAR native[CAP + 16]) {
 static int nativeJournalPath(FindVolume *volume, int drive, Q ref, WCHAR output[CAP]) {
     HANDLE file = nativeJournalOpen(volume, ref);
     if (file == INVALID_HANDLE_VALUE)
-        return GetLastError() == ERROR_ACCESS_DENIED ? -1 : 0;
+        return nativeRefusal(GetLastError()) == NATIVE_UPDATED_UNREADABLE ? -1 : 0;
     BY_HANDLE_FILE_INFORMATION info;
     WCHAR native[CAP + 16];
     int ok = GetFileInformationByHandle(file, &info) && info.dwVolumeSerialNumber == volume->volume &&
@@ -132,49 +148,46 @@ static int nativeJournalPath(FindVolume *volume, int drive, Q ref, WCHAR output[
     return ok;
 }
 
+// Adds the folder of every name of a file with several. Names that appear or go meanwhile have their own changes,
+// because NTFS reports each one with its own folder. Only running out of memory returns 0.
 typedef int (*NativeAliasParent)(void *context, const WCHAR *parent);
 
-static int nativeAliasParents(const WCHAR *native, DWORD links, NativeAliasParent addParent, void *context) {
+static int nativeAliasParents(const WCHAR *native, NativeAliasParent addParent, void *context) {
     WCHAR path[CAP] = {native[4], ':'};
     DWORD chars = len(path) - 2;
     HANDLE names = FindFirstFileNameW(native, 0, &chars, path + 2);
-    if (names == INVALID_HANDLE_VALUE) return 0;
-    int ok;
-    DWORD count = 0;
+    if (names == INVALID_HANDLE_VALUE) return nativeRefusal(GetLastError());
+    int ok = 1;
+    DWORD error;
     do {
         WCHAR *leaf = wcsrchr(path + 2, '\\');
-        ok = path[2] == '\\' && leaf && leaf[1] && ++count <= links;
-        if (!ok) break;
-        if (!findStoragePath(path) && (!*findTestNativeScope || findWithin(path, findTestNativeScope))) {
+        if (path[2] == '\\' && leaf && leaf[1] && !findStoragePath(path) &&
+            (!*findTestNativeScope || findWithin(path, findTestNativeScope))) {
             if (leaf == path + 2) leaf++;
             *leaf = 0;
             ok = addParent(context, path);
-            if (!ok) break;
         }
         chars = len(path) - 2;
-    } while (FindNextFileNameW(names, &chars, path + 2));
-    ok = ok && GetLastError() == ERROR_HANDLE_EOF && count == links;
+        error = ok && !FindNextFileNameW(names, &chars, path + 2) ? GetLastError() : ERROR_SUCCESS;
+    } while (ok && !error);
+    int result = !ok ? 0 : error == ERROR_HANDLE_EOF ? NATIVE_UPDATED : nativeRefusal(error);
     FindClose(names);
-    return ok;
+    if (!ok) SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return result;
 }
 
 static int nativeNotifyAliases(const WCHAR *path, NativeAliasParent addParent, void *context) {
     WCHAR native[CAP + 16];
-    if (!nativePath(path, native, len(native))) return 0;
+    if (!nativePath(path, native, len(native))) return NATIVE_UPDATED_UNREADABLE;
     HANDLE file = CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return NATIVE_UPDATED;
-        if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION) return NATIVE_UPDATED_UNREADABLE;
-        return 0;
-    }
+    if (file == INVALID_HANDLE_VALUE) return nativeRefusal(GetLastError());
     BY_HANDLE_FILE_INFORMATION info;
-    int ok = GetFileInformationByHandle(file, &info) &&
-        ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-         info.nNumberOfLinks == 1 || nativeAliasParents(native, info.nNumberOfLinks, addParent, context));
+    int result = !GetFileInformationByHandle(file, &info) ? nativeRefusal(GetLastError()) :
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || info.nNumberOfLinks == 1 ?
+        NATIVE_UPDATED : nativeAliasParents(native, addParent, context);
     CloseHandle(file);
-    return ok;
+    return result;
 }
 #define NATIVE_NOTIFY_ALIASES 1
 
@@ -187,15 +200,16 @@ static int nativeAliasQueue(void *context, const WCHAR *path) {
     NativeAliasReplay *aliases = context;
     NativeReplay *replay = aliases->replay;
     WCHAR native[CAP + 16];
-    if (!nativePath(path, native, len(native))) return 0;
-    HANDLE folder = CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (folder == INVALID_HANDLE_VALUE) return 0;
+    HANDLE folder = nativePath(path, native, len(native)) ?
+        CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE;
     BY_HANDLE_FILE_INFORMATION info;
-    int ok = GetFileInformationByHandle(folder, &info) && info.dwVolumeSerialNumber == aliases->volume &&
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
-    CloseHandle(folder);
-    if (!ok) return 0;
+    int ok = folder != INVALID_HANDLE_VALUE && GetFileInformationByHandle(folder, &info);
+    if (!ok) replay->unread |= nativeRefusal(GetLastError()) == NATIVE_UPDATED_UNREADABLE;
+    if (folder != INVALID_HANDLE_VALUE) CloseHandle(folder);
+    if (!ok || info.dwVolumeSerialNumber != aliases->volume ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
+        return 1;
     Q ref = ((Q)info.nFileIndexHigh << 32) | info.nFileIndexLow;
     for (U i = replay->at + 1; i < replay->count; i++) {
         if (!(replay->targets[i].flags & JOURNAL_ALIAS) && replay->targets[i].ref == ref) {
@@ -203,32 +217,23 @@ static int nativeAliasQueue(void *context, const WCHAR *path) {
             return 1;
         }
     }
-    if (replay->count == len(replay->targets)) return 0;
-    replay->targets[replay->count++] = (NativeJournalTarget){ref, NATIVE_RELIST_EXACT_FILES};
-    return 1;
+    return nativeReplayPush(replay, ref, NATIVE_RELIST_EXACT_FILES);
 }
 
 static int nativeJournalAliases(FindVolume *volume, int drive, NativeJournalTarget target, NativeReplay *replay) {
     HANDLE file = nativeJournalOpen(volume, target.ref);
-    if (file == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        if (target.flags & JOURNAL_LINK_CHANGE) return 0;
-        // The delete record may be in a later packet than the edit of this retired reference.
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_INVALID_PARAMETER)
-            return 1;
-        if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION) {
-            replay->unread = 1;
-            return 1;
-        }
-        return 0;
-    }
     BY_HANDLE_FILE_INFORMATION info;
     WCHAR native[CAP + 16];
     NativeAliasReplay aliases = {replay, volume->volume};
-    int ok = GetFileInformationByHandle(file, &info) && info.dwVolumeSerialNumber == volume->volume &&
-        ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-         (info.nNumberOfLinks == 1 && !(target.flags & (JOURNAL_LINK_CHANGE | JOURNAL_FILE_DELETE))) ||
-         (nativeJournalName(file, drive, native) && nativeAliasParents(native, info.nNumberOfLinks, nativeAliasQueue, &aliases)));
-    CloseHandle(file);
-    return ok;
+    int result = NATIVE_UPDATED;
+    if (file == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file, &info))
+        result = nativeRefusal(GetLastError());
+    else if (info.dwVolumeSerialNumber == volume->volume &&
+             !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+             (info.nNumberOfLinks > 1 || (target.flags & (JOURNAL_LINK_CHANGE | JOURNAL_FILE_DELETE))))
+        result = nativeJournalName(file, drive, native) ? nativeAliasParents(native, nativeAliasQueue, &aliases) :
+                 nativeRefusal(GetLastError());
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (result == NATIVE_UPDATED_UNREADABLE) replay->unread = 1;
+    return result != 0;
 }

@@ -1,5 +1,7 @@
 // One writer appends these frames. The snapshot's generation is its replay watermark.
-#define PACK_LOG_LIMIT (8u * 1024 * 1024)
+// A merge rewrites the whole snapshot, so it waits for enough edits, and the log has room for more while it runs.
+#define PACK_LOG_MERGE (4u * 1024 * 1024)
+#define PACK_LOG_LIMIT (32u * 1024 * 1024)
 #ifdef LUMA_TEST
 static U packTestLogLimit = PACK_LOG_LIMIT;
 #endif
@@ -14,8 +16,14 @@ typedef struct {
 } PackChange;
 #pragma pack(pop)
 
+typedef struct PackChunk {
+    struct PackChunk *next;
+    BYTE frames[];
+} PackChunk;
+
 typedef struct {
     BYTE *body;
+    PackChunk *added;
     const PackChange **latest;
     U count, valid;
     Q lastSequence;
@@ -72,6 +80,11 @@ static int packChangeOrder(const void *a, const void *b) {
 }
 
 static void packChangesClose(PackChanges *changes) {
+    while (changes->added) {
+        PackChunk *chunk = changes->added;
+        changes->added = chunk->next;
+        free(chunk);
+    }
     free(changes->latest);
     free(changes->body);
     *changes = (PackChanges){0};
@@ -210,11 +223,14 @@ static int packLogLoad(int drive, const PackHeader *h, PackChanges *changes) {
     return ok;
 }
 
+// A batch of transactions shares one load of the log and one flush. A transaction stays in memory until it is
+// complete, so an unfinished one leaves nothing in the file, and later ones in the batch see its rows.
 typedef struct {
     HANDLE file;
     PackChanges old;
+    PackChunk *pending;
     Q epoch, sequence;
-    U bytes;
+    U start, bytes, pendingBytes, pendingCap, pendingCount;
     int batch;
 } PackLogWriter;
 
@@ -222,11 +238,22 @@ static int packLogBegin(PackLogWriter *writer, int drive, const PackHeader *h) {
     writer->file = packLogFile(drive, h, 1);
     writer->epoch = h->epoch;
     if (writer->file == INVALID_HANDLE_VALUE) return 0;
-    if (!packChangesRead(writer->file, h->epoch, h->generation, &writer->old)) return 0;
-    writer->sequence = max(h->generation, writer->old.lastSequence);
-    writer->bytes = writer->old.valid;
+    if (!packChangesRead(writer->file, h->epoch, h->generation, &writer->old)) {
+        SetLastError(ERROR_INVALID_DATA);
+        return 0;
+    }
+    writer->sequence = writer->old.lastSequence = max(h->generation, writer->old.lastSequence);
+    writer->start = writer->bytes = writer->old.valid;
     LARGE_INTEGER at = {.QuadPart = writer->bytes};
     return SetFilePointerEx(writer->file, at, NULL, FILE_BEGIN) && (!writer->old.torn || SetEndOfFile(writer->file));
+}
+
+static void packLogDrop(PackLogWriter *writer) {
+    free(writer->pending);
+    writer->pending = NULL;
+    writer->pendingBytes = writer->pendingCap = writer->pendingCount = 0;
+    writer->sequence = writer->old.lastSequence;
+    writer->batch = 0;
 }
 
 static int packLogFrame(PackLogWriter *writer, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
@@ -239,52 +266,138 @@ static int packLogFrame(PackLogWriter *writer, U flags, U id, U parent, Q size, 
     *frame = (PackChange){PACK_LOG_MAGIC, sizeof(*frame) + bytes, 0, flags, writer->epoch,
                           writer->sequence + 1, size, id, parent, changed};
     frame->seal = packChangeSeal(frame);
-    DWORD written = 0;
     if (!packChangeValid(frame)) { SetLastError(ERROR_INVALID_DATA); return 0; }
     U limit = PACK_LOG_LIMIT;
 #ifdef LUMA_TEST
     limit = packTestLogLimit;
 #endif
-    if (writer->bytes >= limit || frame->bytes > limit - writer->bytes) {
-        SetLastError(writer->old.valid ? ERROR_BUFFER_OVERFLOW : ERROR_FILE_TOO_LARGE);
+    U total = writer->pendingBytes + frame->bytes;
+    if (total > limit || writer->bytes > limit - total) {
+        SetLastError(total > limit ? ERROR_FILE_TOO_LARGE : ERROR_BUFFER_OVERFLOW);
         return 0;
     }
-    if (!WriteFile(writer->file, frame, frame->bytes, &written, NULL) || written != frame->bytes) return 0;
-    writer->sequence = frame->sequence;
-    writer->bytes += written;
+    if (total > writer->pendingCap) {
+        U cap = max(4096u, max(total, writer->pendingCap * 2));
+        PackChunk *grown = realloc(writer->pending, sizeof(*grown) + cap);
+        if (!grown) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        writer->pending = grown;
+        writer->pendingCap = cap;
+    }
+    memcpy(writer->pending->frames + writer->pendingBytes, raw, frame->bytes);
+    writer->pendingBytes = total;
+    writer->pendingCount++;
+    writer->sequence++;
     return 1;
 }
 
 static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
     if (!writer->batch) {
-        writer->batch = 1;
         if (!packLogFrame(writer, PACK_LOG_BEGIN, 0, 0, 0, 0, NULL)) return 0;
+        writer->batch = 1;
     }
     return packLogFrame(writer, flags, id, parent, size, changed, name);
 }
 
-static int packLogEnd(PackLogWriter *writer, int written) {
-    if (written && writer->batch)
-        written = packLogFrame(writer, PACK_LOG_COMMIT, 0, 0, 0, 0, NULL);
-    int changed = writer->bytes != writer->old.valid || writer->old.torn;
-    int ok = written && (!changed || FlushFileBuffers(writer->file));
-    DWORD error = GetLastError();
-    if (!ok && writer->batch) {
-        LARGE_INTEGER start = {.QuadPart = writer->old.valid};
-        if (SetFilePointerEx(writer->file, start, NULL, FILE_BEGIN) && SetEndOfFile(writer->file))
-            FlushFileBuffers(writer->file);
+// Merges one written transaction into the sorted list. Both arrays were sized before the write.
+static void packLogAbsorb(PackLogWriter *writer, const PackChange **fresh) {
+    PackChanges *old = &writer->old;
+    PackChunk *fit = realloc(writer->pending, sizeof(*fit) + writer->pendingBytes);
+    if (fit) writer->pending = fit;
+    U count = 0;
+    for (U at = 0; at < writer->pendingBytes;) {
+        const PackChange *frame = (const void *)(writer->pending->frames + at);
+        at += frame->bytes;
+        if (frame->flags == PACK_LOG_CURSOR) {
+            old->journal = frame->size;
+            old->cursor = (Q)frame->parent << 32 | frame->id;
+        } else if (frame->flags != PACK_LOG_BEGIN && frame->flags != PACK_LOG_COMMIT)
+            fresh[count++] = frame;
     }
-    packChangesClose(&writer->old);
-    if (writer->file != INVALID_HANDLE_VALUE) CloseHandle(writer->file);
+    qsort(fresh, count, sizeof(*fresh), packChangeOrder);
+    U used = 0, added = 0;
+    for (U i = 0; i < count; i++)
+        if (!used || fresh[i]->id != fresh[used - 1]->id) {
+            added += !packChangesFind(old, fresh[i]->id);
+            fresh[used++] = fresh[i];
+        }
+    U end = old->count, out = end + added;
+    old->count = out;
+    while (used) {
+        const PackChange *edit = fresh[--used];
+        U lo = 0, hi = end;
+        while (lo < hi) {
+            U mid = lo + (hi - lo) / 2;
+            if (old->latest[mid]->id < edit->id) lo = mid + 1;
+            else hi = mid;
+        }
+        U tail = lo + (lo < end && old->latest[lo]->id == edit->id);
+        out -= end - tail;
+        memmove(old->latest + out, old->latest + tail, (end - tail) * sizeof(*old->latest));
+        old->latest[--out] = edit;
+        end = lo;
+    }
+    writer->pending->next = old->added;
+    old->added = writer->pending;
+    writer->pending = NULL;
+}
+
+static int packLogCommit(PackLogWriter *writer) {
+    if (writer->batch && !packLogFrame(writer, PACK_LOG_COMMIT, 0, 0, 0, 0, NULL)) {
+        DWORD error = GetLastError();
+        packLogDrop(writer);
+        SetLastError(error);
+        return 0;
+    }
+    if (!writer->pendingBytes) return 1;
+    const PackChange **fresh = malloc(writer->pendingCount * sizeof(*fresh));
+    const PackChange **latest = realloc(writer->old.latest, ((size_t)writer->old.count + writer->pendingCount) * sizeof(*latest));
+    if (latest) writer->old.latest = latest;
+    DWORD written = 0, error = ERROR_NOT_ENOUGH_MEMORY;
+    int ok = fresh && latest;
+    if (ok && (!WriteFile(writer->file, writer->pending->frames, writer->pendingBytes, &written, NULL) ||
+               written != writer->pendingBytes)) {
+        error = GetLastError();
+        if (!error) error = ERROR_WRITE_FAULT;
+        ok = 0;
+        LARGE_INTEGER back = {.QuadPart = writer->bytes};
+        if (SetFilePointerEx(writer->file, back, NULL, FILE_BEGIN)) SetEndOfFile(writer->file);
+    }
+    if (ok) {
+        writer->bytes += written;
+        writer->old.lastSequence = writer->sequence;
+        packLogAbsorb(writer, fresh);
+    }
+    free(fresh);
+    packLogDrop(writer);
     if (!ok) SetLastError(error);
     return ok;
 }
 
+static int packLogEnd(PackLogWriter *writer, int ok) {
+    ok = ok && packLogCommit(writer);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    packLogDrop(writer);
+    if (writer->file != INVALID_HANDLE_VALUE) {
+        if ((writer->bytes != writer->start || writer->old.torn) && !FlushFileBuffers(writer->file)) {
+            if (ok) error = GetLastError();
+            ok = 0;
+            LARGE_INTEGER back = {.QuadPart = writer->start};
+            if (SetFilePointerEx(writer->file, back, NULL, FILE_BEGIN)) SetEndOfFile(writer->file);
+        }
+        CloseHandle(writer->file);
+    }
+    packChangesClose(&writer->old);
+    if (!ok) SetLastError(error);
+    return ok;
+}
+
+#ifdef LUMA_TEST
 static int packLogAppend(int drive, const PackHeader *h, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
     PackLogWriter writer = {0};
     int ok = packLogBegin(&writer, drive, h) && packLogFrame(&writer, flags, id, parent, size, changed, name);
     return packLogEnd(&writer, ok);
 }
+#endif
 
 static void packLogDiscard(int drive, const PackHeader *h) {
     HANDLE source = packLogFile(drive, h, 1);

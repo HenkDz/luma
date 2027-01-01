@@ -353,8 +353,8 @@ static void logCapacity(void) {
     WCHAR folder[CAP];
     fixturePath(L"changes", folder);
     NativeNotices list = {0};
-    assert(nativeNotifyPush(&list, folder, NATIVE_NOTICE_RENAME));
-    assert(!nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL) && list.count == 1 && list.retryAt);
+    assert(nativeNotifyPush(&list, folder, 0));
+    assert(nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL) && list.count == 1 && list.retryAt);
     assert(nativeCompact(0, 0));
     InterlockedIncrement(nativeSwapped);
     assert(nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL) && !list.count);
@@ -391,6 +391,7 @@ static void notificationPressure(void) {
         record->NextEntryOffset = i + 1 < targets ? stride : 0;
         record->Action = FILE_ACTION_REMOVED;
     }
+    seed();
     NativeNotices list = {0};
     assert(nativeQueueNotifications(0, packet, targets * stride, &list, NULL));
     assert(nativeQueueNotifications(0, packet + (targets - 1) * stride, stride, &list, NULL));

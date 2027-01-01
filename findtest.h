@@ -492,8 +492,11 @@ static unsigned findReliability(const WCHAR *mode, const WCHAR *folder) {
         PackLogWriter writer = {0};
         if (!packLogBegin(&writer, 0, &findOldLog) ||
             !packLogPut(&writer, PACK_LOG_PUT, 2, 0, 2, 0, L"uncommitted.txt")) return 123;
-        // Simulate process exit before the commit, including readable bytes from the successful write.
+        // Simulate a process that ended in the middle of its write, before the commit.
+        DWORD wrote = 0;
+        if (!WriteFile(writer.file, writer.pending->frames, writer.pendingBytes, &wrote, NULL) || wrote != writer.pendingBytes) return 123;
         CloseHandle(writer.file);
+        packLogDrop(&writer);
         packChangesClose(&writer.old);
         PackChanges changes = {0};
         int ok = packLogLoad(0, &findOldLog, &changes) && changes.count == 1 &&

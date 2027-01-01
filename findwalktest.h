@@ -148,15 +148,16 @@ static unsigned findWalkAlias(const WCHAR *folder, int live) {
             if (ok) puts("OK a retired ordinary edit target does not block replay");
         }
         if (ok) {
+            // NTFS files each added or removed name under its own folder, so a file that is gone or refused costs nothing.
+            WCHAR late[MAX_PATH];
             Q boundary = test.replay.cursor;
             journal.records[0].FileReferenceNumber = UINT64_MAX;
             journal.records[0].Reason = USN_REASON_HARD_LINK_CHANGE;
-            ok = walkCollect(&test, &journal) &&
-                nativeReplayApply(test.drive, &test.volume, &test.view, &test.replay, journal.end) == -1 &&
-                test.replay.cursor == boundary &&
-                nativeRestoreCursor(test.drive, &test.view, &test.replay) && test.replay.cursor == boundary;
+            ok = walkJoin(late, a, L"late.bin") && walkSize(late, 77, CREATE_NEW) && walkReplay(&test, &journal) &&
+                test.replay.cursor == boundary + 1 && findCheckPack(test.drive, L"late.bin >76B", 1, L"late.bin") &&
+                nativeRestoreCursor(test.drive, &test.view, &test.replay) && test.replay.cursor == boundary + 1;
         }
-        if (ok) puts("OK V3 sole survivor and unresolved hard-link target preserve replay correctness");
+        if (ok) puts("OK V3 sole survivor and unresolved hard-link target keep replay going");
     }
     walkStop(&test);
     if (ok) printf("OK %s updates both 64-byte hard-link names\n", live ? "scoped notification" : "synthetic journal replay");
