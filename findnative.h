@@ -979,6 +979,13 @@ static DWORD WINAPI findNativePacker(void *unused) {
     }
     return 0;
 }
+typedef struct NativePacket NativePacket;
+struct NativePacket {
+    NativePacket *next;
+    DWORD bytes;
+    BYTE body[];
+};
+
 static DWORD WINAPI nativeLiveDrive(void *arg) {
     int drive = (int)(intptr_t)arg;
     InterlockedExchange(findSearchable + drive, 0);
@@ -1005,6 +1012,9 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     findStatus(drive, ok ? recovering ? FIND_SAVED : nativeReadyState(drive, &view, &replay) : FIND_ERROR);
     NativeListing listing;
     HANDLE build = NULL;
+    NativePacket *pending = NULL, **pendingEnd = &pending;
+    size_t pendingBytes = 0;
+    int pendingLost = 0;
     if (recovering && !replay.journal) {
         build = nativeStartListing(drive, &volume, &listing, 1);
         ok = build != NULL;
@@ -1023,7 +1033,21 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             ok = ok && nativeRestoreCursor(drive, &view, &replay);
             if (!ok) break;
             recovering = !!replay.journal;
-            if (!recovering) {
+            int replayed = 0;
+            while (pending) {
+                NativePacket *packet = pending;
+                pending = packet->next;
+                if (!recovering && !pendingLost)
+                    pendingLost = !nativeNotifyFolders(drive, packet->body, packet->bytes, &view, &replayed);
+                free(packet);
+            }
+            pendingEnd = &pending;
+            pendingBytes = 0;
+            if (!recovering && pendingLost) {
+                pendingLost = 0;
+                build = nativeStartListing(drive, &volume, &listing, 1);
+                if (!build) { ok = 0; break; }
+            } else if (!recovering) {
                 InterlockedExchange(findRepair + drive, 0);
                 InterlockedExchange(findUncertain + drive, 1);
                 findStatus(drive, nativeReadyState(drive, &view, &replay));
@@ -1050,6 +1074,20 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             if (copy) memcpy(copy, volume.buffer, bytes);
             ok = findArm(&volume);
             lost = !copy || (ok && !nativeNotifyFolders(drive, copy, bytes, &view, &changed));
+            if (build && !listing.journal) {
+                if (!copy || pendingBytes + bytes + sizeof(NativePacket) > FIND_WATCH_BYTES) pendingLost = 1;
+                if (!pendingLost) {
+                    NativePacket *packet = malloc(sizeof(*packet) + bytes);
+                    if (packet) {
+                        packet->next = NULL;
+                        packet->bytes = bytes;
+                        memcpy(packet->body, copy, bytes);
+                        *pendingEnd = packet;
+                        pendingEnd = &packet->next;
+                        pendingBytes += sizeof(*packet) + bytes;
+                    } else pendingLost = 1;
+                }
+            }
             free(copy);
         }
         if (!ok) break;
@@ -1106,6 +1144,11 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     if (build) {
         WaitForSingleObject(build, INFINITE);
         CloseHandle(build);
+    }
+    while (pending) {
+        NativePacket *next = pending->next;
+        free(pending);
+        pending = next;
     }
     if (!ok) findStatus(drive, FIND_ERROR);
     packClose(&view);
