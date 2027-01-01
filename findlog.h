@@ -1,6 +1,7 @@
 // One writer appends these frames. The snapshot's generation is its replay watermark.
-// A merge rewrites the whole snapshot, so it waits for enough edits, and the log has room for more while it runs.
-#define PACK_LOG_MERGE (4u * 1024 * 1024)
+// A merge rewrites the whole snapshot, and every search reads the log, so neither may be too frequent or too long.
+// The log has room for a large folder and for the edits that arrive while a merge runs.
+#define PACK_LOG_MERGE (2u * 1024 * 1024)
 #define PACK_LOG_LIMIT (32u * 1024 * 1024)
 #ifdef LUMA_TEST
 static U packTestLogLimit = PACK_LOG_LIMIT;

@@ -1200,14 +1200,16 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
         for (U i = 0; i < changes.count && !findAbort(&p->serial); i++) {
             const PackChange *edit = changes.latest[i];
             if (!(edit->flags & PACK_LOG_PUT)) continue;
-            WCHAR *folder = packFolder(view, edit->parent, drive, folderBuffer, &changes);
-            if (!folder) continue;
             if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packChangeName(edit), -1, name, len(name))) {
                 ok = 0;
                 break;
             }
             int dir = !!(edit->flags & PACK_LOG_FOLDER);
             findFold(name, folded, len(folded));
+            // Building the path costs more than the other checks, so most rows end before it.
+            if (!plan->paths && !findMatchFields(&filter, folded, NULL, edit->size, edit->changed, dir, name, edit->parent)) continue;
+            WCHAR *folder = packFolder(view, edit->parent, drive, folderBuffer, &changes);
+            if (!folder) continue;
             if (findMatchFields(&filter, folded, folder, edit->size, edit->changed, dir, name, edit->parent)) {
                 FindRow row = {name, folder, edit->size, edit->changed, dir, findRankName(f, folded)};
                 delta->total++;
