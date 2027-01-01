@@ -116,7 +116,7 @@ static void findQuit(void) {
         return;
     InterlockedExchange(&findClosing, 1);
     SetEvent(findWake);
-    HANDLE threads[] = {findReader, findWriter};
+    HANDLE threads[] = {findReader, findWriter, findPacker};
     for (int i = 0; i < len(threads); i++)
         if (threads[i]) {
             WaitForSingleObject(threads[i], INFINITE);
@@ -387,6 +387,10 @@ static void drawFindRows(Box b) {
         wcscpy(s, L"Searching…");
     else if (findResults && findResults->error)
         swprintf(s, len(s), L"%d shown · Some results could not be read", n);
+    else if (findResults && findResults->totalKnown && (findResults->more || findResults->back)) {
+        WCHAR all[40];
+        swprintf(s, len(s), L"%ls matches · %ls shown", countText((U)findResults->total, all), countText(n, count));
+    }
     else
         swprintf(s, len(s), findResults && (findResults->more || findResults->back) ? L"%ls shown" :
                  n == 1 ? L"%ls match" : L"%ls matches", countText(n, count));

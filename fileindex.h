@@ -20,7 +20,8 @@ static const WCHAR *findRoot(int drive, WCHAR root[4]) {
     root[3] = 0;
     return root;
 }
-static HANDLE findWake, findWriter, findReader;
+static HANDLE findWake, findWriter, findReader, findPacker;
+static int packTrack(sqlite3 *s);
 static int findDrive = -1, findOrder, findReverse;
 static DWORD findMask;
 static SRWLOCK findGate = SRWLOCK_INIT;
@@ -46,6 +47,8 @@ static struct {
 typedef struct {
     LONG serial;
     int count, more, back, error;
+    int totalKnown;
+    Q total;
     FindRow row[FIND_PAGE + 1];
 } FindPage;
 static void freeFindPage(FindPage *p) {
@@ -665,49 +668,46 @@ static void findWatchDrive(int drive, FindVolume *v) {
     v->ready = v->sync = 1;
     sqlite3 *s = findOpen(drive, 0);
     int partial = 0;
-    v->cold = !s || !findVolumeCurrent(s, v->volume) || !findCoverage(s, &partial);
+    int saved = s && findVolumeCurrent(s, v->volume);
+    v->cold = !saved || !findCoverage(s, &partial);
     sqlite3_close(s);
+    if (saved) {
+        s = findOpen(drive, 1);
+        if (s)
+            packTrack(s);
+        sqlite3_close(s);
+    }
     findStatus(drive, v->cold ? FIND_BUILDING : FIND_SAVED);
 }
-static DWORD WINAPI findMaintain(void *unused) {
-    FindVolume volumes[26] = {0};
-    BYTE *batch = malloc(FIND_WATCH_BYTES);
-    for (int i = 0; i < 26 && !findClosing; i++) {
-        if (!(findMask & (1u << i)))
-            continue;
-        findWatchDrive(i, volumes + i);
-    }
-    int nextDrive = 0;
-    while (batch && !findClosing) {
-        DWORD recheck = InterlockedExchange(&findRecheck, 0);
-        for (int i = 0; i < 26 && !findClosing; i++) {
-            FindVolume *v = volumes + i;
-            if (!v->ready && v->retryAt && now() >= v->retryAt)
-                findWatchDrive(i, v);
-            if (v->ready && (recheck & (1u << i))) {
-                int reset_ = findResetDrive(i, v);
-                if (reset_) {
-                    v->cold = v->sync = 1;
-                    v->stage = FIND_SYNC_BEGIN;
-                    findStatus(i, FIND_BUILDING);
-                } else
-                    findWatchFailed(i, v);
-            }
+static DWORD WINAPI findMaintainDrive(void *arg) {
+    int i = (int)(intptr_t)arg;
+    DWORD bit = 1u << i;
+    FindVolume volume = {0}, *v = &volume;
+    findWatchDrive(i, v);
+    while (!findClosing) {
+        if (!v->ready && v->retryAt && now() >= v->retryAt)
+            findWatchDrive(i, v);
+        if (v->ready && (InterlockedAnd(&findRecheck, (LONG)~bit) & bit)) {
+            if (findResetDrive(i, v)) {
+                v->cold = v->sync = 1;
+                v->stage = FIND_SYNC_BEGIN;
+                findStatus(i, FIND_BUILDING);
+            } else
+                findWatchFailed(i, v);
+        }
+        if (v->ready && WaitForSingleObject(v->watch.hEvent, v->sync ? 0 : 100) == WAIT_OBJECT_0) {
             DWORD size = 0;
-            if (!v->ready || WaitForSingleObject(v->watch.hEvent, 0) != WAIT_OBJECT_0)
-                continue;
             BOOL completed = GetOverlappedResult(v->handle, &v->watch, &size, FALSE);
 #ifdef LUMA_TEST
             DWORD notifyError = completed ? 0 : GetLastError();
 #endif
-            if (completed && size && size <= FIND_WATCH_BYTES)
+            BYTE *batch = completed && size && size <= FIND_WATCH_BYTES ? malloc(size) : NULL;
+            if (batch)
                 memcpy(batch, v->buffer, size);
-            else
-                size = 0;
             if (!findArm(v)) {
                 findWatchFailed(i, v);
             } else {
-                int update = size ? findApply(i, v, batch, size) : 0;
+                int update = batch ? findApply(i, v, batch, size) : 0;
                 if (!update) {
 #ifdef LUMA_TEST
                     if (findTestTrace)
@@ -724,14 +724,9 @@ static DWORD WINAPI findMaintain(void *unused) {
                 } else if (update == 1)
                     PostMessageW(app, FIND_CHANGED, 0, 0);
             }
+            free(batch);
         }
-        int worked = 0;
-        for (int n = 0; n < 26 && !findClosing; n++) {
-            int i = (nextDrive + n) % 26;
-            FindVolume *v = volumes + i;
-            if (!v->ready || !v->sync)
-                continue;
-            // Wait on no other drive's full reconciliation before collecting notifications.
+        if (v->ready && v->sync && !findClosing) {
             int state = findSync(i, v);
             if (state == FIND_ERROR) {
                 findWatchFailed(i, v);
@@ -747,15 +742,31 @@ static DWORD WINAPI findMaintain(void *unused) {
                     InterlockedExchange(findRepair + i, 0);
             }
             findStatus(i, state);
-            worked = 1;
-            nextDrive = (i + 1) % 26;
-            break;
-        }
-        Sleep(worked ? 1 : 100);
+        } else if (!v->ready)
+            Sleep(100);
     }
-    for (int i = 0; i < 26; i++)
-        findCloseVolume(volumes + i);
-    free(batch);
+    findCloseVolume(v);
+    return 0;
+}
+static DWORD WINAPI findMaintain(void *unused) {
+    HANDLE lanes[26];
+    int count = 0;
+    for (int i = 0; i < 26 && !findClosing; i++)
+        if (findMask & (1u << i)) {
+            HANDLE worker = CreateThread(NULL, 0, findMaintainDrive, (void *)(intptr_t)i, 0, NULL);
+            if (worker)
+                lanes[count++] = worker;
+            else
+                findStatus(i, FIND_ERROR);
+        }
+    while (!findClosing)
+        Sleep(100);
+    for (int i = 0; i < count; i++)
+        CancelSynchronousIo(lanes[i]);
+    if (count)
+        WaitForMultipleObjects(count, lanes, TRUE, 1500);
+    for (int i = 0; i < count; i++)
+        CloseHandle(lanes[i]);
     return 0;
 }
 
@@ -971,11 +982,9 @@ static int findShared(const WCHAR *folder, const WCHAR *name) {
     CloseHandle(h);
     return shared;
 }
-static void findMatch(sqlite3_context *ctx, int argc, sqlite3_value **v) {
-    FindFilter *f = sqlite3_user_data(ctx);
-    const WCHAR *name = sqlite3_value_text16(v[0]);
-    Q size = sqlite3_value_int64(v[2]), changed = sqlite3_value_int64(v[3]);
-    int dir = sqlite3_value_int(v[4]), ok = name != NULL;
+static int findMatchFields(FindFilter *f, const WCHAR *name, const WCHAR *folder,
+                           Q size, Q changed, int dir, const WCHAR *actual, sqlite3_int64 parent) {
+    int ok = name != NULL;
     WCHAR folded[CAP];
     int pathReady = 0, shared = 0;
     for (int i = 0; i < f->count && ok; i++) {
@@ -987,14 +996,12 @@ static void findMatch(sqlite3_context *ctx, int argc, sqlite3_value **v) {
         case FIND_PATTERN: ok = findGlob(name, s); break;
         case FIND_PATH:
             if (!pathReady) {
-                sqlite3_int64 parent = sqlite3_value_int64(v[6]);
                 if (f->lastParent != parent) {
-                    const WCHAR *path = sqlite3_value_text16(v[1]);
-                    if (!path) {
+                    if (!folder) {
                         ok = 0;
                         break;
                     }
-                    findFold(path, f->parentPath, CAP);
+                    findFold(folder, f->parentPath, CAP);
                     f->lastParent = parent;
                 }
                 size_t n = wcslen(f->parentPath);
@@ -1036,15 +1043,17 @@ static void findMatch(sqlite3_context *ctx, int argc, sqlite3_value **v) {
         case FIND_NEWER: ok = changed >= t->limit; break;
         }
     }
-    if (ok && shared) {
-        const WCHAR *path = sqlite3_value_text16(v[1]), *actual = sqlite3_value_text16(v[5]);
-        ok = path && actual && findShared(path, actual);
-    }
-    sqlite3_result_int(ctx, ok);
+    if (ok && shared)
+        ok = folder && actual && findShared(folder, actual);
+    return ok;
 }
-static void findRank(sqlite3_context *ctx, int argc, sqlite3_value **v) {
+static void findMatch(sqlite3_context *ctx, int argc, sqlite3_value **v) {
     FindFilter *f = sqlite3_user_data(ctx);
-    const WCHAR *name = sqlite3_value_text16(v[0]);
+    sqlite3_result_int(ctx, findMatchFields(f, sqlite3_value_text16(v[0]), sqlite3_value_text16(v[1]),
+                       sqlite3_value_int64(v[2]), sqlite3_value_int64(v[3]), sqlite3_value_int(v[4]),
+                       sqlite3_value_text16(v[5]), sqlite3_value_int64(v[6])));
+}
+static int findRankName(const FindFilter *f, const WCHAR *name) {
     int rank = 2;
     if (name && *f->rank) {
         const WCHAR *wanted = f->rank;
@@ -1061,7 +1070,10 @@ static void findRank(sqlite3_context *ctx, int argc, sqlite3_value **v) {
             rank = *name ? 1 : 0;
         }
     }
-    sqlite3_result_int(ctx, rank);
+    return rank;
+}
+static void findRank(sqlite3_context *ctx, int argc, sqlite3_value **v) {
+    sqlite3_result_int(ctx, findRankName(sqlite3_user_data(ctx), sqlite3_value_text16(v[0])));
 }
 static int findCompareName(const WCHAR *a, const WCHAR *b) {
     return CompareStringOrdinal(a, -1, b, -1, TRUE) - CSTR_EQUAL;
@@ -1197,6 +1209,7 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
     sqlite3_finalize(q);
     sqlite3_close(s);
 }
+#include "findpack.h"
 static DWORD WINAPI findQueries(void *unused) {
     while (WaitForSingleObject(findWake, INFINITE) == WAIT_OBJECT_0 && !findClosing) {
         AcquireSRWLockShared(&findGate);
@@ -1208,12 +1221,16 @@ static DWORD WINAPI findQueries(void *unused) {
         if (!p)
             continue;
         p->serial = task.serial;
+        p->totalKnown = 1;
         FindFilter f = {0};
         findParse(&f, task.query);
         for (int i = 0; i < 26 && !findAbort(&p->serial); i++)
             if ((task.drive < 0 || task.drive == i) && (f.volume < 0 || f.volume == i) &&
                 findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL)
-                findReadDrive(p, &f, i, task.order, task.reverse, &task.anchor);
+                if (!packReadDrive(p, &f, i, task.order, task.reverse, &task.anchor)) {
+                    p->totalKnown = 0;
+                    findReadDrive(p, &f, i, task.order, task.reverse, &task.anchor);
+                }
         if (task.anchor.pageDirection < 0) {
             for (int i = 0, j = p->count - 1; i < j; i++, j--) {
                 FindRow row = p->row[i];
@@ -1227,6 +1244,8 @@ static DWORD WINAPI findQueries(void *unused) {
         if (findAbort(&p->serial) || !PostMessageW(app, FIND_DONE, 0, (LPARAM)p))
             freeFindPage(p);
     }
+    for (int i = 0; i < 26; i++)
+        packClose(packViews + i);
     return 0;
 }
 static void findStart(void) {
@@ -1248,6 +1267,9 @@ static void findStart(void) {
     if (findWake) {
         findReader = CreateThread(NULL, 0, findQueries, NULL, 0, NULL);
         findWriter = CreateThread(NULL, 0, findMaintain, NULL, 0, NULL);
+        findPacker = CreateThread(NULL, 0, packMaintain, NULL, 0, NULL);
+        if (findPacker)
+            SetThreadPriority(findPacker, THREAD_PRIORITY_BELOW_NORMAL);
         if (findWriter)
             SetThreadPriority(findWriter, THREAD_PRIORITY_BELOW_NORMAL);
     }

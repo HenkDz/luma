@@ -1,4 +1,55 @@
 #ifdef LUMA_TEST
+static unsigned findPackSeed(const WCHAR *folder) {
+    if (wcslen(folder) >= len(findHome))
+        return 98;
+    wcscpy(findHome, folder);
+    for (int i = 0; i < 26; i++) {
+        WCHAR path[660];
+        packPath(i, path, len(path), L".sqlite");
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
+            continue;
+        double at = now();
+        sqlite3 *s = findOpen(i, 1);
+        if (!s || !packTrack(s) || !packPublish(i, s)) {
+            sqlite3_close(s);
+            return 99;
+        }
+        sqlite3_close(s);
+        packPath(i, path, len(path), L".packed");
+        WIN32_FILE_ATTRIBUTE_DATA data;
+        if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data))
+            return 99;
+        printf("%c packed in %.1f ms, %llu bytes\n", 'A' + i, now() - at,
+               ((Q)data.nFileSizeHigh << 32) | data.nFileSizeLow);
+        fflush(stdout);
+    }
+    return 0;
+}
+static unsigned findProbeDrive(const WCHAR *root) {
+    if (wcslen(root) != 3 || root[0] < 'A' || root[0] > 'Z' || root[1] != ':' || root[2] != '\\')
+        return 97;
+    WCHAR native[16];
+    if (!nativePath(root, native, len(native)))
+        return 97;
+    double start = now();
+    printf("%lc: opening root\n", root[0]);
+    fflush(stdout);
+    HANDLE h = CreateFileW(native, FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD openError = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    printf("open %.1f ms, error %lu\n", now() - start, openError);
+    fflush(stdout);
+    if (h == INVALID_HANDLE_VALUE)
+        return 97;
+    BYTE buffer[65536] __attribute__((aligned(8)));
+    start = now();
+    int ok = GetFileInformationByHandleEx(h, FileFullDirectoryRestartInfo, buffer, sizeof(buffer));
+    DWORD readError = ok ? 0 : GetLastError();
+    printf("first listing %.1f ms, error %lu\n", now() - start, readError);
+    CloseHandle(h);
+    return ok ? 0 : 97;
+}
 static int findCheckQuery(int drive, const WCHAR *query, int order, int expected, const WCHAR *first) {
     FindFilter filter = {0};
     FindAnchor anchor = {0};
@@ -16,6 +67,23 @@ static int findCheckQuery(int drive, const WCHAR *query, int order, int expected
     }
     return ok;
 }
+static int findCheckPack(int drive, const WCHAR *query, int expected, const WCHAR *first) {
+    FindFilter filter = {0};
+    FindAnchor anchor = {0};
+    FindPage *page = calloc(1, sizeof(*page));
+    if (!page)
+        return 0;
+    page->serial = findSerial;
+    findParse(&filter, query);
+    int ok = packReadDrive(page, &filter, drive, 0, 0, &anchor) && !page->error &&
+             page->count == expected && page->total == (Q)expected &&
+             (!first || (page->count && !wcscmp(page->row[0].name, first)));
+    if (!ok)
+        fwprintf(stderr, L"Packed check '%ls': got %d expected %d, total %llu\n",
+                 query, page->count, expected, page->total);
+    freeFindPage(page);
+    return ok;
+}
 static unsigned findCheck(const WCHAR *folder) {
     WCHAR fixture[600], photos[620], path[660];
     if (!GetFullPathNameW(folder, len(fixture), fixture, NULL) || wcslen(fixture) > 480 ||
@@ -26,7 +94,8 @@ static unsigned findCheck(const WCHAR *folder) {
     if (!CreateDirectoryW(findHome, NULL) || !CreateDirectoryW(photos, NULL))
         return 82;
     static const WCHAR *const names[] = {L"cat.pdf", L"cathedral.docx", L"tabby-cat.jpg", L"تقرير-صورة.jpg",
-                                         L"before.txt", L"École.txt", L"emoji-\U0001f431.txt"};
+                                         L"before.txt", L"École.txt", L"emoji-\U0001f431.txt",
+                                         L"longext.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"};
     for (int i = 0; i < len(names); i++) {
         swprintf(path, len(path), L"%ls\\%ls", photos, names[i]);
         HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -62,7 +131,7 @@ static unsigned findCheck(const WCHAR *folder) {
         !findCheckQuery(0, L">3b newer:1d doc:", 1, 5, NULL) ||
         !findCheckQuery(0, L"path:photos jpg tabby", 0, 1, L"tabby-cat.jpg") ||
         !findCheckQuery(0, L"\\photos\\cat", 0, 2, L"cat.pdf") ||
-        !findCheckQuery(0, L"\\photos\\", 0, 11, NULL) ||
+        !findCheckQuery(0, L"\\photos\\", 0, 12, NULL) ||
         !findCheckQuery(0, L"folder: studio plan", 0, 4, L"studio-plan") ||
         !findCheckQuery(0, L"folder: studio plan -studio-plan", 0, 3, L"StudioPlan") ||
         !findCheckQuery(0, L"ext:pdf", 0, 1, L"cat.pdf") ||
@@ -132,6 +201,62 @@ static unsigned findCheck(const WCHAR *folder) {
         findSync(drive, &building) == FIND_ERROR ||
         !findCheckQuery(drive, L"moved-child.txt", 0, 1, L"moved-child.txt"))
         return 90;
+    findTestRoots[drive] = fixture;
+    s = findOpen(drive, 1);
+    ok = s && packTrack(s) && packPublish(drive, s);
+    sqlite3_close(s);
+    if (!ok ||
+        !findCheckPack(drive, L"cat", 3, L"cat.pdf") ||
+        !findCheckPack(drive, L"ÉCOLE", 1, L"École.txt") ||
+        !findCheckPack(drive, L"pic: صورة", 1, L"تقرير-صورة.jpg") ||
+        !findCheckPack(drive, L"emoji-?.txt", 1, L"emoji-\U0001f431.txt") ||
+        !findCheckPack(drive, L"longext", 1, L"longext.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz") ||
+        !findCheckPack(drive, L"folder: studio plan -studio-plan", 3, L"StudioPlan") ||
+        !findCheckPack(drive, L"\\photos\\cat", 2, L"cat.pdf") ||
+        !findCheckPack(drive, L"ext:pdf;docx >3b", 2, NULL) ||
+        !findCheckPack(drive, L"moved-child.txt", 1, L"moved-child.txt"))
+        return 94;
+    s = findOpen(drive, 1);
+    sqlite3_stmt *parent = findPrepare(s, "SELECT id FROM entry WHERE path=?;");
+    findBind(parent, 1, photos);
+    sqlite3_int64 folderId = sqlite3_step(parent) == SQLITE_ROW ? sqlite3_column_int64(parent, 0) : 0;
+    sqlite3_finalize(parent);
+    b = (FindBuild){0};
+    ok = folderId && findBeginBuild(&b, s) && findSQL(s, "BEGIN;") &&
+         findSaveItem(&b, folderId, L"cat.pdf", NULL, 0, 8, 0) &&
+         findSaveItem(&b, folderId, L"cat.pdf", NULL, 0, 9, 0) && findSQL(s, "COMMIT;");
+    findEndBuild(&b);
+    sqlite3_close(s);
+    if (!ok || !findCheckPack(drive, L"cat.pdf >8b <10b", 1, L"cat.pdf"))
+        return 94;
+    swprintf(path, len(path), L"%ls\\moved-child.txt", subtree);
+    swprintf(next, len(next), L"%ls\\New-Delta.txt", subtree);
+    if (!MoveFileW(path, next))
+        return 95;
+    event->FileNameLength = (DWORD)(wcslen(next + wcslen(fixture) + 1) * sizeof(WCHAR));
+    memcpy(event->FileName, next + wcslen(fixture) + 1, event->FileNameLength);
+    if (findApply(drive, &building, (BYTE *)packet,
+                  offsetof(FILE_NOTIFY_INFORMATION, FileName) + event->FileNameLength) != 1 ||
+        !findCheckPack(drive, L"moved-child.txt", 0, NULL) ||
+        !findCheckPack(drive, L"new-delta.txt", 1, L"New-Delta.txt"))
+        return 95;
+    packClose(packViews + drive);
+    packPath(drive, path, len(path), L".packed");
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return 96;
+    DWORD wrote = 0;
+    ok = WriteFile(file, "x", 1, &wrote, NULL) && wrote == 1;
+    CloseHandle(file);
+    if (!ok || packOpen(drive, packViews + drive) || !packBad[drive])
+        return 96;
+    s = findOpen(drive, 1);
+    ok = s && packPublish(drive, s);
+    sqlite3_close(s);
+    if (!ok || !findCheckPack(drive, L"new-delta.txt", 1, L"New-Delta.txt"))
+        return 96;
+    packClose(packViews + drive);
+    findTestRoots[drive] = NULL;
     puts("OK file search query and refresh");
     return 0;
 }

@@ -879,6 +879,10 @@ unsigned lens_run(void) {
         return answerTest(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-check"))
         return findCheck(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-pack-seed"))
+        return findPackSeed(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-probe-drive"))
+        return findProbeDrive(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-watch-check"))
         return findWatchCheck(argv[2]);
 #endif
