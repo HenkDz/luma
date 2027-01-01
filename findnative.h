@@ -1109,9 +1109,8 @@ static int nativeSaveCursor(int drive, PackView *view, NativeReplay *replay) {
 
 static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, Q end) {
     double deadline = now() + 45;
-    for (int worked = 0; replay->at < replay->count && !findClosing; replay->at++) {
-        if (worked && (worked >= 8 || now() >= deadline)) break;
-        worked++;
+    for (int attempt = 0; replay->at < replay->count && !findClosing && attempt < 8 && (!attempt || now() < deadline);
+         attempt++, replay->at++) {
         NativeJournalTarget target = replay->targets[replay->at];
         if (target.flags & JOURNAL_ALIAS) {
             if (!nativeJournalAliases(volume, drive, target, replay)) {
