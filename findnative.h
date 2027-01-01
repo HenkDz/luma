@@ -633,8 +633,24 @@ static int nativeQueueRelist(NativeRelist **pending, NativeRelist *parent, const
     return 0;
 }
 
+enum { NATIVE_RELIST_DEEP = 1, NATIVE_RELIST_EXACT_FILES = 2 };
+
+static int nativeFileMetadata(const WCHAR *path, Q *size, U *changed) {
+    WCHAR native[CAP + 16];
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!nativePath(path, native, len(native))) { SetLastError(ERROR_FILENAME_EXCED_RANGE); return 0; }
+    if (!GetFileAttributesExW(native, GetFileExInfoStandard, &info)) return 0;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    *size = ((Q)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    *changed = minutesOf(((Q)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime);
+    return 1;
+}
+
 static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, NativeRelist **pending,
-                               int deep, BYTE *buffer) {
+                               int mode, BYTE *buffer) {
     WCHAR native[CAP + 16], child[CAP];
     const WCHAR *path = folder->path;
     size_t prefix = wcslen(path);
@@ -700,10 +716,15 @@ static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, Nativ
                     if (old && old->dir != dir) old = NULL;
                     if (old) old->seen = 1;
                     U changed = minutesOf(item->LastWriteTime.QuadPart), row = old ? old->id : update->nextId++;
-                    if (dir && (deep || !old)) {
+                    if (dir && ((mode & NATIVE_RELIST_DEEP) || !old)) {
                         ok = bytes && nativeQueueRelist(pending, folder, child, child + at, row, changed, old);
                     } else {
                         Q size = dir ? old->size : item->EndOfFile.QuadPart;
+                        // NTFS directory entries can retain a different hard-link name's old size and time.
+                        if (!dir && ((mode & NATIVE_RELIST_EXACT_FILES) || !old || old->size != size || old->changed != changed)) {
+                            int exact = nativeFileMetadata(child, &size, &changed);
+                            if (!exact && (mode & NATIVE_RELIST_EXACT_FILES)) { ok = 0; break; }
+                        }
                         folder->size += size;
                         if (!old || old->size != size || old->changed != changed)
                             ok = bytes && packLogPut(&update->log, PACK_LOG_PUT | (dir ? PACK_LOG_FOLDER : 0),
@@ -760,7 +781,7 @@ static int nativeResizeParents(NativeUpdate *update, U id, Q size, int missing) 
     return 0;
 }
 
-static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int deep) {
+static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int mode) {
     BYTE *buffer = malloc(65536);
     if (!buffer) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     NativeRelist *pending = NULL, *listed = NULL;
@@ -768,7 +789,7 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
     while (ok && pending) {
         NativeRelist *folder = pending;
         pending = folder->next;
-        ok = nativeReadDirectory(update, folder, &pending, deep, buffer);
+        ok = nativeReadDirectory(update, folder, &pending, mode, buffer);
         free(folder->path);
         folder->next = listed;
         listed = folder;
@@ -898,7 +919,6 @@ static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, const PackC
 }
 
 enum { NATIVE_UPDATED = 1, NATIVE_UPDATED_UNREADABLE };
-enum { NATIVE_RELIST_DEEP = 1, NATIVE_RELIST_EXACT_FILES = 2 };
 
 static int nativeUpdateFolder(int drive, const WCHAR *path, int mode, PackView *view) {
     WCHAR *target = _wcsdup(path);
@@ -921,7 +941,7 @@ static int nativeUpdateFolder(int drive, const WCHAR *path, int mode, PackView *
     update.view = *view;
     // A deep target under an unresolved path is covered by walking that new branch only.
     if (requested != wcslen(target)) mode &= ~NATIVE_RELIST_DEEP;
-    ok = ok && id != UINT32_MAX && nativeReadChanges(&update, id, target, mode & NATIVE_RELIST_DEEP);
+    ok = ok && id != UINT32_MAX && nativeReadChanges(&update, id, target, mode);
     ok = packLogEnd(&update.log, ok);
     free(target);
     ReleaseSRWLockExclusive(nativeWrites + drive);
@@ -1025,7 +1045,7 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
 #ifdef NATIVE_NOTIFY_ALIASES
             if ((event->Action == FILE_ACTION_MODIFIED &&
                  (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))) ||
-                (event->Action == FILE_ACTION_RENAMED_NEW_NAME && attrs != INVALID_FILE_ATTRIBUTES &&
+                (deep && attrs != INVALID_FILE_ATTRIBUTES &&
                  !(attrs & FILE_ATTRIBUTE_DIRECTORY))) {
                 if (!nativeNotifyAliases(path, nativeNotifyAliasParent, &list)) complete = 0;
             }
@@ -1087,30 +1107,30 @@ static int nativeSaveCursor(int drive, PackView *view, NativeReplay *replay) {
     return ok;
 }
 
-static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, NativeReplay *replay) {
-    USN_JOURNAL_DATA_V0 head;
-    if (!findJournalHead(volume, &head) || replay->journal != head.UsnJournalID) {
-        if (driven) fprintf(stderr, "search %c journal replaced or unavailable (%lu)\n", 'A' + drive, GetLastError());
-        return -1;
-    }
-    if (replay->at == replay->count && replay->cursor == (Q)head.NextUsn) return 0;
-    if (replay->at == replay->count && !nativeJournalBatch(volume, replay, &head)) {
-        if (driven) fprintf(stderr, "search %c journal batch failed (%lu) at %llu, head %llu, first %llu\n",
-                            'A' + drive, GetLastError(), replay->cursor, (Q)head.NextUsn, (Q)head.FirstUsn);
-        return -1;
-    }
+static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, Q end) {
     double deadline = now() + 45;
     for (int worked = 0; replay->at < replay->count && !findClosing; replay->at++) {
+        if (worked && (worked >= 8 || now() >= deadline)) break;
+        worked++;
+        NativeJournalTarget target = replay->targets[replay->at];
+        if (target.flags & JOURNAL_ALIAS) {
+            if (!nativeJournalAliases(volume, drive, target, replay)) {
+                if (driven) fprintf(stderr, "search %c could not resolve journal hard-link names (%lu)\n",
+                                    'A' + drive, GetLastError());
+                return -1;
+            }
+            continue;
+        }
         WCHAR path[CAP], native[CAP + 16];
-        Q ref = replay->parents[replay->at];
-        int found = nativeJournalPath(volume, drive, ref, path);
+        int found = nativeJournalPath(volume, drive, target.ref, path);
         if (found < 0) replay->unread = 1;
         if (found <= 0 || findStoragePath(path)) continue;
         if (*findTestNativeScope && !findWithin(path, findTestNativeScope)) continue;
         if (!nativePath(path, native, len(native))) continue;
         DWORD attrs = GetFileAttributesW(native);
         if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (!nativeUpdateFolder(drive, path, 0, view)) {
+        int result = nativeUpdateFolder(drive, path, target.flags, view);
+        if (!result) {
             DWORD trouble = GetLastError();
             attrs = GetFileAttributesW(native);
             if (attrs != INVALID_FILE_ATTRIBUTES) {
@@ -1129,10 +1149,7 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
             continue;
         }
         replay->changed = 1;
-        if (++worked >= 8 || now() >= deadline) {
-            replay->at++;
-            break;
-        }
+        if (result == NATIVE_UPDATED_UNREADABLE) replay->unread = 1;
     }
     if (findClosing) return 0;
     if (replay->at == replay->count) {
@@ -1150,9 +1167,24 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
             return -1;
         }
         replay->changed = 0;
-        return replay->cursor < (Q)head.NextUsn;
+        return replay->cursor < end;
     }
     return 1;
+}
+
+static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, NativeReplay *replay) {
+    USN_JOURNAL_DATA_V0 head;
+    if (!findJournalHead(volume, &head) || replay->journal != head.UsnJournalID) {
+        if (driven) fprintf(stderr, "search %c journal replaced or unavailable (%lu)\n", 'A' + drive, GetLastError());
+        return -1;
+    }
+    if (replay->at == replay->count && replay->cursor == (Q)head.NextUsn) return 0;
+    if (replay->at == replay->count && !nativeJournalBatch(volume, replay, &head)) {
+        if (driven) fprintf(stderr, "search %c journal batch failed (%lu) at %llu, head %llu, first %llu\n",
+                            'A' + drive, GetLastError(), replay->cursor, (Q)head.NextUsn, (Q)head.FirstUsn);
+        return -1;
+    }
+    return nativeReplayApply(drive, volume, view, replay, head.NextUsn);
 }
 
 static int nativeReadyState(int drive, const PackView *view, const NativeReplay *replay) {

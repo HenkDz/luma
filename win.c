@@ -432,6 +432,7 @@ static void updateView(void) {
 #include "findtest.h"
 #ifdef LUMA_TEST
 #include "quicktest.h"
+#include "findwalktest.h"
 #endif
 
 // The system draws hint text too dark for this background, so draw it here.
@@ -912,6 +913,12 @@ unsigned lens_run(void) {
         return findPackImport(argv[2], argv[3]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-log-check"))
         return findLogCheck(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-alias-replay"))
+        return findWalkAlias(argv[2], 0);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-alias-live"))
+        return findWalkAlias(argv[2], 1);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-walk"))
+        return findWalkRandom(argv[2], wcstoul(argv[3], NULL, 10));
     if (argc == 3 && !wcscmp(argv[1], L"--find-log-probe"))
         return findLogProbe(argv[2]);
     if (argc == 4 && !wcscmp(argv[1], L"--find-log-compact") && _wtoi(argv[3]) >= 0 && _wtoi(argv[3]) <= 2)
