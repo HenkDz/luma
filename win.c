@@ -41,6 +41,7 @@
 #endif
 
 #include "store.h"
+#include "journal.h"
 static double scanMs, queryMs, openMs;
 #include "links.h"
 #include "scan.h"
@@ -139,6 +140,7 @@ static void runItem(int i);
 #include "fileindex.h"
 #include "fileresults.h"
 #include "shell.h"
+#include "quick.h"
 #include "renew.h"
 #include "offer.h"
 #include "settings.h"
@@ -186,6 +188,8 @@ static void request(int fresh) {
     KillTimer(app, 2);
     if (fresh)
         rescan = fresh;
+    if (rescan)
+        forceNext = 0;
     if (rescan && refreshing) { // One scan at a time. renewed() comes back here.
         again = 0;
         stopRefresh();
@@ -426,6 +430,9 @@ static void updateView(void) {
 #include "updatetest.h"
 #include "grovetest.h"
 #include "findtest.h"
+#ifdef LUMA_TEST
+#include "quicktest.h"
+#endif
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -840,6 +847,12 @@ unsigned lens_run(void) {
     int inList = argc > 1 && !wcscmp(argv[argc - 1], L"--list");
     if (inList)
         argc--;
+    if (argc >= 4 && !wcscmp(argv[argc - 2], L"--data") &&
+        (!wcscmp(argv[1], L"--smoke") || !wcscmp(argv[1], L"--million-ui"))) {
+        if (!GetFullPathNameW(argv[argc - 1], 500, dataHome, NULL))
+            return 12;
+        argc -= 2;
+    }
     if (argc == 3 && !wcscmp(argv[1], L"--bench"))
         return bench(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--check"))
@@ -871,6 +884,14 @@ unsigned lens_run(void) {
         testing = 5;
         historyTestStart(argv[2]);
     }
+    neverKeep = testing && testing != 3 && testing != 5;
+    if (testing && !*dataHome) {
+        WCHAR temp[500];
+        DWORD length = GetTempPathW(len(temp), temp);
+        if (!length || length >= len(temp) ||
+            swprintf(dataHome, len(dataHome), L"%lsLuma-test-data-%lu", temp, GetCurrentProcessId()) < 0)
+            return 12;
+    }
 #ifdef LUMA_TEST
     WCHAR watchTrace[128];
     DWORD traceLength = GetEnvironmentVariableW(L"LUMA_TEST_WATCH_TRACE", watchTrace, len(watchTrace));
@@ -879,6 +900,8 @@ unsigned lens_run(void) {
     findTestQueryTimes = GetEnvironmentVariableW(L"LUMA_TEST_QUERY_TIMES", NULL, 0) > 1;
     if (argc == 3 && !wcscmp(argv[1], L"--answers"))
         return answerTest(argv[2]);
+    if (argc == 5 && !wcscmp(argv[1], L"--refresh-check"))
+        return quickTest(argv[2], argv[3], argv[4]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-check"))
         return findCheck(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-pack-seed"))
@@ -999,7 +1022,6 @@ unsigned lens_run(void) {
     setTitle();
     if (testing == 1 && (page != 1 || db.n || busy))
         return 45;
-    neverKeep = testing && testing != 3 && testing != 5;
     if (testing)
         startWith(testing == 2 ? L"." : testing >= 3 ? inBed(L"") : argv[2], SCAN_NOW);
     else if (taking.old) { // The saved scan opens before this version takes over. Without one there is nothing to prove but the window.

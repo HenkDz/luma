@@ -332,6 +332,15 @@ static void run(U cmd, U arg) {
     case CMD_RESCAN:
         refreshNow();
         break;
+    case CMD_RESCAN_ALL:
+        if (refreshing) {
+            forceNext = again = 1;
+            stopRefresh();
+        } else if (!busy && db.n) {
+            forceNext = !!(db.key && !db.stopped && !db.limited && !page);
+            refreshNow();
+        }
+        break;
     case CMD_MARKS:
         if (idle && pastCount) {
             marks = !marks;

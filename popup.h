@@ -227,6 +227,7 @@ static void fillPalette(void) {
     if (results || page == 1)
         OFFER(CMD_VIEW_CLEAN, 0, L"\xe74c", L"Clean up: caches, build output and leftovers", L"Ctrl+5");
     if (results) {
+        OFFER(CMD_RESCAN_ALL, 0, L"\xe72c", L"Scan everything again", NULL);
         OFFER(CMD_VIEW_TREE, 0, L"\xe8b7", L"Go to Tree", L"Ctrl+1");
         OFFER(CMD_VIEW_MAP, 0, L"\xe740", L"Go to full Map", L"Ctrl+2");
         OFFER(CMD_VIEW_LIST, 0, L"\xe8fd", L"Go to List", L"Ctrl+3");

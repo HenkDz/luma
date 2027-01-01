@@ -11,6 +11,7 @@ extern U lens_rings(U *, size_t, U *, size_t, U *, size_t);
 extern U lens_paths(U *, size_t, U *, size_t, char *, size_t, Q *, size_t);
 extern Q lens_floor(Q *, size_t, Q);
 #define KEEP_VERSION 1
+#define JOURNAL_VERSION 2
 #define BLOCK (1u << 20)
 #define SCANS_KEPT 8              // Locations with a full saved scan.
 #define SCANS_BYTES (1ull << 30)  // And their size together.
@@ -277,7 +278,9 @@ static HANDLE openSaved(const WCHAR *path, const char *magic, Header *h, WCHAR *
     if (f == INVALID_HANDLE_VALUE)
         return NULL;
     if (GetFileSizeEx(f, &all) && all.QuadPart > sizeof *h && all.QuadPart < FILE_MOST && ReadFile(f, h, sizeof *h, &n, NULL) &&
-        n == sizeof *h && !memcmp(h->magic, magic, 8) && h->version == KEEP_VERSION && h->bytes == sizeof *h && h->rootChars < CAP &&
+        n == sizeof *h && !memcmp(h->magic, magic, 8) &&
+        (h->version == KEEP_VERSION || (h->version == JOURNAL_VERSION && !memcmp(magic, "LUMASCAN", 8))) &&
+        h->bytes == sizeof *h && h->rootChars < CAP &&
         h->relChars < CAP && h->length == all.QuadPart - sizeof *h - 2ull * (h->rootChars + h->relChars) &&
         ReadFile(f, root, h->rootChars * 2, &n, NULL) && n == h->rootChars * 2 && ReadFile(f, rel, h->relChars * 2, &n, NULL) &&
         n == h->relChars * 2 && h->head == headerHash(h, root, rel) && !h->volume[len(h->volume) - 1]) {
@@ -384,6 +387,8 @@ static int writeScan(const Index *x, const BYTE *gone, const Place *p, WCHAR *te
                 .rootChars = (U)wcslen(x->root), .relChars = (U)wcslen(p->rel)};
     wcscpy(h.volume, p->volume);
     h.n = live(x, gone);
+    if (x->journal && h.n == x->n)
+        h.version = JOURNAL_VERSION;
     U *map = NULL; // New numbers, needed only after a deletion in this window.
     if (h.n != x->n) {
         if (!(map = room(x->n * 4ull)))
@@ -440,6 +445,16 @@ static int writeScan(const Index *x, const BYTE *gone, const Place *p, WCHAR *te
             U v = NEW(x->bad[k]);
             put(&w, &v, 4);
         }
+    if (h.version == JOURNAL_VERSION) {
+        Q checkpoint[] = {x->journal, (Q)x->journalNext, x->issueCount};
+        flushBlock(&w);
+        put(&w, checkpoint, sizeof checkpoint);
+        flushBlock(&w);
+        put(&w, x->refs, x->n * 8ull);
+        flushBlock(&w);
+        if (x->issueCount)
+            put(&w, x->issues, x->issueCount * sizeof(*x->issues));
+    }
     release(map);
     return closeWriter(&w, temp, &h, p, x->root);
 #undef EACH
@@ -451,6 +466,39 @@ static int cloned(const Header *h, const Place *p) {
     DWORD n;
     return *h->volume && *p->volume && _wcsicmp(h->volume, p->volume) &&
            GetVolumePathNamesForVolumeNameW(h->volume, mounts, len(mounts), &n) && *mounts;
+}
+static int readCheckpoint(Reader *r, Index *x, const Header *h) {
+    if (h->version == JOURNAL_VERSION) {
+        Q checkpoint[3];
+        if (!take(r, checkpoint, sizeof checkpoint) || !checkpoint[0] || checkpoint[1] > INT64_MAX ||
+            checkpoint[2] > h->n ||
+            !(x->refs = room(h->n * 8ull)) || !take(r, x->refs, h->n * 8ull))
+            return 0;
+        x->journal = checkpoint[0];
+        x->journalNext = (USN)checkpoint[1];
+        x->issueCount = (U)checkpoint[2];
+        if (x->issueCount) {
+            size_t bytes = x->issueCount * sizeof(*x->issues);
+            if (!(x->issues = malloc(bytes)) || !take(r, x->issues, bytes))
+                return 0;
+        }
+        Q links = 0, errors = h->bads;
+        for (U i = 0; i < x->issueCount; i++) {
+            FolderIssue issue = x->issues[i];
+            if (issue.folder >= h->n || !(x->par[issue.folder] & DIR) ||
+                (i && x->issues[i - 1].folder >= issue.folder))
+                return 0;
+            links += issue.links;
+            errors += issue.errors;
+        }
+        if (links != h->links || errors != h->errors)
+            return 0;
+        for (U i = 0; i < h->n; i++)
+            if (!x->refs[i] || (!(x->par[i] & DIR) && x->files[i] && x->refs[i] != x->refs[x->files[i]]))
+                return 0;
+        x->issueCapacity = x->issueCount;
+    }
+    return r->at == r->bytes;
 }
 // Fills x from a saved scan of this very place. x must be empty except for its root.
 static int readScan(const WCHAR *path, const Place *p, Index *x) {
@@ -484,13 +532,15 @@ static int readScan(const WCHAR *path, const Place *p, Index *x) {
         goto done;
     if (!take(&r, x->par, n * 4) || !take(&r, lengths, n * 2) || !lens_offsets(lengths, n, x->off, n + 1, h.used) ||
         !take(&r, x->pool, h.used) || !take(&r, x->size, n * 8) || !take(&r, x->disk, n * 8) || !take(&r, x->when, n * 4) ||
-        !take(&r, group, n * 4) || !take(&r, x->bad, h.bads * 4ull) || r.at != r.bytes ||
+        !take(&r, group, n * 4) || !take(&r, x->bad, h.bads * 4ull) ||
         lens_check(x->par, n, x->off, n + 1, x->pool, h.used, x->size, n, x->disk, n, 1, lengths, n) ||
         !lens_rings(x->par, n, group, n, x->files, n))
         goto done;
     for (U i = 0; i < h.bads; i++)
         if (x->bad[i] >= n || !(x->par[x->bad[i]] & DIR))
             goto done;
+    if (!readCheckpoint(&r, x, &h))
+        goto done;
     x->n = x->capacity = h.n;
     x->used = x->committed = h.used;
     x->bads = h.bads;

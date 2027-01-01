@@ -107,18 +107,14 @@ static void settle(U row, int failed) {
 typedef struct {
     Q size, disk;
     U folder, n, when;
-    Q key; // Same number, same file.
+    Q key, ref; // Key for grouping names, and the full NTFS reference for refresh.
     char name[1024];
 } Found;
-static int publish(U row, Found *batch, int count, U skipped, U errors) {
+static int publish(void *context, Found *batch, int count) {
+    U row = *(U *)context;
     AcquireSRWLockExclusive(&gate);
     U first = discovered, files = 0;
     Q bytes = 0;
-    reading->links += skipped;
-    liveLinks = reading->links;
-    reading->errors += errors;
-    if (errors)
-        branches[row].failed = 1;
     for (int j = 0; j < count && !reading->limited; j++) {
         Found *v = &batch[j];
         U id = reading->n;
@@ -126,6 +122,11 @@ static int publish(U row, Found *batch, int count, U skipped, U errors) {
             break;
         reading->disk[id] = v->disk;
         reading->when[id] = v->when;
+        if (reading->refs) {
+            reading->refs[id] = v->ref;
+            if (!v->ref)
+                reading->journal = 0;
+        }
         if (v->folder)
             branch(id, row);
         else {
@@ -159,24 +160,11 @@ static const struct {
      offsetof(FILE_ID_BOTH_DIR_INFO, FileName)},
     {FileFullDirectoryRestartInfo, FileFullDirectoryInfo, 0, offsetof(FILE_FULL_DIR_INFO, FileName)},
 };
-U lens_read(U row) {
-    WCHAR path[CAP], native[CAP + 16];
+typedef int (*FolderSink)(void *, Found *, int);
+static int readFolder(HANDLE h, const WCHAR *native, FolderSink sink, void *context, U *skipped, U *errors) {
     unsigned char buffer[65536] __attribute__((aligned(8)));
     Found batch[64];
-    int n = 0, err = 0, skipped = 0, bad = 0;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    if (!fullIn(reading, branches[row].id, path) || !nativePath(path, native, len(native))) {
-        bad = 1;
-        goto done;
-    }
-    h = CreateFileW(native, FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        bad = 1;
-        goto done;
-    }
-    int first = 1, kind = listing;
+    int n = 0, bad = 0, first = 1, kind = listing;
     while (!stop) {
         if (!GetFileInformationByHandleEx(
                 h, first ? listings[kind].first : listings[kind].next, buffer,
@@ -199,18 +187,20 @@ U lens_read(U row) {
             int chars = f->FileNameLength / 2;
             if (chars <= 2 && label[0] == L'.' && (chars == 1 || label[1] == L'.')) {
             } else if (f->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-                skipped++;
+                (*skipped)++;
             else {
                 Found *v = &batch[n];
                 v->folder = (f->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? DIR : 0;
                 v->size = v->folder ? 0 : f->EndOfFile.QuadPart;
                 v->disk = v->folder ? 0 : f->AllocationSize.QuadPart;
                 v->when = v->folder ? 0 : minutesOf(f->LastWriteTime.QuadPart);
-                v->key = 0;
-                if (!v->folder && listings[kind].id && names.mode) {
+                v->key = v->ref = 0;
+                if (listings[kind].id && names.mode) {
                     FILE_ID_128 number = {0};
                     memcpy(&number, (BYTE *)f + listings[kind].id, kind ? 8 : 16);
-                    v->key = foldId(&number);
+                    memcpy(&v->ref, &number, sizeof v->ref);
+                    if (!v->folder)
+                        v->key = names.mode == NTFS_REFS ? v->ref : foldId(&number);
                 }
                 // A listing gives 0 for files that Windows itself keeps compressed (compact /exe).
                 if (!v->folder && ((f->FileAttributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) ||
@@ -229,20 +219,19 @@ U lens_read(U row) {
                         if (lo != INVALID_FILE_SIZE || GetLastError() == NO_ERROR)
                             v->disk = ((Q)hi << 32) | lo;
                         else
-                            err++;
+                            (*errors)++;
                     }
                 }
                 v->n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, label, chars,
                                            v->name, sizeof v->name, NULL, NULL);
                 if (!v->n)
-                    err++;
+                    (*errors)++;
                 else
                     n++;
                 if (n == 64) {
-                    int ok = publish(row, batch, n, skipped, err);
-                    n = skipped = err = 0;
-                    if (!ok)
-                        goto done;
+                    if (!sink(context, batch, n))
+                        return 0;
+                    n = 0;
                 }
             }
             if (!f->NextEntryOffset)
@@ -250,13 +239,26 @@ U lens_read(U row) {
             f = (FILE_FULL_DIR_INFO *)((BYTE *)f + f->NextEntryOffset);
         }
     }
-done:
+    if (n)
+        sink(context, batch, n);
+    return !bad;
+}
+U lens_read(U row) {
+    WCHAR path[CAP], native[CAP + 16];
+    U skipped = 0, errors = 0;
+    HANDLE h = fullIn(reading, branches[row].id, path) && nativePath(path, native, len(native))
+        ? CreateFileW(native, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL)
+        : INVALID_HANDLE_VALUE;
+    int bad = h == INVALID_HANDLE_VALUE || !readFolder(h, native, publish, &row, &skipped, &errors);
     if (h != INVALID_HANDLE_VALUE)
         CloseHandle(h);
-    if (n || skipped || err)
-        publish(row, batch, n, skipped, err);
     AcquireSRWLockExclusive(&gate);
-    settle(row, bad);
+    recordIssue(reading, branches[row].id, skipped, errors);
+    liveLinks = reading->links;
+    if (errors)
+        branches[row].failed = 1;
+    settle(row, bad && !stop && !reading->limited);
     int ok = !stop && !reading->limited;
     ReleaseSRWLockExclusive(&gate);
     return ok;
@@ -271,9 +273,17 @@ static void scan(Index *x) {
     reading = x;
     x->born = fileClock();
     listing = len(listings) - 1;
-    const WCHAR *base = PathFindFileNameW(x->root);
-    if (!wideAdd(x, *base ? base : L"Root", DIR, 0))
-        return;
+    Q ref = 0;
+    int ntfs;
+    HANDLE journal = journalAt(x->root, &ntfs);
+    if (journal != INVALID_HANDLE_VALUE) {
+        USN_JOURNAL_DATA_V0 head;
+        if ((ref = handleRef(journal)) && queryJournal(journal, &head)) {
+            x->journal = head.UsnJournalID;
+            x->journalNext = head.NextUsn;
+        }
+        CloseHandle(journal);
+    }
     WCHAR native[CAP + 16];
     HANDLE top = nativePath(x->root, native, len(native))
                      ? CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -284,6 +294,15 @@ static void scan(Index *x) {
         if (names.mode)
             listing = 0;
         CloseHandle(top);
+    }
+    if (names.mode != NARROW)
+        x->journal = 0;
+    const WCHAR *base = PathFindFileNameW(x->root);
+    if (!wideAdd(x, *base ? base : L"Root", DIR, 0))
+        return;
+    if (x->journal) {
+        x->refs[0] = ref;
+        names.mode = NTFS_REFS;
     }
     AcquireSRWLockExclusive(&gate);
     branches = reserve(((size_t)MAXN + 4096) * sizeof(Branch));
@@ -303,8 +322,18 @@ static void scan(Index *x) {
         WaitForSingleObject(pool[i], INFINITE);
         CloseHandle(pool[i]);
     }
+    if (names.failed)
+        x->journal = 0;
     joinNames(x);
     addUp(x);
+    if (!x->journal) {
+        release(x->refs);
+        x->refs = NULL;
+        free(x->issues);
+        x->issues = NULL;
+        x->issueCount = x->issueCapacity = 0;
+    } else if (x->issueCount)
+        qsort(x->issues, x->issueCount, sizeof(*x->issues), byIssue);
     x->stopped = stop != 0;
     x->folders = discovered;
     if (!stop && !x->limited && (complete != discovered || branches[0].files != x->files[0]))

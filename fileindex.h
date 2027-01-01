@@ -436,10 +436,7 @@ static int findCoverage(sqlite3 *s, int *partial) {
     return complete;
 }
 static int findJournalHead(FindVolume *v, USN_JOURNAL_DATA_V0 *info) {
-    DWORD size;
-    return v->journal && v->journal != INVALID_HANDLE_VALUE &&
-           DeviceIoControl(v->journal, FSCTL_QUERY_USN_JOURNAL, NULL, 0, info, sizeof *info, &size, NULL) &&
-           size >= sizeof *info;
+    return queryJournal(v->journal, info);
 }
 #ifdef LUMA_TEST
 static int findJournalRead(FindBuild *b, FindVolume *v, Q journal, USN next, USN through) {
@@ -453,8 +450,7 @@ static int findJournalRead(FindBuild *b, FindVolume *v, Q journal, USN next, USN
     Q last = 0;
     while (ok && call.StartUsn < through && !findClosing) {
         DWORD size = 0;
-        ok = DeviceIoControl(v->journal, FSCTL_READ_USN_JOURNAL, &call, sizeof call, buffer, sizeof buffer, &size, NULL)
-             && size >= sizeof(USN) && *(USN *)buffer > call.StartUsn;
+        ok = readJournalBatch(v->journal, FSCTL_READ_USN_JOURNAL, &call, buffer, sizeof buffer, &size);
         if (!ok)
             break;
         for (DWORD at = sizeof(USN); ok && at < size;) {

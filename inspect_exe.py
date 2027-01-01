@@ -51,7 +51,7 @@ for s in plain:
     if re.search(r'(?i)\w\.pdb\b', s): bad.append('names a debug file')
 # The test options of the updater must not be in here, and it must know no addresses but GitHub's. The test program next to it
 # shows that this search finds them when they are there.
-MARKS = ['--rig', '--answers', '--find-check', 'X-Test-Host', '127.0.0.1', 'LumaRig']
+MARKS = ['--rig', '--answers', '--find-check', '--refresh-check', 'X-Test-Host', '127.0.0.1', 'LumaRig']
 both = plain[0] + plain[1] + plain[2]
 for mark in MARKS:
     if mark in both: bad.append(f'has the test option {mark}')

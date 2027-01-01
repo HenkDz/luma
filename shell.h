@@ -6,6 +6,8 @@ static struct {
 } at;
 static Scene bandScene;
 static float renewedPart(void);
+static const WCHAR *refreshReason(int method);
+static volatile LONG refreshMethod;
 static float drawOffer(Box win);
 static void drawSettings(Box win);
 static double tipAt;
@@ -115,9 +117,9 @@ static void drawAge(Box b) {
     agoText(db.born, ago);
     int part = refreshing ? (int)(renewedPart() * 100) : waiting ? 100 : 0, old = db.stale && !refreshing && !waiting;
     if (db.stale)
-        swprintf(s, len(s), refreshing ? L"Saved scan, %ls. Refreshing %d%%" : waiting ? L"Saved scan, %ls. Refresh ready" : L"Saved scan, %ls. Not refreshed", ago, part);
+        swprintf(s, len(s), refreshing ? L"Saved scan, %ls. Refreshing" : waiting ? L"Saved scan, %ls. Refresh ready" : L"Saved scan, %ls. Not refreshed", ago);
     else if (refreshing)
-        swprintf(s, len(s), L"Refreshing %d%%", part);
+        swprintf(s, len(s), refreshMethod > 0 && !quickAccepted(refreshMethod) ? L"Full scan %d%%" : L"Refreshing", part);
     else
         swprintf(s, len(s), L"Scanned %ls", ago);
     zone(KEY(K_FACT, 5), b, keep(s), AS_TEXT);
@@ -352,6 +354,15 @@ static void drawFoot(Box win) {
     button(KEY(K_CMD, CMD_HEALTH), (Box){right - w, b.t + F(8), right, b.b - F(8)}, partial ? L"\xe7ba" : L"\xe73e",
            keep(s), partial ? PLAIN : GHOST, -1, 0);
     right -= w + F(8);
+    if (refreshing) {
+        if (refreshMethod > 0 && !quickAccepted(refreshMethod))
+            swprintf(s, len(s), L"Scanning everything. %ls", refreshReason(refreshMethod));
+        else
+            wcscpy(s, L"Checking the NTFS journal for changed folders.");
+        zone(KEY(K_FACT, 2), (Box){x, b.t, right, b.b}, keep(s), AS_TEXT);
+        text((Box){x, b.t, right, b.b}, s, type.strong, ink.sun, TEXT_LEFT);
+        return;
+    }
     if (frameTime - saidAt < 5000 && *said) {
         zone(KEY(K_FACT, 2), (Box){x, b.t, right, b.b}, said, AS_TEXT);
         text((Box){x, b.t, right, b.b}, said, type.strong, ink.sun, TEXT_LEFT);

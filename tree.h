@@ -22,17 +22,18 @@ static int compareSpan(const void *a, const void *b) {
     int c = (int)(sorting->par[x] & ~DIR) - (int)(sorting->par[y] & ~DIR);
     return c ? c : (int)x - (int)y;
 }
-static U firstSpan(U i) {
-    U lo = 0, hi = db.nspans;
+static U spanAt(const Index *index, U folder) {
+    U lo = 0, hi = index->nspans;
     while (lo < hi) {
         U mid = (lo + hi) / 2;
-        if (parentId(db.spans[mid].first) < i)
+        if ((index->par[index->spans[mid].first] & ~DIR) < folder)
             lo = mid + 1;
         else
             hi = mid;
     }
     return lo;
 }
+static U firstSpan(U i) { return spanAt(&db, i); }
 #define CHILDREN(p, k, j)                                                                          \
     for (U k = firstSpan(p); k < db.nspans && parentId(db.spans[k].first) == (p); k++)                   \
         for (U j = db.spans[k].first; j < db.spans[k].end; j++)

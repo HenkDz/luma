@@ -4,7 +4,7 @@
 #include "win.c"
 static void weight(U row, Q size) {
     Found file={.size=size,.disk=size,.n=1,.name="a"};
-    assert(publish(row,&file,1,0,0));
+    assert(publish(&row, &file, 1));
 }
 static void verify(const U *ids,U n){
     snapshot(100);

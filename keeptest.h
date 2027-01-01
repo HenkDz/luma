@@ -265,7 +265,7 @@ static void checkSaving(void) {
         const char *what;
         size_t at;
         U value;
-    } lies[] = {{"older version", offsetof(Header, version), 0}, {"newer version", offsetof(Header, version), 2},
+    } lies[] = {{"older version", offsetof(Header, version), 0}, {"newer version", offsetof(Header, version), JOURNAL_VERSION + 1},
                 {"huge count", offsetof(Header, n), 60000000}, {"huge names", offsetof(Header, used), 0xfff00000u},
                 {"many gaps", offsetof(Header, bads), 0xffffffffu}, {"long root", offsetof(Header, rootChars), 0x7fffffff},
                 {"no entries", offsetof(Header, n), 0}, {"other location", offsetof(Header, key), 1}, {"other drive", offsetof(Header, serial), 1},

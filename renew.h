@@ -6,6 +6,21 @@
 enum { NO_SCAN, SCAN_NOW, OPEN_SAVED, OPEN_LAST };
 enum { RENEW_OK, RENEW_STOPPED, RENEW_GONE, RENEW_FULL };
 static int again;                      // Refresh once more when this one ends.
+static int forceNext, forceRefresh;
+static const WCHAR *refreshReason(int method) {
+    switch (method) {
+    case QUICK_FORCED: return L"Scan everything again requested.";
+    case QUICK_NOT_NTFS: return L"This drive does not use NTFS.";
+    case QUICK_NO_JOURNAL: return L"The NTFS change journal is unavailable.";
+    case QUICK_NO_CHECKPOINT: return L"The earlier scan has no usable change journal position.";
+    case QUICK_NEW_JOURNAL: return L"Windows replaced the NTFS change journal.";
+    case QUICK_WRAPPED: return L"The journal no longer holds all changes since the earlier scan.";
+    case QUICK_MANY: return L"Too many changes to check a few folders.";
+    case QUICK_CHANGED: return L"Files kept changing while Luma checked them.";
+    case QUICK_READ_FAILED: return L"Luma could not verify the journal changes.";
+    default: return L"";
+    }
+}
 static Q *oldKeys, *newKeys;           // Path numbers for the change of index.
 static HANDLE saver;
 static volatile LONG saveStop;
@@ -46,9 +61,16 @@ static int rootUnread(const Index *x) {
 }
 static DWORD WINAPI renew(void *unused) {
     Q before = identify(fresh.root);
-    scan(&fresh);
+    U listed;
+    int method = forceRefresh ? QUICK_FORCED : quickScan(&fresh, &db, &listed);
+    InterlockedExchange(&refreshMethod, method);
+    if (!quickAccepted(method) && !stop) {
+        reset(&fresh);
+        wcscpy(fresh.root, db.root);
+        scan(&fresh);
+    }
     fresh.key = identify(fresh.root);
-    int result = fresh.stopped ? RENEW_STOPPED : fresh.limited ? RENEW_FULL
+    int result = stop || fresh.stopped ? RENEW_STOPPED : fresh.limited ? RENEW_FULL
                  : !fresh.key || fresh.key != before || (db.key && fresh.key != db.key) || rootUnread(&fresh) ? RENEW_GONE : RENEW_OK;
     forgetTree();
     if (result == RENEW_OK) {
@@ -80,6 +102,9 @@ static void startRefresh(void) {
     dropFresh();
     wcscpy(fresh.root, db.root);
     InterlockedExchange(&stop, 0);
+    forceRefresh = forceNext;
+    forceNext = 0;
+    InterlockedExchange(&refreshMethod, -1);
     startedAt = now();
     refreshing = 1;
     HANDLE h = CreateThread(NULL, 0, renew, NULL, 0, NULL);
@@ -233,10 +258,14 @@ static void tryAdopt(void) {
     planChange();
     WCHAR s[160], a[40];
     bytes(size64((long long)(db.disk[0] - disk)), a);
-    if (db.files[0] == files && db.disk[0] == disk)
-        wcscpy(s, L"Up to date. Nothing changed.");
+    if (refreshMethod == QUICK_PENDING)
+        wcscpy(s, L"Checked changed folders. More writes arrived and will be checked next time.");
+    else if (refreshMethod > QUICK_OK)
+        swprintf(s, len(s), L"Full scan complete. %ls", refreshReason(refreshMethod));
+    else if (db.disk[0] == disk)
+        wcscpy(s, db.files[0] == files ? L"Checked changed folders. The total is unchanged." : L"Checked changed folders.");
     else
-        swprintf(s, len(s), db.disk[0] == disk ? L"Up to date." : L"Up to date. %ls %ls than before.", a, db.disk[0] > disk ? L"more" : L"less");
+        swprintf(s, len(s), L"Checked changed folders. %ls %ls than before.", a, db.disk[0] > disk ? L"more" : L"less");
     say(s);
     request(0);
 }
