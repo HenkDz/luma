@@ -120,8 +120,12 @@ static void nativePackDirectory(NativePack *p, NativeFolder *folder) {
         }
         double at = now();
         if (at >= p->nextReport) {
+#ifdef LUMA_TEST
             fprintf(stdout, "entries,%c,%u,%.0f\n", 'A' + p->drive, p->count, at - p->start);
             fflush(stdout);
+#endif
+            InterlockedExchange(findEntryCount + p->drive, p->count);
+            PostMessageW(app, FIND_CHANGED, 0, 0);
             p->nextReport = at + 2000;
         }
         int failed = p->failed;
@@ -227,8 +231,11 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
     ReleaseSRWLockExclusive(packLiveGate + p->drive);
     if (!ok) DeleteFileW(stage);
     if (ok) {
+#ifdef LUMA_TEST
         printf("packed,%c,%u,%u,%u,%llu,%.1f\n", 'A' + p->drive, p->count, p->unread, p->skipped, h.bytes, now() - p->start);
         fflush(stdout);
+#endif
+        InterlockedExchange(findEntryCount + p->drive, p->count);
     }
     return ok;
 }
@@ -898,6 +905,7 @@ static DWORD WINAPI findNativePacker(void *unused) {
 static DWORD WINAPI nativeLiveDrive(void *arg) {
     int drive = (int)(intptr_t)arg;
     InterlockedExchange(findSearchable + drive, 0);
+    InterlockedExchange(findEntryCount + drive, 0);
     FindVolume volume = {0};
     if (!findInitVolume(&volume, drive)) {
         findCloseVolume(&volume);
@@ -909,7 +917,10 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     int saved = nativeRestoreCursor(drive, &view, &replay) && view.header->volume == volume.volume;
     if (!saved && !view.header && legacyImport(drive, volume.volume))
         saved = nativeRestoreCursor(drive, &view, &replay) && view.header->volume == volume.volume;
-    if (saved) InterlockedExchange(findSearchable + drive, 1);
+    if (saved) {
+        InterlockedExchange(findSearchable + drive, 1);
+        InterlockedExchange(findEntryCount + drive, view.header->count);
+    }
     int scoped = !!*findTestNativeScope;
     int ok = saved || nativeRebuild(drive, &volume, &view, &replay, 0);
     int recovering = ok && !scoped && (saved || replay.journal);
@@ -954,7 +965,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
                 }
                 if (ok) InterlockedExchange(findRepair + drive, 0);
                 changed = 1;
-            } else if (replay.journal)
+            } else if (replay.journal && !(recheck & (1u << drive)))
                 recovering = 1;
             else {
                 ok = nativeRebuild(drive, &volume, &view, &replay, 1);
