@@ -364,6 +364,9 @@ static unsigned findWalkRandom(const WCHAR *folder, U seed) {
     printf("walk seed %u\n", seed);
     fflush(stdout);
     if (!seed) return 122;
+    // Every second seed reads one folder at a time and is stopped halfway through what the journal holds.
+    int stepwise = !(seed & 1);
+    if (stepwise) nativeSlice = -1000;
     WalkTest test = {0};
     USN_JOURNAL_DATA_V0 head = {.UsnJournalID = 1, .NextUsn = 1};
     if (!walkStart(&test, folder) || !walkSeed(&test) || nativeBuildDrive(test.drive, &head, 1) ||
@@ -387,6 +390,11 @@ static unsigned findWalkRandom(const WCHAR *folder, U seed) {
                 packClose(packViews + test.drive);
             }
             ok = walkChange(&test, &batch, actions[i], round, &seed);
+            if (ok && offline && stepwise) {
+                ok = nativeRestoreCursor(test.drive, &test.view, &test.replay) && walkCollect(&test, &batch.journal) &&
+                     nativeReplayApply(test.drive, &test.volume, &test.view, &test.replay, batch.journal.end) >= 0;
+                nativeBranchesClear(nativeBranches + test.drive);
+            }
             if (ok && offline) ok = nativeRestoreCursor(test.drive, &test.view, &test.replay) && walkReplay(&test, &batch.journal);
             if (ok && !offline) ok = nativeNotifyFolders(test.drive, batch.packet, batch.bytes, &test.view, NULL, NULL);
             if (ok) ok = walkCheck(&test);

@@ -438,6 +438,7 @@ static void nestedBurst(void) {
         int turns = 0;
         double start = now();
         for (; list.count; turns++) assert(nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL));
+        while (nativeBranches[0].count) assert(nativeApplyBranches(0, &fixtureView, NULL, NULL));
         took += now() - start;
         assert(!list.pathBytes && turns <= 6);
         nativeClearNotices(&list);
@@ -447,6 +448,45 @@ static void nestedBurst(void) {
     }
     wprintf(L"%d nested folders in %.0f ms\n", depth * trees, took);
     assert(took < 5000);
+}
+
+// A large new branch is read a part at a time. What changes meanwhile, even inside it, must not wait for the rest.
+static void largeBranch(void) {
+    enum { folders = 300 };
+    WCHAR path[CAP];
+    directory(L"small");
+    seed();
+    directory(L"large");
+    for (int i = 0; i < folders; i++) {
+        swprintf(path, len(path), L"large\\part-%03d", i);
+        directory(path);
+        wcscat(path, L"\\inner");
+        directory(path);
+        swprintf(path, len(path), L"large\\part-%03d\\inner\\branch-%03d.bin", i, i);
+        fileSize(path, 7);
+    }
+    fileSize(L"small\\outside.txt", 5);
+    nativeSlice = -1000; // Every slice ends after one folder.
+    NativeNotices list = {0};
+    added(&list, L"large", 5);
+    added(&list, L"small\\outside.txt", 17);
+    added(&list, L"large\\part-150\\inner\\branch-150.bin", 35);
+    while (list.count) assert(nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL));
+    assert(nativeBranches[0].count > folders / 2);
+    hit(L"outside.txt", 1, L"\\small", 5);
+    hit(L"branch-150.bin", 1, L"\\large\\part-150\\inner", 7);
+    while (nativeBranches[0].count) assert(nativeApplyBranches(0, &fixtureView, NULL, NULL));
+    FindFilter filter = {0};
+    FindAnchor anchor = {0};
+    FindPage *page = calloc(1, sizeof(*page));
+    assert(page);
+    page->serial = findSerial;
+    findParse(&filter, L"branch- ext:bin");
+    assert(packReadDrive(page, &filter, 0, 1, 0, &anchor) && page->total == folders);
+    freeFindPage(page);
+    hit(L"folder: large", 1, NULL, folders * 7);
+    nativeClearNotices(&list);
+    nativeSlice = 100;
 }
 
 int wmain(int argc, WCHAR **argv) {
@@ -466,6 +506,7 @@ int wmain(int argc, WCHAR **argv) {
     else if (!wcscmp(argv[2], L"log-capacity")) logCapacity();
     else if (!wcscmp(argv[2], L"notification-pressure")) notificationPressure();
     else if (!wcscmp(argv[2], L"nested-burst")) nestedBurst();
+    else if (!wcscmp(argv[2], L"large-branch")) largeBranch();
     else assert(!"unknown case");
     packClose(&fixtureView);
     packClose(packViews);

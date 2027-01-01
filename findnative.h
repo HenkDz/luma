@@ -538,11 +538,47 @@ typedef struct {
     int dir, seen, ownsName;
 } NativeChild;
 
+// New folders still to be read. A large new branch is read a slice at a time, so other changes never wait for all of it.
+typedef struct {
+    WCHAR *path;
+    int mode;
+} NativeBranch;
+typedef struct {
+    NativeBranch *items;
+    U count, capacity;
+    double retryAt;
+    LONG retryGeneration;
+} NativeBranches;
+static NativeBranches nativeBranches[26]; // Used only by the drive's own thread.
+static double nativeSlice = 100;
+
+static void nativeBranchesKeep(NativeBranches *list, U count) {
+    while (list->count > count) free(list->items[--list->count].path);
+}
+static void nativeBranchesClear(NativeBranches *list) {
+    nativeBranchesKeep(list, 0);
+    free(list->items);
+    *list = (NativeBranches){0};
+}
+static int nativeBranchPush(NativeBranches *list, WCHAR *path, int mode) {
+    if (list->count == list->capacity) {
+        U capacity = max(256u, list->capacity * 2);
+        NativeBranch *items = realloc(list->items, capacity * sizeof(*items));
+        if (!items) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count++] = (NativeBranch){path, mode};
+    return 1;
+}
+
 typedef struct {
     PackView *view;
     PackLogWriter log;
     U nextId;
     int drive, unread;
+    const WCHAR *wanted; // The folder that was asked for, when the list does not hold it yet.
+    double deadline; // 0 reads everything below the folder at once.
 } NativeUpdate;
 
 static int nativeSpanOrder(const void *a, const void *b) {
@@ -685,7 +721,14 @@ static int nativeFileMetadata(const WCHAR *path, Q *size, U *changed) {
     return 1;
 }
 
-static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, NativeRelist **pending,
+// A full read of a folder holds every change below it that was noted before the read began. A case-sensitive folder
+// can have siblings that differ only in case, so the match is exact.
+static int nativeCovers(const WCHAR *folder, const WCHAR *path) {
+    size_t n = wcslen(folder);
+    return n && !wcsncmp(path, folder, n) && (!path[n] || path[n] == '\\' || folder[n - 1] == '\\');
+}
+
+static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, NativeRelist **pending, NativeRelist **first,
                                int mode, BYTE *buffer) {
     WCHAR native[CAP + 16], child[CAP];
     const WCHAR *path = folder->path;
@@ -754,7 +797,8 @@ static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, Nativ
                     if (gone) {
                         if (old) old->seen = 0;
                     } else if (dir && ((mode & NATIVE_RELIST_DEEP) || !old)) {
-                        ok = bytes && nativeQueueRelist(pending, folder, child, child + at, row, changed, old);
+                        ok = bytes && nativeQueueRelist(update->wanted && nativeCovers(child, update->wanted) ? first : pending,
+                                                        folder, child, child + at, row, changed, old);
                     } else {
                         if (dir) size = old->size;
                         folder->size += size;
@@ -818,20 +862,27 @@ static int nativeResizeParents(NativeUpdate *update, U id, Q size, int missing) 
 static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int mode) {
     BYTE *buffer = malloc(65536);
     if (!buffer) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    NativeRelist *pending = NULL, *listed = NULL;
-    int ok = nativeQueueRelist(&pending, NULL, path, L"", id, 0, NULL);
-    while (ok && pending) {
-        NativeRelist *folder = pending;
-        pending = folder->next;
-        ok = nativeReadDirectory(update, folder, &pending, mode, buffer);
-        free(folder->path);
+    NativeRelist *pending = NULL, *first = NULL, *listed = NULL;
+    int ok = nativeQueueRelist(&first, NULL, path, L"", id, 0, NULL);
+    while (ok && (first || pending)) {
+        // The way to the wanted folder is read before anything else and is never put off.
+        NativeRelist **from = first ? &first : &pending, *folder = *from;
+        *from = folder->next;
+        if (from == &pending && update->deadline && now() >= update->deadline) {
+            folder->size = folder->before;
+            ok = nativeBranchPush(nativeBranches + update->drive, folder->path, mode);
+            if (!ok) free(folder->path);
+        } else {
+            ok = nativeReadDirectory(update, folder, &pending, &first, mode, buffer);
+            free(folder->path);
+        }
         folder->next = listed;
         listed = folder;
     }
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-    while (pending) {
-        NativeRelist *folder = pending;
-        pending = folder->next;
+    while (first || pending) {
+        NativeRelist **from = first ? &first : &pending, *folder = *from;
+        *from = folder->next;
         free(folder->path);
         free(folder);
     }
@@ -968,16 +1019,19 @@ static int nativeRelist(NativeUpdate *update, const WCHAR *path, int mode) {
     WCHAR *target = _wcsdup(path);
     if (!target) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     size_t requested = wcslen(target);
+    U branches = nativeBranches[update->drive].count;
     update->unread = 0;
     U id = nativeResolveFolder(update->drive, target, update->view, &update->log.old);
     // A deep target under an unresolved path is covered by walking that new branch only.
-    if (requested != wcslen(target)) mode &= ~NATIVE_RELIST_DEEP;
+    update->wanted = requested != wcslen(target) ? path : NULL;
+    if (update->wanted) mode &= ~NATIVE_RELIST_DEEP;
     int ok = 1;
     if (id == UINT32_MAX) update->unread = 1;
     else ok = nativeReadChanges(update, id, target, mode) && packLogCommit(&update->log);
     if (!ok) {
         DWORD error = GetLastError();
         packLogDrop(&update->log);
+        nativeBranchesKeep(nativeBranches + update->drive, branches);
         SetLastError(error);
     }
     free(target);
@@ -1049,12 +1103,6 @@ static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
     return 1;
 }
 
-// A full read of a folder holds every change below it that was noted before the read began. A case-sensitive folder
-// can have siblings that differ only in case, so the match is exact.
-static int nativeCovers(const WCHAR *folder, const WCHAR *path) {
-    size_t n = wcslen(folder);
-    return n && !wcsncmp(path, folder, n) && (!path[n] || path[n] == '\\' || folder[n - 1] == '\\');
-}
 static void nativeDropCovered(NativeNotices *list, const WCHAR *folder, int mode) {
     int kept = 0;
     for (int i = 0; i < list->count; i++) {
@@ -1146,8 +1194,55 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
     return complete && !list->capped;
 }
 
-static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *view, int *changed, int *unread) {
+static int nativeRelistSlice(NativeUpdate *update, const WCHAR *path, int mode) {
     WCHAR native[CAP + 16];
+    DWORD attrs = nativePath(path, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return NATIVE_UPDATED;
+    update->deadline = now() + nativeSlice;
+    return nativeRelist(update, path, mode);
+}
+
+// Reads some of the new folders that are still waiting. They leave half of the log free for changes made meanwhile.
+static int nativeApplyBranches(int drive, PackView *view, int *changed, int *unread) {
+    NativeBranches *list = nativeBranches + drive;
+    LONG generation = InterlockedCompareExchange(nativeSwapped + drive, 0, 0);
+    if (!list->count || (list->retryAt && list->retryGeneration == generation && now() < list->retryAt)) return 1;
+    list->retryAt = 0;
+    NativeUpdate update;
+    if (!nativeUpdateOpen(&update, drive, view)) {
+        nativeBranchesClear(list);
+        return 0;
+    }
+    int complete = 1, full = 0;
+    double deadline = now() + 100;
+    do {
+        full = update.log.bytes > PACK_LOG_LIMIT / 2;
+        if (full) break;
+        NativeBranch branch = list->items[--list->count];
+        int result = nativeRelistSlice(&update, branch.path, branch.mode);
+        DWORD error = GetLastError();
+        full = !result && error == ERROR_BUFFER_OVERFLOW;
+        if (full) {
+            list->items[list->count++] = branch; // Its place is still there.
+            break;
+        }
+        if (changed) *changed = 1;
+        if (result == NATIVE_UPDATED_UNREADABLE && unread) *unread = 1;
+        if (!result) {
+            if (error == ERROR_FILE_TOO_LARGE) InterlockedOr(&findRecheck, 1u << drive);
+            complete = 0;
+        }
+        free(branch.path);
+    } while (list->count && !findClosing && now() < deadline);
+    if (full) {
+        list->retryAt = now() + 1000;
+        list->retryGeneration = generation;
+        InterlockedOr(&nativeMergeMask, 1u << drive);
+    } else if (!list->count) nativeBranchesClear(list);
+    return nativeUpdateClose(&update) && complete;
+}
+
+static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *view, int *changed, int *unread) {
     int complete = 1;
     double start = now();
     LONG generation = InterlockedCompareExchange(nativeSwapped + drive, 0, 0);
@@ -1171,9 +1266,7 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
         size_t pathBytes = (wcslen(target.path) + 1) * sizeof(WCHAR);
         list->pathBytes -= pathBytes;
         if (changed) *changed = 1;
-        DWORD attrs = nativePath(target.path, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
-        int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
-            nativeRelist(&update, target.path, target.mode) : NATIVE_UPDATED;
+        int result = nativeRelistSlice(&update, target.path, target.mode);
         if (result == NATIVE_UPDATED_UNREADABLE && unread) *unread = 1;
         if (result == NATIVE_UPDATED && (target.mode & NATIVE_RELIST_DEEP)) nativeDropCovered(list, target.path, target.mode);
         if (!result) {
@@ -1203,6 +1296,8 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
     int complete = nativeQueueNotifications(drive, packet, bytes, &notices, unread);
     while (notices.count && !findClosing && !notices.retryAt)
         if (!nativeApplyNotifications(drive, &notices, view, changed, unread)) complete = 0;
+    while (nativeBranches[drive].count && !findClosing)
+        if (!nativeApplyBranches(drive, view, changed, unread)) complete = 0;
     nativeClearNotices(&notices);
     return complete && !findClosing;
 }
@@ -1224,13 +1319,27 @@ static int nativeRestoreCursor(int drive, PackView *view, NativeReplay *replay) 
 // Returns 1 while changes remain, 0 when the list is current and -1 when only a new listing can help.
 static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, Q end) {
     if (replay->at == replay->count) {
-        replay->cursor = replay->next;
-        return replay->cursor < end;
+        // The place in the journal is saved only after every new folder of this batch was read.
+        if (nativeBranches[drive].count) {
+            if (nativeBranches[drive].retryAt > now()) Sleep(40);
+            int unread = 0, ok = nativeApplyBranches(drive, view, NULL, &unread);
+            replay->unread |= unread;
+            return ok ? 1 : -1;
+        }
+        if (!replay->changed) {
+            replay->cursor = replay->next;
+            return replay->cursor < end;
+        }
     }
     NativeUpdate update;
     int open = nativeUpdateOpen(&update, drive, view), ok = open;
     double deadline = now() + 100;
     for (int first = 1; ok && replay->at < replay->count && !findClosing && (first || now() < deadline); first = 0, replay->at++) {
+        if (update.log.bytes > PACK_LOG_LIMIT / 2) { // Recovery leaves room for what changes meanwhile.
+            SetLastError(ERROR_BUFFER_OVERFLOW);
+            ok = 0;
+            break;
+        }
         NativeJournalTarget target = replay->targets[replay->at];
         if (target.flags & JOURNAL_ALIAS) {
             ok = nativeJournalAliases(volume, drive, target, replay);
@@ -1243,6 +1352,7 @@ static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, Nati
         if (found <= 0 || findStoragePath(path)) continue;
         if (*findTestNativeScope && !findWithin(path, findTestNativeScope)) continue;
         if (!(target.flags & ~NATIVE_RELIST_DEEP) && nativeCovers(replay->covered, path)) continue;
+        update.deadline = now() + nativeSlice;
         int result = nativeRelist(&update, path, target.flags);
         ok = result != 0;
         if (!ok) break;
@@ -1250,7 +1360,7 @@ static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, Nati
         replay->changed = 1;
         if (result == NATIVE_UPDATED_UNREADABLE) replay->unread = 1;
     }
-    int finished = ok && !findClosing && replay->at == replay->count;
+    int finished = ok && !findClosing && replay->at == replay->count && !nativeBranches[drive].count;
     if (finished && replay->changed)
         ok = packLogPut(&update.log, PACK_LOG_CURSOR, (U)replay->next, (U)(replay->next >> 32), replay->journal, 0, NULL);
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
@@ -1280,8 +1390,9 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
         if (driven) fprintf(stderr, "search %c journal replaced or unavailable (%lu)\n", 'A' + drive, GetLastError());
         return -1;
     }
-    if (replay->at == replay->count && replay->cursor == (Q)head.NextUsn) return 0;
-    if (replay->at == replay->count && !nativeJournalBatch(volume, replay, &head)) {
+    int read = replay->next > replay->cursor; // A batch stays open until its new folders are read and its place is saved.
+    if (!read && replay->cursor == (Q)head.NextUsn) return 0;
+    if (!read && !nativeJournalBatch(volume, replay, &head)) {
         if (driven) fprintf(stderr, "search %c journal batch failed (%lu) at %llu, head %llu, first %llu\n",
                             'A' + drive, GetLastError(), replay->cursor, (Q)head.NextUsn, (Q)head.FirstUsn);
         return -1;
@@ -1459,7 +1570,8 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             deviceCheck = now() + 2000;
         }
         int changed = 0, lost = 0;
-        if (WaitForSingleObject(volume.watch.hEvent, recovering || (notices.count && !notices.retryAt) ? 0 : 100) == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(volume.watch.hEvent, recovering || (notices.count && !notices.retryAt) ||
+                                (nativeBranches[drive].count && !nativeBranches[drive].retryAt) ? 0 : 100) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
             BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
             BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
@@ -1496,6 +1608,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             if (driven && now() - started > 250)
                 fprintf(stderr, "search %c notification slice took %.0f ms\n", 'A' + drive, now() - started);
         }
+        if (!nativeApplyBranches(drive, &view, &changed, &replay.unread)) lost = 1;
         LONG recheck = InterlockedAnd(&findRecheck, ~(1u << drive));
         if (InterlockedExchange(packBad + drive, 0)) recheck |= 1u << drive;
         if (lost || (recheck & (1u << drive))) {
@@ -1565,6 +1678,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         pending = next;
     }
     nativeClearNotices(&notices);
+    nativeBranchesClear(nativeBranches + drive);
     nativeReplayClear(&replay);
     if (!ok) findStatus(drive, FIND_ERROR);
     packClose(&view);
