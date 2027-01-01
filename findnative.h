@@ -178,6 +178,7 @@ static int nativeCopyPart(FILE *part, FILE *output, Q expected) {
 static SRWLOCK nativeWrites[26], nativeOutputGate;
 static volatile LONG nativeMergeMask, nativeSwapped[26];
 static volatile LONG nativeListing[26];
+static PackView nativeMerged[26]; // Keeps a merged snapshot mapped until the drive's updates use it. Guarded by nativeWrites.
 #ifdef LUMA_TEST
 static void (*nativeTestAfterRows)(void);
 #endif
@@ -279,7 +280,7 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
     if (ok) {
         PackView checked = {0};
         memcpy(view, &h, sizeof(h));
-        ok = packValidate(&checked, (PackHeader *)view, h.bytes) && FlushViewOfFile(view, 0) && FlushFileBuffers(file);
+        ok = packValidate(&checked, (PackHeader *)view, h.bytes, 0) && FlushViewOfFile(view, 0) && FlushFileBuffers(file);
     }
     if (view) UnmapViewOfFile(view);
     if (map) CloseHandle(map);
@@ -288,6 +289,7 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
     AcquireSRWLockExclusive(packLiveGate + p->drive);
     ok = ok && !findClosing && MoveFileExW(stage, target, MOVEFILE_WRITE_THROUGH | (p->replace ? MOVEFILE_REPLACE_EXISTING : 0));
     if (ok) packLogRetire(p->drive, &h);
+    packClose(nativeMerged + p->drive);
     ReleaseSRWLockExclusive(packLiveGate + p->drive);
     ReleaseSRWLockExclusive(nativeWrites + p->drive);
     if (!ok) DeleteFileW(stage);
@@ -497,6 +499,8 @@ static int nativeCompact(int drive, int pause) {
         } else
             Sleep(60000);
     }
+    PackView ready = {0};
+    if (ok) packOpenStage(drive, output.stage, &ready);
     AcquireSRWLockExclusive(nativeWrites + drive);
     AcquireSRWLockExclusive(packLiveGate + drive);
     PackView current = {0};
@@ -512,7 +516,14 @@ static int nativeCompact(int drive, int pause) {
     if (ok) {
         InterlockedExchange(findListedCount + drive, h.count - 1);
         packLogDiscard(drive, &h);
-    }
+        packClose(nativeMerged + drive);
+        if (ready.mapping) {
+            AcquireSRWLockExclusive(packMapGate + drive);
+            packMappings[drive] = ready.mapping;
+            ReleaseSRWLockExclusive(packMapGate + drive);
+            nativeMerged[drive] = ready;
+        }
+    } else packClose(&ready);
     ReleaseSRWLockExclusive(packLiveGate + drive);
     ReleaseSRWLockExclusive(nativeWrites + drive);
     packChangesClose(&changes);
@@ -945,6 +956,7 @@ static int nativeUpdateOpen(NativeUpdate *update, int drive, PackView *view) {
     *update = (NativeUpdate){.view = view, .drive = drive};
     AcquireSRWLockExclusive(nativeWrites + drive);
     int ok = packOpen(drive, view);
+    packClose(nativeMerged + drive);
     if (!ok) SetLastError(ERROR_INVALID_DATA);
     else {
         nativeChildSpans(view);

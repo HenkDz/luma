@@ -166,7 +166,7 @@ static int packSameFile(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FIL
            findTicks(a->ftLastWriteTime) == findTicks(b->ftLastWriteTime) &&
            a->nFileSizeLow == b->nFileSizeLow && a->nFileSizeHigh == b->nFileSizeHigh;
 }
-static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
+static int packValidate(PackView *view, const PackHeader *header, Q bytes, int checked) {
     if (bytes < sizeof(*header) || (header->magic != PACK_MAGIC && header->magic != PACK_EPOCH_MAGIC) ||
         (header->magic == PACK_EPOCH_MAGIC && !header->epoch) || header->bytes != bytes ||
         bytes > UINT32_MAX || !header->count || !header->lastId || header->lastId > PACK_LIMIT ||
@@ -175,7 +175,7 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
         header->names + 33 > bytes)
         return 0;
     BYTE seal[32];
-    if (!packSeal(header, (const BYTE *)(header + 1), seal) || memcmp(seal, header->seal, sizeof(seal)))
+    if (!checked && (!packSeal(header, (const BYTE *)(header + 1), seal) || memcmp(seal, header->seal, sizeof(seal))))
         return 0;
     U blocks = packBlocks(header->lastId);
     const Q *ids = (const Q *)(header + 1);
@@ -183,6 +183,7 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
     const PackRow *rows = (const PackRow *)((const BYTE *)header + packRowsAt(header->lastId));
     const char *names = (const char *)header + header->names;
     U rank = 0;
+    if (checked) goto attach;
     for (U block = 0; block < blocks; block++) {
         if (ranks[block] != rank)
             return 0;
@@ -209,6 +210,7 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
             if (chars >= 1200 || (Q)(names + end - first - 1) != (chars + 7) / 8) return 0;
         }
     }
+attach:
     view->header = header;
     view->ids = ids;
     view->ranks = ranks;
@@ -221,6 +223,35 @@ static HANDLE packSource(int drive) {
     packPath(drive, file, len(file), L".packed");
     return CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                        FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+static PackMapping *packMap(HANDLE h, int drive, const BY_HANDLE_FILE_INFORMATION *key, int checked) {
+    HANDLE map = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    const PackHeader *header = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (map)
+        CloseHandle(map);
+    Q bytes = ((Q)key->nFileSizeHigh << 32) | key->nFileSizeLow;
+    PackMapping *shared = header ? calloc(1, sizeof(*shared)) : NULL;
+    if (!shared || !packValidate(&shared->view, header, bytes, checked)) {
+        if (header)
+            UnmapViewOfFile(header);
+        free(shared);
+        return NULL;
+    }
+    shared->drive = drive;
+    shared->users = 1;
+    shared->view.key = *key;
+    shared->view.mapping = shared;
+    return shared;
+}
+// Maps the snapshot this process just wrote and checked, before it is published, so that nobody waits for a second check.
+static int packOpenStage(int drive, const WCHAR *stage, PackView *view) {
+    HANDLE h = CreateFileW(stage, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    BY_HANDLE_FILE_INFORMATION key;
+    PackMapping *own = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &key) ? packMap(h, drive, &key, 1) : NULL;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (own) *view = own->view;
+    return own != NULL;
 }
 static int packOpen(int drive, PackView *view) {
     HANDLE h = packSource(drive);
@@ -249,25 +280,13 @@ static int packOpen(int drive, PackView *view) {
         CloseHandle(h);
         return 1;
     }
-    HANDLE map = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
-    const PackHeader *header = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
+    shared = packMap(h, drive, &key, 0);
     CloseHandle(h);
-    if (map)
-        CloseHandle(map);
-    Q bytes = ((Q)key.nFileSizeHigh << 32) | key.nFileSizeLow;
-    shared = header ? calloc(1, sizeof(*shared)) : NULL;
-    if (!shared || !packValidate(&shared->view, header, bytes)) {
-        if (header)
-            UnmapViewOfFile(header);
-        free(shared);
+    if (!shared) {
         ReleaseSRWLockExclusive(packMapGate + drive);
         InterlockedExchange(packBad + drive, 1);
         return 0;
     }
-    shared->drive = drive;
-    shared->users = 1;
-    shared->view.key = key;
-    shared->view.mapping = shared;
     *view = shared->view;
     packMappings[drive] = shared;
     ReleaseSRWLockExclusive(packMapGate + drive);
@@ -436,7 +455,7 @@ static int packOutputFinish(PackOutput *out, PackHeader *h, U offset, int ok) {
         if (ok) {
             PackView checked = {0};
             memcpy(view, h, sizeof(*h));
-            ok = packValidate(&checked, (PackHeader *)view, h->bytes) && FlushViewOfFile(view, 0) && FlushFileBuffers(file);
+            ok = packValidate(&checked, (PackHeader *)view, h->bytes, 0) && FlushViewOfFile(view, 0) && FlushFileBuffers(file);
         }
         if (view) UnmapViewOfFile(view);
         if (map) CloseHandle(map);

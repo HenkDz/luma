@@ -386,7 +386,7 @@ typedef struct {
     double retryAt;
 } FindVolume;
 enum { FIND_SYNC_BEGIN, FIND_SYNC_PENDING, FIND_SYNC_SWEEP };
-#define FIND_WATCH_BYTES (4 * 1024 * 1024)
+#define FIND_WATCH_BYTES (2 * 1024 * 1024)
 static int findArm(FindVolume *v) {
     ResetEvent(v->watch.hEvent);
     return ReadDirectoryChangesW(v->handle, v->buffer, FIND_WATCH_BYTES, TRUE,
