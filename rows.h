@@ -266,7 +266,7 @@ static const struct { const WCHAR *glyph; Ink color; } fileMarks[] = {
     {L"\xe7c3", 0xffb8b4cd}, {L"\xe8d5", 0xfff3bc61}, {L"\xe737", 0xffafb3ff},
     {L"\xe91b", 0xff7ed8a7}, {L"\xe714", 0xffe58cab}, {L"\xe8d6", 0xffc3a2ff},
     {L"\xe8a5", 0xff9ac8ff}, {L"\xea90", 0xfffc858d}, {L"W", 0xff4797ea},
-    {L"X", 0xff2a9769}, {L"P", 0xffc95e40}, {L"\xe8a5", 0xffd1cde0},
+    {L"X", 0xff2a9769}, {L"P", 0xffc95e40}, {L"\xe8fd", 0xffd1cde0},
     {L"\xf012", 0xffddab87}, {L"\xe943", 0xff79d9cf}, {L"\xe8d2", 0xffe8a1da},
     {L"\xeda2", 0xffaab9d1}, {L"\xe8a7", 0xff81c7ff}, {L"\xe964", 0xff91ce98}
 };
