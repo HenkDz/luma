@@ -903,7 +903,8 @@ static DWORD WINAPI packScan(void *arg) {
     FindFilter filter = q->filter;
     filter.lastParent = -1;
     WCHAR folderBuffer[CAP], name[300], folded[300];
-    U lastParent = UINT32_MAX;
+    U lastParent = UINT32_MAX, checkedParent = UINT32_MAX;
+    int available = 1;
     WCHAR *folder = NULL;
     for (U i = lane->from; i < lane->to; i++) {
         if (!(i % 1024) && findAbort((void *)lane->serial))
@@ -920,10 +921,13 @@ static DWORD WINAPI packScan(void *arg) {
         if (!packMatch(q, r, fold, n))
             continue;
         U parent = packParent(r);
-        if (lane->changes) parent = packIdForIndex(view, parent);
-        if (lane->changes && lane->changes->directories &&
-            !packFolderAvailable(view, parent, lane->changes))
-            continue;
+        if (lane->changes && lane->changes->directories) {
+            if (parent != checkedParent) {
+                checkedParent = parent;
+                available = packFolderAvailable(view, packIdForIndex(view, parent), lane->changes);
+            }
+            if (!available) continue;
+        }
         int rank = packRank(fold, q->rank), decoded = 0;
         if (!q->complex) {
             lane->total++;
@@ -933,6 +937,7 @@ static DWORD WINAPI packScan(void *arg) {
                 continue;
             }
         }
+        if (lane->changes) parent = packIdForIndex(view, parent);
         if (lastParent != parent) {
             folder = packFolder(view, parent, lane->drive, folderBuffer, lane->changes);
             lastParent = parent;
@@ -1029,9 +1034,14 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
             U position = packIndexForId(view, edit->id);
             if (position < count) {
                 skip[position / 8] |= (BYTE)(1u << (position % 8));
-                changes.directories |= !!(view->rows[position].flags & PACK_DIR);
+                const PackRow *row = view->rows + position;
+                if (row->flags & PACK_DIR) {
+                    char original[1200];
+                    changes.directories |= !(edit->flags & PACK_LOG_FOLDER) ||
+                        edit->parent != packIdForIndex(view, packParent(row)) ||
+                        strcmp(packChangeName(edit), packName(view, position, original));
+                }
             }
-            changes.directories |= !!(edit->flags & PACK_LOG_FOLDER);
         }
     }
 #ifdef LUMA_TEST
