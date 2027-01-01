@@ -780,18 +780,7 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
         offset += next;
     }
     for (NativeFolder *at = targets; ok && at; at = at->next) {
-        U id = nativeFolderId(view, &changes, drive, at->path);
-        while (id == UINT32_MAX && !*findTestNativeScope) {
-            WCHAR *end = wcsrchr(at->path, '\\');
-            if (!end || end < at->path + rootChars) {
-                wcscpy(at->path, root);
-                id = 0;
-            } else {
-                *end = 0;
-                id = nativeFolderId(view, &changes, drive, at->path);
-            }
-        }
-        at->id = id;
+        at->id = nativeFolderId(view, &changes, drive, at->path);
     }
     packChangesClose(&changes);
     if (changed) *changed = targets != NULL;
@@ -802,8 +791,12 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
         for (NativeFolder *at = targets; at; at = at->next)
             if (target->id != UINT32_MAX && at->id == target->id) { duplicate = 1; break; }
         if (ok && !duplicate) {
-            if (target->id == UINT32_MAX) ok = nativeEnsureFolder(drive, target->path, view, &target->id);
-            if (ok) ok = nativeUpdateFolder(drive, target->id, target->path, 0, view);
+            WCHAR native[CAP + 16];
+            DWORD attrs = nativePath(target->path, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                if (target->id == UINT32_MAX) ok = nativeEnsureFolder(drive, target->path, view, &target->id);
+                if (ok) ok = nativeUpdateFolder(drive, target->id, target->path, 0, view);
+            }
         }
         free(target);
     }
