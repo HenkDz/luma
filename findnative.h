@@ -11,7 +11,8 @@ typedef struct {
     NativeFolder *pending;
     FILE *rows, *names;
     U count, offset, unread, skipped;
-    int active, failed, drive;
+    Q journal, cursor, epoch;
+    int active, failed, drive, replace;
     double start, nextReport;
 } NativePack;
 
@@ -80,7 +81,7 @@ static void nativePackDirectory(NativePack *p, NativeFolder *folder) {
     int unread = file == INVALID_HANDLE_VALUE || !GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) ||
                  (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
     BYTE buffer[65536] __attribute__((aligned(8)));
-    while (!unread) {
+    while (!unread && !findClosing) {
         if (!GetFileInformationByHandleEx(file, FileFullDirectoryInfo, buffer, sizeof(buffer))) {
             DWORD error = GetLastError();
             unread = error != ERROR_NO_MORE_FILES && error != ERROR_FILE_NOT_FOUND;
@@ -141,9 +142,9 @@ static DWORD WINAPI nativeReadWorker(void *arg) {
     NativePack *p = arg;
     for (;;) {
         AcquireSRWLockExclusive(&p->gate);
-        while (!p->pending && p->active && !p->failed)
-            SleepConditionVariableSRW(&p->waiting, &p->gate, INFINITE, 0);
-        NativeFolder *folder = p->failed ? NULL : p->pending;
+        while (!p->pending && p->active && !p->failed && !findClosing)
+            SleepConditionVariableSRW(&p->waiting, &p->gate, 100, 0);
+        NativeFolder *folder = p->failed || findClosing ? NULL : p->pending;
         if (folder) {
             p->pending = folder->next;
             p->active++;
@@ -167,13 +168,15 @@ static int nativeCopyPart(FILE *part, FILE *output, Q expected) {
 }
 
 static int nativeSealPack(NativePack *p, DWORD volume) {
-    PackHeader h = {.magic = PACK_MAGIC, .count = p->count, .lastId = p->count, .volume = volume};
+    PackHeader h = {.magic = PACK_MAGIC, .count = p->count, .lastId = p->count, .volume = volume,
+                    .epoch = p->epoch, .journal = p->journal, .cursor = p->cursor,
+                    .coverage = min(p->unread, 0x7fffffffu) | (p->skipped ? 0x80000000u : 0)};
     h.names = packRowsAt(h.lastId) + (Q)h.count * sizeof(PackRow);
     h.bytes = h.names + p->offset + 32;
     WCHAR stage[660], target[660];
     packPath(p->drive, stage, len(stage), L".native-pending");
     packPath(p->drive, target, len(target), L".packed");
-    if (h.bytes > UINT32_MAX || GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES)
+    if (h.bytes > UINT32_MAX || (!p->replace && GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES))
         return 0;
     HANDLE file = CreateFileW(stage, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
@@ -219,7 +222,9 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
     if (view) UnmapViewOfFile(view);
     if (map) CloseHandle(map);
     if (fclose(output)) ok = 0;
-    ok = ok && MoveFileExW(stage, target, MOVEFILE_WRITE_THROUGH);
+    AcquireSRWLockExclusive(packLiveGate + p->drive);
+    ok = ok && !findClosing && MoveFileExW(stage, target, MOVEFILE_WRITE_THROUGH | (p->replace ? MOVEFILE_REPLACE_EXISTING : 0));
+    ReleaseSRWLockExclusive(packLiveGate + p->drive);
     if (!ok) DeleteFileW(stage);
     if (ok) {
         printf("packed,%c,%u,%u,%u,%llu,%.1f\n", 'A' + p->drive, p->count, p->unread, p->skipped, h.bytes, now() - p->start);
@@ -228,14 +233,19 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
     return ok;
 }
 
-static DWORD WINAPI nativeIndexDrive(void *arg) {
-    int drive = (int)(intptr_t)arg;
+static int nativeBuildDrive(int drive, const USN_JOURNAL_DATA_V0 *head, int replace) {
     WCHAR root[4], mount[CAP];
     const WCHAR *path = findRoot(drive, root);
     DWORD serial = 0;
     if (!GetVolumePathNameW(path, mount, len(mount)) ||
         !GetVolumeInformationW(mount, NULL, 0, &serial, NULL, NULL, NULL, 0)) return 1;
-    NativePack p = {.drive = drive, .start = now()};
+    NativePack p = {.drive = drive, .start = now(), .replace = replace};
+    if (head) {
+        p.journal = head->UsnJournalID;
+        p.cursor = head->NextUsn;
+    }
+    if (replace && (BCryptGenRandom(NULL, (BYTE *)&p.epoch, sizeof(p.epoch), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 || !p.epoch))
+        return 1;
     p.rows = nativeSpool(drive, L".native-rows");
     p.names = nativeSpool(drive, L".native-names");
     p.pending = nativeFolder(path, 0, NULL);
@@ -258,6 +268,7 @@ static DWORD WINAPI nativeIndexDrive(void *arg) {
     if (p.names) fclose(p.names);
     return !ok;
 }
+static DWORD WINAPI nativeIndexDrive(void *arg) { return nativeBuildDrive((int)(intptr_t)arg, NULL, 0); }
 
 static unsigned findNativeInventory(const WCHAR *path) {
     DWORD chars = GetFullPathNameW(path, len(findHome), findHome, NULL);
@@ -333,13 +344,17 @@ static SRWLOCK nativeWrites[26];
 static int nativeCompact(int drive, int pause) {
     PackView view = {0};
     PackChanges changes = {0};
-    if (!packOpen(drive, &view) || view.header->epoch ||
+    if (!packOpen(drive, &view) ||
         !packLogLoad(drive, view.header->epoch, view.header->generation, &changes)) {
         packClose(&view);
         return 0;
     }
     PackHeader h = *view.header;
     h.generation = max(h.generation, changes.lastSequence);
+    if (changes.journal) {
+        h.journal = changes.journal;
+        h.cursor = changes.cursor;
+    }
     h.count = 0;
     for (U i = 0; i < changes.count; i++) {
         const PackChange *edit = changes.latest[i];
@@ -504,7 +519,10 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
     if (depth >= 512 || !nativePath(path, native, len(native))) return 0;
     HANDLE file = CreateFileW(native, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) return 0;
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_ACCESS_DENIED;
+    }
     FILE_ATTRIBUTE_TAG_INFO tag;
     BY_HANDLE_FILE_INFORMATION info;
     NativeChild *children = NULL;
@@ -564,7 +582,7 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
 static int nativeUpdateFolder(int drive, U id, const WCHAR *path, int deep, PackView *view) {
     NativeUpdate update = {0};
     AcquireSRWLockExclusive(nativeWrites + drive);
-    if (!packOpen(drive, view) || view->header->epoch) {
+    if (!packOpen(drive, view)) {
         ReleaseSRWLockExclusive(nativeWrites + drive);
         return 0;
     }
@@ -581,7 +599,27 @@ static int nativeUpdateFolder(int drive, U id, const WCHAR *path, int deep, Pack
     return ok;
 }
 
-static U nativeFolderId(const PackView *view, const PackChanges *changes, int drive, const WCHAR *path) {
+static U nativeLeafHash(const char *leaf) {
+    U hash = 2166136261u;
+    while (*leaf) hash = (hash ^ (BYTE)*leaf++) * 16777619u;
+    return hash;
+}
+static int nativeKeyOrder(const void *a, const void *b) {
+    U x = ((const PackDirectoryKey *)a)->hash, y = ((const PackDirectoryKey *)b)->hash;
+    return (x > y) - (x < y);
+}
+static int nativeKeys(PackView *view) {
+    U count = 0;
+    for (U i = 1; i < view->header->count; i++) count += !!(view->rows[i].flags & PACK_DIR);
+    view->keys = malloc((count ? (size_t)count : 1) * sizeof(*view->keys));
+    if (!view->keys) return 0;
+    for (U i = 1; i < view->header->count; i++)
+        if (view->rows[i].flags & PACK_DIR)
+            view->keys[view->keyCount++] = (PackDirectoryKey){nativeLeafHash(view->names + view->rows[i].offset), i};
+    qsort(view->keys, view->keyCount, sizeof(*view->keys), nativeKeyOrder);
+    return 1;
+}
+static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, const WCHAR *path) {
     WCHAR rootBuffer[4], part[CAP], found[CAP];
     const WCHAR *root = findRoot(drive, rootBuffer);
     if (!findCompareName(root, path)) return 0;
@@ -600,7 +638,22 @@ static U nativeFolderId(const PackView *view, const PackChanges *changes, int dr
         if (chars == folderChars && CompareStringOrdinal(parent, chars, path, folderChars, TRUE) == CSTR_EQUAL)
             return edit->id;
     }
-    for (U i = 1; i < view->header->count; i++) {
+    WCHAR folded[300];
+    char utf8[1200];
+    if (wcslen(separator + 1) >= len(folded)) return UINT32_MAX;
+    findFold(separator + 1, folded, len(folded));
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, folded, -1, utf8, len(utf8), NULL, NULL))
+        return UINT32_MAX;
+    int hashed = view->keys || nativeKeys(view);
+    U hash = nativeLeafHash(utf8), lo = 0, hi = view->keyCount;
+    while (lo < hi) {
+        U mid = lo + (hi - lo) / 2;
+        if (view->keys[mid].hash < hash) lo = mid + 1;
+        else hi = mid;
+    }
+    for (U at = hashed ? lo : 1, count = hashed ? view->keyCount : view->header->count; at < count; at++) {
+        if (hashed && view->keys[at].hash != hash) break;
+        U i = hashed ? view->keys[at].position : at;
         if (!(view->rows[i].flags & PACK_DIR) ||
             !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i), -1, part, len(part)) ||
             findCompareName(part, separator + 1)) continue;
@@ -752,6 +805,89 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
     return ok;
 }
 
+#include "findjournal.h"
+
+static int nativeIsWithin(const WCHAR *path, const WCHAR *folder) {
+    size_t n = wcslen(folder);
+    return !_wcsnicmp(path, folder, n) && (!path[n] || path[n] == '\\');
+}
+
+static int nativeRestoreCursor(int drive, PackView *view, NativeReplay *replay) {
+    PackChanges changes = {0};
+    int ok = packOpen(drive, view) &&
+             packLogLoad(drive, view->header->epoch, view->header->generation, &changes);
+    *replay = (NativeReplay){0};
+    if (ok) {
+        replay->journal = changes.journal ? changes.journal : view->header->journal;
+        replay->cursor = changes.journal ? changes.cursor : view->header->cursor;
+    }
+    packChangesClose(&changes);
+    return ok;
+}
+
+static int nativeSaveCursor(int drive, PackView *view, NativeReplay *replay) {
+    AcquireSRWLockExclusive(nativeWrites + drive);
+    int ok = packOpen(drive, view) && packLogAppend(drive, view->header->epoch, view->header->generation,
+                PACK_LOG_CURSOR, (U)replay->cursor, (U)(replay->cursor >> 32), replay->journal, 0, NULL);
+    ReleaseSRWLockExclusive(nativeWrites + drive);
+    return ok;
+}
+
+static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, NativeReplay *replay) {
+    USN_JOURNAL_DATA_V0 head;
+    if (!findJournalHead(volume, &head) || replay->journal != head.UsnJournalID) return -1;
+    if (replay->at == replay->count && replay->cursor == (Q)head.NextUsn) return 0;
+    if (replay->at == replay->count && !nativeJournalBatch(volume, replay, &head)) return -1;
+    double deadline = now() + 45;
+    for (int worked = 0; replay->at < replay->count && !findClosing; replay->at++) {
+        WCHAR path[CAP], native[CAP + 16];
+        Q ref = replay->parents[replay->at];
+        int found = nativeJournalPath(volume, drive, ref, path);
+        if (found < 0) replay->unread = 1;
+        if (found <= 0 || nativeIsWithin(path, findHome)) continue;
+        if (*findTestNativeScope && !nativeIsWithin(path, findTestNativeScope)) continue;
+        if (!nativePath(path, native, len(native))) continue;
+        DWORD attrs = GetFileAttributesW(native);
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        U id = UINT32_MAX;
+        if (!nativeEnsureFolder(drive, path, view, &id) || !nativeUpdateFolder(drive, id, path, 0, view)) {
+            attrs = GetFileAttributesW(native);
+            if (attrs != INVALID_FILE_ATTRIBUTES) return -1;
+            continue;
+        }
+        replay->changed = 1;
+        if (++worked >= 8 || now() >= deadline) {
+            replay->at++;
+            break;
+        }
+    }
+    if (findClosing) return 0;
+    if (replay->at == replay->count) {
+        replay->cursor = replay->next;
+        if (replay->changed && !nativeSaveCursor(drive, view, replay)) return -1;
+        replay->changed = 0;
+        return replay->cursor < (Q)head.NextUsn;
+    }
+    return 1;
+}
+
+static int nativeReadyState(int drive, const PackView *view, const NativeReplay *replay) {
+    U unread = view->header ? view->header->coverage & 0x7fffffffu : 0;
+    InterlockedExchange(findUnread + drive, unread + (replay->unread && !unread));
+    return unread || replay->unread || (view->header && (view->header->coverage & 0x80000000u)) ? FIND_PARTIAL : FIND_READY;
+}
+
+static int nativeRebuild(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, int saved) {
+    USN_JOURNAL_DATA_V0 boundary;
+    int journal = findJournalHead(volume, &boundary);
+    packClose(view);
+    findStatus(drive, saved ? FIND_SAVED : FIND_BUILDING);
+    if (nativeBuildDrive(drive, journal ? &boundary : NULL, 1) || !nativeRestoreCursor(drive, view, replay))
+        return 0;
+    InterlockedExchange(findUncertain + drive, !replay->journal);
+    return 1;
+}
+
 static volatile LONG nativeMergeMask;
 static DWORD WINAPI findNativePacker(void *unused) {
     while (!findClosing) {
@@ -774,38 +910,78 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         return 1;
     }
     PackView view = {0};
-    int ok = packOpen(drive, &view) && !view.header->epoch && view.header->volume == volume.volume;
-    if (!ok) {
-        findStatus(drive, FIND_BUILDING);
-        ok = !nativeIndexDrive(arg);
+    NativeReplay replay = {0};
+    int saved = nativeRestoreCursor(drive, &view, &replay) && view.header->volume == volume.volume;
+    int scoped = !!*findTestNativeScope;
+    int ok = saved || nativeRebuild(drive, &volume, &view, &replay, 0);
+    int recovering = ok && !scoped && (saved || replay.journal);
+    findStatus(drive, ok ? recovering ? FIND_SAVED : nativeReadyState(drive, &view, &replay) : FIND_ERROR);
+    if (recovering && !replay.journal) {
+        ok = nativeRebuild(drive, &volume, &view, &replay, 1);
+        recovering = ok && replay.journal;
+        if (ok && !recovering) findStatus(drive, nativeReadyState(drive, &view, &replay));
     }
-    findStatus(drive, ok ? FIND_READY : FIND_ERROR);
-    while (ok && !findClosing) {
-        if (WaitForSingleObject(volume.watch.hEvent, 100) != WAIT_OBJECT_0) continue;
-        DWORD bytes = 0;
-        BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
-        BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
-        if (copy) memcpy(copy, volume.buffer, bytes);
-        ok = findArm(&volume);
-        int changed = 0;
-        if (ok && (!copy || !nativeNotifyFolders(drive, copy, bytes, &view, &changed))) {
+    double nextJournal = now() + 30000;
+    double deviceCheck = 0;
+    while (ok && !findClosing && (GetLogicalDrives() & (1u << drive))) {
+        if (now() >= deviceCheck) {
+            WCHAR root[4], mount[CAP];
+            DWORD serial = 0;
+            if (!GetVolumePathNameW(findRoot(drive, root), mount, len(mount)) ||
+                !GetVolumeInformationW(mount, NULL, 0, &serial, NULL, NULL, NULL, 0) || serial != volume.volume)
+                break;
+            deviceCheck = now() + 2000;
+        }
+        int changed = 0, lost = 0;
+        if (WaitForSingleObject(volume.watch.hEvent, recovering ? 0 : 100) == WAIT_OBJECT_0) {
+            DWORD bytes = 0;
+            BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
+            BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
+            if (copy) memcpy(copy, volume.buffer, bytes);
+            ok = findArm(&volume);
+            lost = !copy || (ok && !nativeNotifyFolders(drive, copy, bytes, &view, &changed));
+            free(copy);
+        }
+        if (!ok) break;
+        LONG recheck = InterlockedAnd(&findRecheck, ~(1u << drive));
+        if (lost || (recheck & (1u << drive))) {
             InterlockedExchange(findRepair + drive, 1);
             PostMessageW(app, FIND_CHANGED, 1, 0);
-            WCHAR root[4], scope[CAP];
-            U id = 0;
-            if (*findTestNativeScope) {
+            if (scoped) {
+                WCHAR scope[CAP];
+                U id = 0;
                 if (towupper(findTestNativeScope[0]) == 'A' + drive) {
                     wcscpy(scope, findTestNativeScope);
                     ok = nativeEnsureFolder(drive, scope, &view, &id) && nativeUpdateFolder(drive, id, scope, 1, &view);
                 }
-            } else
-                ok = nativeUpdateFolder(drive, 0, findRoot(drive, root), 1, &view);
-            if (ok) {
+                if (ok) InterlockedExchange(findRepair + drive, 0);
                 changed = 1;
-                InterlockedExchange(findRepair + drive, 0);
+            } else if (replay.journal)
+                recovering = 1;
+            else {
+                ok = nativeRebuild(drive, &volume, &view, &replay, 1);
+                recovering = ok && replay.journal;
+                if (ok && !recovering) {
+                    InterlockedExchange(findRepair + drive, 0);
+                    findStatus(drive, nativeReadyState(drive, &view, &replay));
+                }
             }
         }
-        free(copy);
+        if (ok && !scoped && replay.journal && (recovering || now() >= nextJournal)) {
+            int more = nativeReplaySlice(drive, &volume, &view, &replay);
+            if (more < 0) {
+                InterlockedExchange(findRepair + drive, 1);
+                ok = nativeRebuild(drive, &volume, &view, &replay, 1);
+                more = ok && replay.journal;
+            }
+            recovering = more > 0;
+            if (ok && !recovering) {
+                nextJournal = now() + 30000;
+                InterlockedExchange(findRepair + drive, 0);
+                findStatus(drive, nativeReadyState(drive, &view, &replay));
+            }
+            changed = 1;
+        }
         if (ok && changed) {
             PostMessageW(app, FIND_CHANGED, 0, 0);
             WCHAR path[660];
@@ -822,17 +998,44 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
 }
 
 static DWORD WINAPI findNativeMaintain(void *unused) {
-    HANDLE lanes[26];
-    int count = 0;
-    for (int drive = 0; drive < 26 && !findClosing; drive++)
-        if (findMask & (1u << drive)) {
-            HANDLE worker = CreateThread(NULL, 0, nativeLiveDrive, (void *)(intptr_t)drive, 0, NULL);
-            if (worker) lanes[count++] = worker;
-            else findStatus(drive, FIND_ERROR);
+    HANDLE lanes[26] = {0};
+    double retry[26] = {0};
+    while (!findClosing) {
+        DWORD connected = GetLogicalDrives();
+        for (int drive = 0; drive < 26 && !findClosing; drive++) {
+            WCHAR root[] = {'A' + drive, ':', '\\', 0};
+            LONG bit = 1u << drive;
+            int fixed = (connected & bit) && GetDriveTypeW(root) == DRIVE_FIXED;
+            if (lanes[drive] && WaitForSingleObject(lanes[drive], 0) == WAIT_OBJECT_0) {
+                CloseHandle(lanes[drive]);
+                lanes[drive] = NULL;
+                retry[drive] = now() + 2000;
+                if (fixed) findStatus(drive, FIND_ERROR);
+            }
+            if (!fixed) {
+                if (InterlockedAnd(&findMask, ~bit) & bit) findStatus(drive, FIND_NONE);
+                continue;
+            }
+            if (!lanes[drive] && now() >= retry[drive]) {
+                InterlockedOr(&findMask, bit);
+                findStatus(drive, FIND_QUEUED);
+                lanes[drive] = CreateThread(NULL, 0, nativeLiveDrive, (void *)(intptr_t)drive, 0, NULL);
+                if (!lanes[drive]) {
+                    findStatus(drive, FIND_ERROR);
+                    retry[drive] = now() + 2000;
+                }
+            }
         }
-    while (!findClosing) Sleep(100);
-    for (int i = 0; i < count; i++) CancelSynchronousIo(lanes[i]);
-    if (count) WaitForMultipleObjects(count, lanes, TRUE, 1500);
-    for (int i = 0; i < count; i++) CloseHandle(lanes[i]);
+        Sleep(200);
+    }
+    HANDLE running[26];
+    int count = 0;
+    for (int i = 0; i < len(lanes); i++)
+        if (lanes[i]) {
+            CancelSynchronousIo(lanes[i]);
+            running[count++] = lanes[i];
+        }
+    if (count) WaitForMultipleObjects(count, running, TRUE, 2000);
+    for (int i = 0; i < count; i++) CloseHandle(running[i]);
     return 0;
 }

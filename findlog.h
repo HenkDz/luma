@@ -1,7 +1,7 @@
 // One writer appends these frames. The snapshot's generation is its replay watermark.
 #define PACK_LOG_LIMIT (8u * 1024 * 1024)
 #define PACK_LOG_MAGIC 0x314c504cu
-enum { PACK_LOG_PUT = 1, PACK_LOG_DELETE = 2, PACK_LOG_FOLDER = 4 };
+enum { PACK_LOG_PUT = 1, PACK_LOG_DELETE = 2, PACK_LOG_FOLDER = 4, PACK_LOG_CURSOR = 8 };
 #pragma pack(push, 1)
 typedef struct {
     U magic, bytes, seal, flags;
@@ -15,6 +15,7 @@ typedef struct {
     const PackChange **latest;
     U count, valid;
     Q lastSequence;
+    Q journal, cursor;
     int torn, directories;
 } PackChanges;
 
@@ -33,6 +34,8 @@ static U packChangeSeal(const PackChange *frame) {
 static const char *packChangeName(const PackChange *frame) { return (const char *)(frame + 1); }
 
 static int packChangeValid(const PackChange *frame) {
+    if (frame->flags == PACK_LOG_CURSOR)
+        return frame->bytes == sizeof(*frame) && frame->sequence && frame->size && !frame->changed;
     if (!frame->id || frame->id >= PACK_LIMIT || !frame->sequence)
         return 0;
     if (frame->flags == PACK_LOG_DELETE)
@@ -83,11 +86,19 @@ static int packChangesRead(HANDLE file, Q epoch, Q generation, PackChanges *out)
             if (frame->bytes != left) goto bad;
             break;
         }
-        if (frame->epoch != epoch || frame->sequence <= out->lastSequence || !packChangeValid(frame))
+        if (!packChangeValid(frame)) goto bad;
+        // A replacement snapshot owns a fresh epoch. Until the first append, the old log may still be on disk.
+        if (!out->valid && frame->epoch != epoch) break;
+        if (frame->epoch != epoch || frame->sequence <= out->lastSequence)
             goto bad;
         out->lastSequence = frame->sequence;
-        if (frame->sequence > generation)
-            out->latest[out->count++] = frame;
+        if (frame->sequence > generation) {
+            if (frame->flags == PACK_LOG_CURSOR) {
+                out->journal = frame->size;
+                out->cursor = (Q)frame->parent << 32 | frame->id;
+            } else
+                out->latest[out->count++] = frame;
+        }
         out->valid += frame->bytes;
     }
     out->torn = out->valid != bytes;
@@ -161,9 +172,10 @@ static int packLogBegin(PackLogWriter *writer, int drive, Q epoch, Q generation)
 static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
     BYTE raw[sizeof(PackChange) + 1200] = {0};
     PackChange *frame = (void *)raw;
-    int bytes = flags == PACK_LOG_DELETE ? 0 : WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+    int empty = flags == PACK_LOG_DELETE || flags == PACK_LOG_CURSOR;
+    int bytes = empty ? 0 : WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
         name, -1, (char *)(frame + 1), 1200, NULL, NULL);
-    if (flags != PACK_LOG_DELETE && !bytes) return 0;
+    if (!empty && !bytes) return 0;
     *frame = (PackChange){PACK_LOG_MAGIC, sizeof(*frame) + bytes, 0, flags, writer->epoch,
                           writer->sequence + 1, size, id, parent, changed};
     frame->seal = packChangeSeal(frame);
@@ -176,7 +188,8 @@ static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U 
 }
 
 static int packLogEnd(PackLogWriter *writer, int written) {
-    int ok = written && FlushFileBuffers(writer->file);
+    int changed = writer->bytes != writer->old.valid || writer->old.torn;
+    int ok = written && (!changed || FlushFileBuffers(writer->file));
     packChangesClose(&writer->old);
     if (writer->file != INVALID_HANDLE_VALUE) CloseHandle(writer->file);
     return ok;

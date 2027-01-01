@@ -36,7 +36,7 @@ static HANDLE findWake, findWriter, findReader, findPacker;
 static int packTrack(sqlite3 *s);
 #endif
 static int findDrive = -1, findOrder, findReverse;
-static DWORD findMask;
+static volatile LONG findMask;
 static SRWLOCK findGate = SRWLOCK_INIT;
 typedef struct {
     WCHAR *name, *folder;
@@ -391,11 +391,19 @@ static int findInitVolume(FindVolume *v, int drive) {
     if (!GetVolumePathNameW(root, mount, len(mount)) ||
         !GetVolumeInformationW(mount, NULL, 0, &v->volume, NULL, NULL, fs, len(fs)))
         return 0;
-    if (root == fallback && !wcscmp(fs, L"NTFS")) {
+    if (!wcscmp(fs, L"NTFS") && findUsesPacked()) {
+        WCHAR native[CAP + 16];
+        if (nativePath(root, native, len(native)))
+            v->journal = CreateFileW(native, FILE_TRAVERSE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
+#ifdef LUMA_TEST
+    else if (root == fallback && !wcscmp(fs, L"NTFS")) {
         WCHAR volume[] = {'\\', '\\', '.', '\\', 'A' + drive, ':', 0};
         v->journal = CreateFileW(volume, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  NULL, OPEN_EXISTING, 0, NULL);
     }
+#endif
     v->watch.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     v->buffer = malloc(FIND_WATCH_BYTES);
     v->handle = CreateFileW(root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -418,13 +426,13 @@ static int findCoverage(sqlite3 *s, int *partial) {
     sqlite3_finalize(q);
     return complete;
 }
-#ifdef LUMA_TEST
 static int findJournalHead(FindVolume *v, USN_JOURNAL_DATA_V0 *info) {
     DWORD size;
     return v->journal && v->journal != INVALID_HANDLE_VALUE &&
            DeviceIoControl(v->journal, FSCTL_QUERY_USN_JOURNAL, NULL, 0, info, sizeof *info, &size, NULL) &&
            size >= sizeof *info;
 }
+#ifdef LUMA_TEST
 static int findJournalRead(FindBuild *b, FindVolume *v, Q journal, USN next, USN through) {
     READ_USN_JOURNAL_DATA_V1 call = { .StartUsn = next, .UsnJournalID = journal, .MinMajorVersion = 2, .MaxMajorVersion = 2,
         .ReasonMask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME |

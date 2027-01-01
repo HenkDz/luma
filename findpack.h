@@ -1,10 +1,9 @@
-// A generation contains only names and search metadata. The SQLite change list
-// supplies additions, removals and edits made after that generation was built.
+// A generation contains names, search metadata, and the last durable journal cursor.
 #include <bcrypt.h>
 #include <io.h>
 #include <fcntl.h>
 
-#define PACK_MAGIC 0x324b434150414d55ull
+#define PACK_MAGIC 0x334b434150414d55ull
 #define PACK_LIMIT 64000000u
 #define PACK_WORDS 8u
 #define PACK_DELTA_LIMIT 65536u
@@ -13,7 +12,8 @@
 
 typedef struct {
     Q magic, bytes, names, generation, epoch;
-    U count, lastId, volume, reserved;
+    Q journal, cursor;
+    U count, lastId, volume, coverage;
     BYTE seal[32];
 } PackHeader;
 #pragma pack(push, 1)
@@ -32,6 +32,7 @@ static U packExtCode(const char *ext, size_t bytes) {
         hash = (hash ^ (BYTE)ext[i]) * 16777619u;
     return (hash >> PACK_PARENT_BITS) & 63u;
 }
+typedef struct { U hash, position; } PackDirectoryKey;
 typedef struct {
     const PackHeader *header;
     const Q *ids;
@@ -39,6 +40,8 @@ typedef struct {
     const PackRow *rows;
     const char *names;
     BY_HANDLE_FILE_INFORMATION key;
+    PackDirectoryKey *keys;
+    U keyCount;
 } PackView;
 static PackView packViews[26];
 static volatile LONG packBad[26];
@@ -111,6 +114,7 @@ static int packSeal(const PackHeader *header, const BYTE *body, BYTE *out) {
 static void packClose(PackView *view) {
     if (view->header)
         UnmapViewOfFile(view->header);
+    free(view->keys);
     *view = (PackView){0};
 }
 static int packSameFile(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FILE_INFORMATION *b) {
@@ -122,7 +126,7 @@ static int packSameFile(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FIL
 static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
     if (bytes < sizeof(*header) || header->magic != PACK_MAGIC || header->bytes != bytes ||
         bytes > UINT32_MAX || !header->count || !header->lastId || header->lastId > PACK_LIMIT ||
-        header->count > header->lastId || header->reserved ||
+        header->count > header->lastId || (!header->journal && header->cursor) ||
         header->names != packRowsAt(header->lastId) + (Q)header->count * sizeof(PackRow) ||
         header->names + 33 > bytes)
         return 0;
