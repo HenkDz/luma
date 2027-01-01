@@ -759,9 +759,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             updateTick();
         else if (w == 13) {
             KillTimer(h, 13);
+            findRefreshTimer = 0;
             if (findActive) {
                 if (modal() || findWorking)
-                    SetTimer(h, 13, 500, NULL);
+                    findRefreshAfter(500);
                 else
                     findQueue(0);
             }
@@ -775,10 +776,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         findDone((FindPage *)l);
         return 0;
     case FIND_CHANGED:
-        if (findActive && !findWorking)
-            SetTimer(h, 13, w ? 45 : 300, NULL);
-        else if (findActive)
-            SetTimer(h, 13, 700, NULL);
+        // A continuous stream of changes must not keep pushing the refresh back.
+        if (findActive)
+            findRefreshAfter(findWorking ? 700 : w ? 45 : 300);
         redraw();
         return 0;
     case DONE:

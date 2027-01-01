@@ -14,6 +14,7 @@ static const int findTypeMarks[] = {
     FILE_MARK_PROGRAM, FILE_MARK_PICTURE, FILE_MARK_VIDEO, FILE_MARK_CODE, FILE_MARK_DATA, FILE_MARK_UNKNOWN, FILE_MARK_LINK
 };
 static int findType, findActive, findAt, findTop, findFit, findWorking;
+static UINT_PTR findRefreshTimer;
 static WCHAR findText[1024], findReveal[CAP];
 static FindPage *findResults;
 static FindAnchor findAnchor;
@@ -21,6 +22,10 @@ static WCHAR said[300];
 static double saidAt;
 static void say(const WCHAR *s);
 static void setView(int to);
+static void findRefreshAfter(UINT delay) {
+    if (!findRefreshTimer)
+        findRefreshTimer = SetTimer(app, 13, delay, NULL);
+}
 static void findQuickOrder(int order, int ascending) {
     findOrder = order == BY_DATE ? 4 : 3;
     findReverse = !ascending;
@@ -87,7 +92,8 @@ static void findDone(FindPage *p) {
     }
     if (modal()) {
         freeFindPage(p);
-        SetTimer(app, 13, 500, NULL);
+        findWorking = 0;
+        findRefreshAfter(500);
         return;
     }
     if (findResults && findAt < findResults->count)
