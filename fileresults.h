@@ -168,6 +168,7 @@ static void findScopeMenu(Box anchor) {
                 continue;
             swprintf(label, len(label), L"%c:  %ls", 'A' + i,
                      type_ == DRIVE_REMOVABLE ? L"Removable, excluded" :
+                     nativeListing[i] && findSearchable[i] ? L"Relisting files" :
                      findRepair[i] && findState[i] != FIND_ERROR ? L"Recovering missed changes" : findStateText(findState[i]));
             if (findState[i] == FIND_BUILDING && findEntryCount[i] > 0) {
                 WCHAR total[40];
@@ -368,6 +369,7 @@ static void drawFindRows(Box b) {
     WCHAR status[300] = L"", s[180], count[40];
     int ready = 0, indexing = 0, blocked = 0, checking = 0, uncertain = 0, repairing = 0;
     U entries = 0;
+    int relisting = 0;
     for (int i = 0; i < 26; i++)
         if ((findMask & (1u << i)) && (findDrive < 0 || findDrive == i)) {
             int state = findState[i];
@@ -375,11 +377,14 @@ static void drawFindRows(Box b) {
             indexing |= state == FIND_QUEUED || state == FIND_BUILDING;
             if (state == FIND_BUILDING) entries += (U)findEntryCount[i];
             checking |= state == FIND_SAVED;
+            relisting |= nativeListing[i] && findSearchable[i];
             repairing |= findRepair[i] && state != FIND_ERROR;
             blocked |= state == FIND_PARTIAL || state == FIND_ERROR;
             uncertain |= findUncertain[i];
         }
-    if (repairing)
+    if (relisting)
+        wcscpy(status, L"Recovering missed changes. Relisting a drive while saved results stay available.");
+    else if (repairing)
         wcscpy(status, L"Recovering missed changes. Some results may be out of date.");
     else if (indexing && entries)
         swprintf(status, len(status), L"Indexing drives. %ls entries listed on drives still building.", countText(entries, count));

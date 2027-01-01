@@ -252,6 +252,7 @@ static int nativeSealPack(NativePack *p, DWORD volume) {
         fflush(stdout);
 #endif
         InterlockedExchange(findEntryCount + p->drive, p->count);
+        InterlockedExchange(findListedCount + p->drive, p->count - 1);
     }
     return ok;
 }
@@ -448,7 +449,10 @@ static int nativeCompact(int drive, int pause) {
         fflush(stdout);
         Sleep(60000);
     }
-    if (ok) packLogDiscard(drive, h.epoch, h.generation);
+    if (ok) {
+        InterlockedExchange(findListedCount + drive, h.count - 1);
+        packLogDiscard(drive, h.epoch, h.generation);
+    }
     ReleaseSRWLockExclusive(packLiveGate + drive);
     ReleaseSRWLockExclusive(nativeWrites + drive);
     packChangesClose(&changes);
@@ -957,8 +961,8 @@ static DWORD WINAPI nativeList(void *arg) {
 static HANDLE nativeStartListing(int drive, FindVolume *volume, NativeListing *listing, int saved) {
     *listing = (NativeListing){.drive = drive};
     listing->journal = findJournalHead(volume, &listing->boundary);
-    findStatus(drive, saved ? FIND_SAVED : FIND_BUILDING);
     InterlockedExchange(nativeListing + drive, 1);
+    findStatus(drive, saved ? FIND_SAVED : FIND_BUILDING);
     HANDLE worker = CreateThread(NULL, 0, nativeList, listing, 0, NULL);
     if (!worker) InterlockedExchange(nativeListing + drive, 0);
     return worker;
@@ -1004,6 +1008,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     int drive = (int)(intptr_t)arg;
     InterlockedExchange(findSearchable + drive, 0);
     InterlockedExchange(findEntryCount + drive, 0);
+    InterlockedExchange(findListedCount + drive, 0);
     FindVolume volume = {0};
     if (!findInitVolume(&volume, drive)) {
         findCloseVolume(&volume);
@@ -1019,6 +1024,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     if (saved) {
         InterlockedExchange(findSearchable + drive, 1);
         InterlockedExchange(findEntryCount + drive, view.header->count);
+        InterlockedExchange(findListedCount + drive, view.header->count - 1);
     }
     int scoped = !!*findTestNativeScope;
     int ok = saved || nativeRebuild(drive, &volume, &view, &replay, 0);

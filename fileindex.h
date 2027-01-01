@@ -6,7 +6,7 @@ enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTI
 static volatile LONG findState[26], findUnread[26], findUncertain[26], findRepair[26], findSerial, findClosing, findRecheck;
 static WCHAR findHome[600];
 static WCHAR findLegacyHome[600], findRetiredHome[600];
-static volatile LONG findSearchable[26], findEntryCount[26];
+static volatile LONG findSearchable[26], findEntryCount[26], findListedCount[26];
 static int findWithin(const WCHAR *path, const WCHAR *folder) {
     size_t n = wcslen(folder);
     return n && !_wcsnicmp(path, folder, n) && (!path[n] || path[n] == '\\');

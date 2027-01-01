@@ -64,15 +64,23 @@ static int nativeJournalRefs(NativeReplay *replay, const BYTE *buffer, DWORD byt
 }
 
 static int nativeJournalBatch(FindVolume *volume, NativeReplay *replay, const USN_JOURNAL_DATA_V0 *head) {
-    if (replay->journal != head->UsnJournalID || replay->cursor < (Q)max(head->FirstUsn, head->LowestValidUsn) ||
-        replay->cursor > (Q)head->NextUsn)
+    if (replay->cursor < (Q)max(head->FirstUsn, head->LowestValidUsn)) {
+        SetLastError(ERROR_JOURNAL_ENTRY_DELETED);
         return 0;
+    }
+    if (replay->journal != head->UsnJournalID || replay->cursor > (Q)head->NextUsn) {
+        SetLastError(ERROR_INVALID_DATA);
+        return 0;
+    }
     READ_USN_JOURNAL_DATA_V1 read = {.StartUsn = replay->cursor, .ReasonMask = UINT32_MAX,
         .UsnJournalID = replay->journal, .MinMajorVersion = 2, .MaxMajorVersion = 3};
     _Alignas(8) BYTE buffer[65536];
     DWORD bytes;
-    return DeviceIoControl(volume->journal, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &read, sizeof(read),
-                           buffer, sizeof(buffer), &bytes, NULL) && nativeJournalRefs(replay, buffer, bytes);
+    if (!readJournalBatch(volume->journal, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &read, buffer, sizeof buffer, &bytes))
+        return 0;
+    if (nativeJournalRefs(replay, buffer, bytes)) return 1;
+    SetLastError(ERROR_INVALID_DATA);
+    return 0;
 }
 
 static int nativeJournalPath(FindVolume *volume, int drive, Q ref, WCHAR output[CAP]) {

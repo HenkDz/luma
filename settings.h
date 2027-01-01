@@ -9,6 +9,7 @@ static void openPreferences(int section) {
         settingsBack = GetFocus() == edit ? 1 : focusKey;
     settingsOpen = 1;
     settingsSection = section;
+    if (section == SET_SEARCH) findStart();
     layout();
     SetFocus(app);
     SetWindowTextW(app, L"Luma - Settings");
@@ -128,8 +129,9 @@ static void settingNav(int i, Box box) {
 
 static Q searchDiskBytes(void) {
     WCHAR path[700];
-    if (!homeOf(path, len(path), L"\\file-search-v1"))
+    if (!*findHome)
         return 0;
+    wcscpy(path, findHome);
     DWORD attrs = GetFileAttributesW(path);
     if (attrs == INVALID_FILE_ATTRIBUTES || attrs & FILE_ATTRIBUTE_REPARSE_POINT)
         return 0;
@@ -187,25 +189,40 @@ static void drawSearchSettings(Box b) {
     settingsDrives = count > fit ? min(settingsDrives, max(0, count - fit)) : 0;
     int end = min(count, settingsDrives + fit);
     float y = b.t + F(34), left = b.l + F(16), right = b.r - F(16);
-    float split = b.l + wide(b) * .39f;
+    float split = left + F(83), items = right - F(107);
     Box table = {b.l, b.t, b.r, y + F(33 * max(1, end - settingsDrives))};
     card(table, F(10));
     text((Box){left, b.t, split, y}, L"Drive", type.fineStrong, ink.soft, TEXT_LEFT);
-    text((Box){split, b.t, right, y}, L"Index status", type.fineStrong, ink.soft, TEXT_LEFT);
+    text((Box){split, b.t, items, y}, L"Index status", type.fineStrong, ink.soft, TEXT_LEFT);
+    text((Box){items, b.t, right, y}, L"Listed items", type.fineStrong, ink.soft, TEXT_RIGHT);
     for (int n = settingsDrives; n < end; n++) {
         int i = drive[n];
         UINT kind = kinds[n];
+        int state_ = findState[i], searchable = findSearchable[i];
+        U unread = findUnread[i], listed = findListedCount[i];
         const WCHAR *state = kind == DRIVE_REMOVABLE ? L"Removable, excluded"
-                               : findRepair[i] && findState[i] != FIND_ERROR ? L"Recovering missed changes"
-                               : findUncertain[i] && findState[i] == FIND_READY ? L"Saved details may be old"
-                               : findState[i] == FIND_NONE ? L"Search has not started" : findStateText(findState[i]);
+                               : nativeListing[i] && searchable ? L"Relisting drive"
+                               : (findRepair[i] || state_ == FIND_SAVED) && state_ != FIND_ERROR ? L"Catching up"
+                               : findUncertain[i] && state_ == FIND_READY ? L"Saved details may be old"
+                               : state_ == FIND_READY || state_ == FIND_PARTIAL ? L"Up to date"
+                               : state_ == FIND_NONE ? L"Waiting to list" : findStateText(state_);
+        WCHAR details[90], entries[40], missing[40];
+        if (unread)
+            swprintf(details, len(details), L"%ls, %ls unreadable", state, countText(unread, missing));
+        else if (state_ == FIND_PARTIAL)
+            swprintf(details, len(details), L"%ls, some items skipped", state);
+        else
+            wcscpy(details, state);
+        U count = state_ == FIND_BUILDING ? max(0, findEntryCount[i] - 1) : listed;
+        const WCHAR *shown = searchable || state_ == FIND_BUILDING ? countText(count, entries) : L"—";
         WCHAR letter[] = {L'A' + i, L':', 0};
         Box row = {b.l, y, b.r, y + F(33)};
         settingLine((Box){b.l, y - F(1), b.r, y + 1});
         glyph(left + F(7), y + F(16), L"\xeda2", type.iconSmall, ink.violet);
         text((Box){left + F(25), y, split, row.b}, letter, type.strong, ink.text, TEXT_LEFT);
-        text((Box){split, y, right, row.b}, state, type.body, ink.soft, TEXT_LEFT);
-        swprintf(info, len(info), L"Drive %ls, %ls", letter, state);
+        text((Box){split, y, items, row.b}, details, type.fine, ink.soft, TEXT_LEFT);
+        text((Box){items, y, right, row.b}, shown, type.body, ink.soft, TEXT_RIGHT);
+        swprintf(info, len(info), L"Drive %ls, %ls, %ls listed items", letter, details, shown);
         zone(KEY(K_FACT, 30 + i), row, keep(info), AS_TEXT);
         y = row.b;
     }

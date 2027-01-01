@@ -148,7 +148,7 @@ static void drawTop(Box win) {
     text(versionBox, shownVersion, type.fineStrong, contrast && heat > 0 ? sys(COLOR_HIGHLIGHTTEXT) : ink.soft, TEXT_CENTER);
     if (focused(versionKey))
         ring(grow4(versionBox, F(2), F(2)), F(10));
-    button(KEY(K_CMD, CMD_SETTINGS), (Box){win.r - F(186), F(8), win.r - F(152), F(40)},
+    button(KEY(K_CMD, CMD_SETTINGS), (Box){win.r - F(186), F(1), win.r - F(152), F(33)},
            L"\xe713", L"Settings (Ctrl+,)", SOLID, -1, 0);
     float free_ = drawOffer(win);
     if (page || settingsOpen)
