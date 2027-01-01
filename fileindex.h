@@ -394,7 +394,7 @@ static int findJournalRead(FindBuild *b, FindVolume *v, Q journal, USN next, USN
     sqlite3_finalize(touch);
     return ok && !findClosing;
 }
-static int findSync(int drive, FindVolume *v, int full) {
+static int findSync(int drive, FindVolume *v) {
     sqlite3 *s = findOpen(drive, 1);
     if (!s)
         return FIND_ERROR;
@@ -412,11 +412,9 @@ static int findSync(int drive, FindVolume *v, int full) {
         ok = ok && findWrite(q);
         sqlite3_finalize(q);
     }
-    if (ok && full)
-        ok = findSQL(s, "UPDATE entry SET stamp=-1 WHERE path IS NOT NULL;");
     int cold = !findCoverage(s, &b.partial);
     int replayed = 0;
-    if (ok && hasJournal && !full && !cold) {
+    if (ok && hasJournal && !cold) {
         sqlite3_stmt *q = findPrepare(s, "SELECT id,next FROM journal;");
         if (sqlite3_step(q) == SQLITE_ROW) {
             Q id = sqlite3_column_int64(q, 0);
@@ -427,7 +425,7 @@ static int findSync(int drive, FindVolume *v, int full) {
         sqlite3_finalize(q);
     }
     double deadline = cold ? now() + 420 : 0;
-    int done = ok ? findWalkSome(&b, !full && !cold && !replayed, deadline) : 0;
+    int done = ok ? findWalkSome(&b, !cold && !replayed, deadline) : 0;
     ok = done && findSQL(s, "DELETE FROM coverage;");
     sqlite3_stmt *coverage = findPrepare(s, "INSERT INTO coverage VALUES(?,?);");
     sqlite3_bind_int(coverage, 1, done == 1);
@@ -517,7 +515,7 @@ static DWORD WINAPI findMaintain(void *unused) {
     }
     for (int i = 0; i < 26 && !findClosing; i++)
         if (volumes[i].ready) {
-            int state = findSync(i, volumes + i, 0);
+            int state = findSync(i, volumes + i);
             volumes[i].ready = state != FIND_ERROR;
             volumes[i].cold = state == FIND_BUILDING;
             findStatus(i, state);
@@ -541,9 +539,9 @@ static DWORD WINAPI findMaintain(void *unused) {
                     v->lost = 1;
                 else if (!update) {
                     findStatus(i, FIND_SAVED);
-                    int state = findSync(i, v, 1);
+                    int state = findSync(i, v);
                     v->ready = state != FIND_ERROR;
-                    findStatus(i, state);
+                    findStatus(i, state == FIND_READY ? FIND_PARTIAL : state);
                 } else if (update == 1)
                     PostMessageW(app, FIND_CHANGED, 0, 0);
             }
@@ -552,12 +550,14 @@ static DWORD WINAPI findMaintain(void *unused) {
             FindVolume *v = volumes + i;
             if (!v->ready || !v->cold)
                 continue;
-            int state = findSync(i, v, 0);
+            int state = findSync(i, v);
             v->ready = state != FIND_ERROR;
             v->cold = state == FIND_BUILDING;
             if (v->lost && v->ready && !v->cold) {
                 findStatus(i, FIND_SAVED);
-                state = findSync(i, v, 0);
+                state = findSync(i, v);
+                if (state == FIND_READY)
+                    state = FIND_PARTIAL;
             }
             findStatus(i, state);
         }
