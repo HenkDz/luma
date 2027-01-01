@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 here = Path(__file__).resolve().parent
 k = ctypes.WinDLL('kernel32', use_last_error=True)
+no_journal = bool(os.environ.get('LUMA_TEST_NO_JOURNAL'))
 
 def own_desktop():
     """Runs this script again on a new desktop. What it starts stays there."""
@@ -417,7 +418,8 @@ def published():
     """The real Luma.exe knows none of the options above and makes no connection when the answer is no."""
     r = Release()
     h = Home('published', r, choice='check=0\r\n')
-    p = subprocess.Popen([here / 'Luma.exe', '--data', str(h.data), '--rig', f'port={r.port},quick=1,act=1', str(h.tree)])
+    location = [] if no_journal else [str(h.tree)]
+    p = subprocess.Popen([here / 'Luma.exe', '--data', str(h.data), '--rig', f'port={r.port},quick=1,act=1', *location])
     try:
         time.sleep(4)
         assert p.poll() is None and not r.seen and not (h.data / 'rig.log').exists()
@@ -454,7 +456,9 @@ def packaged():
     h = Home('packaged', r)
     installed = stamped('packaged-old.exe', '0.0.1')
     h.exe.write_bytes(installed)
-    p = h.start(UPDATE, h.tree, plain=1)
+    # The release executable ignores test flags. A blank start never queries a volume journal.
+    location = [] if no_journal else [h.tree]
+    p = h.start(UPDATE, *location, plain=1)
     assert p.wait(30) == 0
     for i in range(100):
         if h.read() == program: break

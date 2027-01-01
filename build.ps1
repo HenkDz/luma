@@ -27,5 +27,6 @@ try {
   if (Test-Path $switch) { Remove-Item $switch }
 }
 & $editor /nologo /subsystem:windows /stack:8388608 Luma.exe
+& $editor /nologo /stack:8388608 LumaBench.exe
 python brand.py Luma.exe
 python inspect_exe.py Luma.exe LumaBench.exe
