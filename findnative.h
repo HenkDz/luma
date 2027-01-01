@@ -949,34 +949,48 @@ static int nativeUpdateFolder(int drive, const WCHAR *path, int mode, PackView *
 }
 
 typedef struct {
-    NativeFolder *folder;
+    WCHAR *path;
     int mode;
 } NativeNotice;
 
 typedef struct {
-    NativeNotice targets[256];
-    int count, capped, preferOld;
+    NativeNotice *targets;
+    size_t pathBytes;
+    int count, capacity, capped, preferOld;
 } NativeNotices;
 
 static void nativeClearNotices(NativeNotices *list) {
-    while (list->count) free(list->targets[--list->count].folder);
+    while (list->count) free(list->targets[--list->count].path);
+    free(list->targets);
+    *list = (NativeNotices){0};
 }
 
 static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
+    enum { NOTICE_LIMIT = 4096, NOTICE_PATH_BYTES = 2 * 1024 * 1024 };
     int at = list->count;
-    while (at && wcscmp(list->targets[at - 1].folder->path, path)) at--;
+    while (at && wcscmp(list->targets[at - 1].path, path)) at--;
     NativeNotice target;
     if (at) {
         target = list->targets[--at];
         target.mode |= mode;
     } else {
-        target = (NativeNotice){nativeFolder(path, 0, NULL), mode};
-        if (!target.folder) return 0;
-        if (list->count == len(list->targets)) {
+        if (list->count == list->capacity && list->capacity < NOTICE_LIMIT) {
+            int capacity = max(256, list->capacity * 2);
+            NativeNotice *targets = realloc(list->targets, capacity * sizeof(*targets));
+            if (!targets) return 0;
+            list->targets = targets;
+            list->capacity = capacity;
+        }
+        target = (NativeNotice){_wcsdup(path), mode};
+        if (!target.path) return 0;
+        size_t bytes = (wcslen(path) + 1) * sizeof(WCHAR);
+        while (list->count == list->capacity || list->pathBytes + bytes > NOTICE_PATH_BYTES) {
             list->capped = 1;
-            free(list->targets[0].folder);
+            list->pathBytes -= (wcslen(list->targets[0].path) + 1) * sizeof(WCHAR);
+            free(list->targets[0].path);
             memmove(list->targets, list->targets + 1, (--list->count) * sizeof(*list->targets));
         }
+        list->pathBytes += bytes;
         at = list->count++;
     }
     memmove(list->targets + at, list->targets + at + 1, (list->count - at - 1) * sizeof(*list->targets));
@@ -1047,10 +1061,8 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
                 (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY)
                 added = nativeNotifyPush(list, path, deep ? NATIVE_RELIST_DEEP : 0);
 #ifdef NATIVE_NOTIFY_ALIASES
-            if ((event->Action == FILE_ACTION_MODIFIED &&
-                 (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))) ||
-                (deep && attrs != INVALID_FILE_ATTRIBUTES &&
-                 !(attrs & FILE_ATTRIBUTE_DIRECTORY))) {
+            if (event->Action == FILE_ACTION_MODIFIED && attrs != INVALID_FILE_ATTRIBUTES &&
+                !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
                 int result = nativeNotifyAliases(path, nativeNotifyAliasParent, list);
                 if (!result) complete = 0;
                 if (result == NATIVE_UPDATED_UNREADABLE && unread) *unread = 1;
@@ -1076,8 +1088,9 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
         list->preferOld = !list->preferOld;
         NativeNotice target = list->targets[at];
         memmove(list->targets + at, list->targets + at + 1, (remaining - at) * sizeof(*list->targets));
+        list->pathBytes -= (wcslen(target.path) + 1) * sizeof(WCHAR);
         if (changed) *changed = 1;
-        const WCHAR *folder = target.folder->path;
+        const WCHAR *folder = target.path;
         DWORD attrs = nativePath(folder, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
         int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
             nativeUpdateFolder(drive, folder, target.mode, view) : NATIVE_UPDATED;
@@ -1093,7 +1106,7 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
                 if (driven) fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
             }
         }
-        free(target.folder);
+        free(target.path);
     }
     return complete;
 }
@@ -1132,7 +1145,8 @@ static int nativeSaveCursor(int drive, PackView *view, NativeReplay *replay) {
 
 static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, Q end) {
     double deadline = now() + 45;
-    for (int attempt = 0; replay->at < replay->count && !findClosing && attempt < 8 && (!attempt || now() < deadline);
+    for (int attempt = 0, directories = 0;
+         replay->at < replay->count && !findClosing && attempt < 64 && directories < 8 && (!attempt || now() < deadline);
          attempt++, replay->at++) {
         NativeJournalTarget target = replay->targets[replay->at];
         if (target.flags & JOURNAL_ALIAS) {
@@ -1143,6 +1157,7 @@ static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, Nati
             }
             continue;
         }
+        directories++;
         WCHAR path[CAP], native[CAP + 16];
         int found = nativeJournalPath(volume, drive, target.ref, path);
         if (found < 0) replay->unread = 1;

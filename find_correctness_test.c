@@ -373,6 +373,28 @@ static void logCapacity(void) {
     hit(L"small.txt", 1, L"\\changes", 4);
 }
 
+static void notificationPressure(void) {
+    enum { targets = 600, stride = 128 };
+    BYTE *packet = calloc(targets, stride);
+    assert(packet);
+    for (int i = 0; i < targets; i++) {
+        FILE_NOTIFY_INFORMATION *record = (void *)(packet + i * stride);
+        int chars = swprintf(record->FileName, (stride - offsetof(FILE_NOTIFY_INFORMATION, FileName)) / sizeof(WCHAR),
+                             L"parent-%03d\\file.bin", i);
+        assert(chars > 0);
+        record->FileNameLength = chars * sizeof(WCHAR);
+        record->NextEntryOffset = i + 1 < targets ? stride : 0;
+        record->Action = FILE_ACTION_REMOVED;
+    }
+    NativeNotices list = {0};
+    assert(nativeQueueNotifications(0, packet, targets * stride, &list, NULL));
+    assert(nativeQueueNotifications(0, packet + (targets - 1) * stride, stride, &list, NULL));
+    assert(list.count == targets);
+    while (list.count) assert(nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL));
+    nativeClearNotices(&list);
+    free(packet);
+}
+
 int wmain(int argc, WCHAR **argv) {
     assert(argc == 3);
     assert(QueryPerformanceFrequency(&hz));
@@ -388,6 +410,7 @@ int wmain(int argc, WCHAR **argv) {
         if (!caseSiblings()) return 77;
     } else if (!wcscmp(argv[2], L"unreadable")) unreadableFolder();
     else if (!wcscmp(argv[2], L"log-capacity")) logCapacity();
+    else if (!wcscmp(argv[2], L"notification-pressure")) notificationPressure();
     else assert(!"unknown case");
     packClose(&fixtureView);
     packClose(packViews);
