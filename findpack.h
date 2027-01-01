@@ -994,21 +994,19 @@ static DWORD WINAPI packScan(void *arg) {
             }
             if (!available) continue;
         }
+        int rank = packRank(fold, q->rank);
+        // A lower-ranked name still matches, but its display path isn't needed on this page.
+        if (!q->complex && !q->direction && packNoChance(lane, r, fold, rank)) {
+            lane->total++;
+            lane->more = 1;
+            continue;
+        }
         if (lane->changes) parent = packIdForIndex(view, parent);
         if (lastParent != parent) {
             folder = packFolder(view, parent, lane->drive, folderBuffer, lane->changes);
             lastParent = parent;
         }
         if (!folder) continue;
-        int rank = packRank(fold, q->rank);
-        if (!q->complex) {
-            lane->total++;
-            // Without a page boundary a rejected rank still contributes to the total.
-            if (!q->direction && packNoChance(lane, r, fold, rank)) {
-                lane->more = 1;
-                continue;
-            }
-        }
         char original[1200];
         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i, original), -1, name, len(name))) {
             lane->error = 1;
@@ -1021,8 +1019,8 @@ static DWORD WINAPI packScan(void *arg) {
             }
             if (!findMatchFields(&filter, folded, folder, r->size, r->changed, r->flags & PACK_DIR, name, parent))
                 continue;
-            lane->total++;
         }
+        lane->total++;
         FindRow row = {name, folder, r->size, r->changed, r->flags & PACK_DIR, rank};
         packKeep(lane, &row, fold);
     }
