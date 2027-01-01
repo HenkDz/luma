@@ -25,8 +25,8 @@ typedef struct PackChunk {
 typedef struct {
     BYTE *body;
     PackChunk *added;
-    const PackChange **latest;
-    U count, valid;
+    const PackChange **latest, **folders; // Folders are also found by their parent and name.
+    U count, valid, slots, held;
     Q lastSequence;
     Q journal, cursor;
     int torn, directories;
@@ -87,6 +87,7 @@ static void packChangesClose(PackChanges *changes) {
         free(chunk);
     }
     free(changes->latest);
+    free(changes->folders);
     free(changes->body);
     *changes = (PackChanges){0};
 }
@@ -169,6 +170,46 @@ static const PackChange *packChangesFind(const PackChanges *changes, U id) {
         if (at == id) return changes->latest[mid];
         if (at < id) lo = mid + 1;
         else hi = mid;
+    }
+    return NULL;
+}
+
+static U packChildHash(U parent, const char *name) {
+    U hash = 2166136261u ^ parent * 2654435761u;
+    while (*name) hash = (hash ^ (BYTE)*name++) * 16777619u;
+    return hash;
+}
+static void packFolderHold(PackChanges *changes, const PackChange *edit) {
+    U at = packChildHash(edit->parent, packChangeName(edit)) & (changes->slots - 1);
+    while (changes->folders[at]) at = (at + 1) & (changes->slots - 1);
+    changes->folders[at] = edit;
+    changes->held++;
+}
+static int packFolderIndex(PackChanges *changes) {
+    if (changes->folders) return 1;
+    U folders = 0;
+    for (U i = 0; i < changes->count; i++) folders += !!(changes->latest[i]->flags & PACK_LOG_FOLDER);
+    changes->held = 0;
+    for (changes->slots = 1024; changes->slots < folders * 4; changes->slots *= 2) {}
+    changes->folders = calloc(changes->slots, sizeof(*changes->folders));
+    if (!changes->folders) return 0;
+    for (U i = 0; i < changes->count; i++)
+        if (changes->latest[i]->flags & PACK_LOG_FOLDER) packFolderHold(changes, changes->latest[i]);
+    return 1;
+}
+// An entry that a later change replaced stays in the index, so each match must still be the latest one.
+static const PackChange *packFolderNamed(PackChanges *changes, U parent, const char *name) {
+    if (!packFolderIndex(changes)) {
+        for (U i = 0; i < changes->count; i++) {
+            const PackChange *edit = changes->latest[i];
+            if (edit->parent == parent && (edit->flags & PACK_LOG_FOLDER) && !strcmp(packChangeName(edit), name)) return edit;
+        }
+        return NULL;
+    }
+    for (U at = packChildHash(parent, name) & (changes->slots - 1); changes->folders[at]; at = (at + 1) & (changes->slots - 1)) {
+        const PackChange *edit = changes->folders[at];
+        if (edit->parent == parent && !strcmp(packChangeName(edit), name) && packChangesFind(changes, edit->id) == edit)
+            return edit;
     }
     return NULL;
 }
@@ -321,6 +362,13 @@ static void packLogAbsorb(PackLogWriter *writer, const PackChange **fresh) {
             added += !packChangesFind(old, fresh[i]->id);
             fresh[used++] = fresh[i];
         }
+    for (U i = 0; i < used && old->folders; i++) {
+        if (!(fresh[i]->flags & PACK_LOG_FOLDER)) continue;
+        if ((old->held + 1) * 2 > old->slots) { // The next search builds a larger one.
+            free(old->folders);
+            old->folders = NULL;
+        } else packFolderHold(old, fresh[i]);
+    }
     U end = old->count, out = end + added;
     old->count = out;
     while (used) {

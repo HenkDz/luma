@@ -857,11 +857,6 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
     return ok;
 }
 
-static U nativeChildHash(U parent, const char *leaf) {
-    U hash = 2166136261u ^ parent * 2654435761u;
-    while (*leaf) hash = (hash ^ (BYTE)*leaf++) * 16777619u;
-    return hash;
-}
 static int nativeKeyOrder(const void *a, const void *b) {
     U x = ((const PackDirectoryKey *)a)->hash, y = ((const PackDirectoryKey *)b)->hash;
     return (x > y) - (x < y);
@@ -874,26 +869,23 @@ static int nativeKeys(PackView *view) {
     for (U i = 1; i < view->header->count; i++)
         if (view->rows[i].flags & PACK_DIR)
             view->keys[view->keyCount++] = (PackDirectoryKey){
-                nativeChildHash(packParent(view->rows + i), view->names + view->rows[i].offset), i};
+                packChildHash(packParent(view->rows + i), view->names + view->rows[i].offset), i};
     qsort(view->keys, view->keyCount, sizeof(*view->keys), nativeKeyOrder);
     return 1;
 }
-static U nativeChildFolder(PackView *view, const PackChanges *changes, U parent, const WCHAR *name) {
+static U nativeChildFolder(PackView *view, PackChanges *changes, U parent, const WCHAR *name) {
     WCHAR folded[300];
     char exact[1200], utf8[1200], original[1200];
     if (wcslen(name) >= len(folded) ||
         !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, exact, len(exact), NULL, NULL)) return UINT32_MAX;
-    for (U i = 0; i < changes->count; i++) {
-        const PackChange *edit = changes->latest[i];
-        if (edit->parent == parent && (edit->flags & PACK_LOG_FOLDER) && !strcmp(packChangeName(edit), exact))
-            return edit->id;
-    }
+    const PackChange *edit = packFolderNamed(changes, parent, exact);
+    if (edit) return edit->id;
     U dense = packIndexForId(view, parent);
     findFold(name, folded, len(folded));
     if (dense >= view->header->count ||
         !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, folded, -1, utf8, len(utf8), NULL, NULL)) return UINT32_MAX;
     int hashed = view->keys || nativeKeys(view);
-    U hash = nativeChildHash(dense, utf8), lo = 0, hi = view->keyCount;
+    U hash = packChildHash(dense, utf8), lo = 0, hi = view->keyCount;
     while (lo < hi) {
         U mid = lo + (hi - lo) / 2;
         if (view->keys[mid].hash < hash) lo = mid + 1;
@@ -912,7 +904,7 @@ static U nativeChildFolder(PackView *view, const PackChanges *changes, U parent,
 
 // Goes down from the root one name at a time and ends at the nearest folder the list holds, which then lists every
 // missing branch before exposing it. Shortens the path to that folder.
-static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, const PackChanges *changes) {
+static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, PackChanges *changes) {
     WCHAR rootBuffer[4];
     const WCHAR *root = findRoot(drive, rootBuffer);
     size_t rootChars = wcslen(root);
