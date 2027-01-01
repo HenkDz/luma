@@ -334,8 +334,20 @@ static int packExport(int drive, sqlite3 *s, int legacy) {
         int partial = 0;
         sqlite3_stmt *serial = findPrepare(s, "SELECT serial FROM volume;");
         ok = findCoverage(s, &partial) && serial && sqlite3_step(serial) == SQLITE_ROW;
-        if (ok) h.volume = (U)sqlite3_column_int64(serial, 0);
+        if (ok) {
+            h.volume = (U)sqlite3_column_int64(serial, 0);
+            h.coverage = partial ? 0x80000000u : 0;
+        }
         sqlite3_finalize(serial);
+        sqlite3_stmt *journal = findPrepare(s, "SELECT id,next FROM journal;");
+        if (journal && sqlite3_step(journal) == SQLITE_ROW) {
+            h.journal = (Q)sqlite3_column_int64(journal, 0);
+            h.cursor = h.journal ? (Q)sqlite3_column_int64(journal, 1) : 0;
+        }
+        sqlite3_finalize(journal);
+#ifndef LUMA_TEST
+        ok = ok && BCryptGenRandom(NULL, (BYTE *)&h.epoch, sizeof(h.epoch), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0 && h.epoch;
+#endif
     }
 #ifdef LUMA_TEST
     else if (ok)

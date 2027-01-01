@@ -5,6 +5,15 @@
 enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTIAL, FIND_ERROR };
 static volatile LONG findState[26], findUnread[26], findUncertain[26], findRepair[26], findSerial, findClosing, findRecheck;
 static WCHAR findHome[600];
+static WCHAR findLegacyHome[600], findRetiredHome[600];
+static volatile LONG findSearchable[26];
+static int findWithin(const WCHAR *path, const WCHAR *folder) {
+    size_t n = wcslen(folder);
+    return n && !_wcsnicmp(path, folder, n) && (!path[n] || path[n] == '\\');
+}
+static int findStoragePath(const WCHAR *path) {
+    return findWithin(path, findHome) || findWithin(path, findLegacyHome) || findWithin(path, findRetiredHome);
+}
 static WCHAR findTestNativeScope[CAP];
 #ifdef LUMA_TEST
 static const WCHAR *findTestRoots[26];
@@ -1250,6 +1259,7 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
 }
 #endif
 #include "findpack.h"
+#include "findmigration.h"
 #include "findnative.h"
 typedef struct {
     FindPage *page;
@@ -1318,7 +1328,12 @@ static DWORD WINAPI findQueries(void *unused) {
 #endif
         for (int i = 0; i < 26 && !findAbort(&p->serial); i++)
             if ((task.drive < 0 || task.drive == i) && (f.volume < 0 || f.volume == i) &&
-                findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL) {
+                findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL &&
+#ifdef LUMA_TEST
+                (findTestFrozen || !findUsesPacked() || findSearchable[i])) {
+#else
+                findSearchable[i]) {
+#endif
                 FindPage *part = jobs ? calloc(1, sizeof(*part)) : NULL;
                 if (!part) {
                     p->totalKnown = 0;
@@ -1376,6 +1391,10 @@ static void findStart(void) {
     if (!homeOf(home, len(home), L"") || !makeFolder(home) ||
         !homeOf(findHome, len(findHome), cache) || !makeFolder(findHome))
         return;
+#ifndef LUMA_TEST
+    if (!homeOf(findLegacyHome, len(findLegacyHome), L"\\file-search-v1") ||
+        !homeOf(findRetiredHome, len(findRetiredHome), L"\\file-search-v1.retired")) return;
+#endif
     DWORD connected = GetLogicalDrives();
     for (int i = 0; i < 26; i++) {
         WCHAR root[] = {'A' + i, ':', '\\', 0};

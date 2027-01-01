@@ -102,7 +102,7 @@ static void nativePackDirectory(NativePack *p, NativeFolder *folder) {
                     if (child[at - 1] != '\\') child[at++] = '\\';
                     wmemcpy(child + at, name, n);
                     child[at + n] = 0;
-                    if (CompareStringOrdinal(child, -1, findHome, -1, TRUE) != CSTR_EQUAL) {
+                    if (!findStoragePath(child)) {
                         int dir = !!(item->FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
                         U id = p->count;
                         p->failed = !nativePackRow(p, folder->id, child + at, dir, dir ? 0 : item->EndOfFile.QuadPart,
@@ -551,7 +551,7 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
                 if (child[at - 1] != '\\') child[at++] = '\\';
                 wmemcpy(child + at, name, n);
                 child[at + n] = 0;
-                if (CompareStringOrdinal(child, -1, findHome, -1, TRUE) != CSTR_EQUAL) {
+                if (!findStoragePath(child)) {
                     char utf8[1200];
                     int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, child + at, -1, utf8, len(utf8), NULL, NULL);
                     NativeChild key = {.name = utf8};
@@ -750,9 +750,7 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
             offset += next;
             continue;
         }
-        size_t homeChars = wcslen(findHome);
-        if ((size_t)(prefix + n) >= homeChars && !_wcsnicmp(path, findHome, homeChars) &&
-            (!path[homeChars] || path[homeChars] == '\\')) {
+        if (findStoragePath(path)) {
             if (!next) break;
             offset += next;
             continue;
@@ -807,11 +805,6 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
 
 #include "findjournal.h"
 
-static int nativeIsWithin(const WCHAR *path, const WCHAR *folder) {
-    size_t n = wcslen(folder);
-    return !_wcsnicmp(path, folder, n) && (!path[n] || path[n] == '\\');
-}
-
 static int nativeRestoreCursor(int drive, PackView *view, NativeReplay *replay) {
     PackChanges changes = {0};
     int ok = packOpen(drive, view) &&
@@ -844,8 +837,8 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
         Q ref = replay->parents[replay->at];
         int found = nativeJournalPath(volume, drive, ref, path);
         if (found < 0) replay->unread = 1;
-        if (found <= 0 || nativeIsWithin(path, findHome)) continue;
-        if (*findTestNativeScope && !nativeIsWithin(path, findTestNativeScope)) continue;
+        if (found <= 0 || findStoragePath(path)) continue;
+        if (*findTestNativeScope && !findWithin(path, findTestNativeScope)) continue;
         if (!nativePath(path, native, len(native))) continue;
         DWORD attrs = GetFileAttributesW(native);
         if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
@@ -884,6 +877,7 @@ static int nativeRebuild(int drive, FindVolume *volume, PackView *view, NativeRe
     findStatus(drive, saved ? FIND_SAVED : FIND_BUILDING);
     if (nativeBuildDrive(drive, journal ? &boundary : NULL, 1) || !nativeRestoreCursor(drive, view, replay))
         return 0;
+    InterlockedExchange(findSearchable + drive, 1);
     InterlockedExchange(findUncertain + drive, !replay->journal);
     return 1;
 }
@@ -903,6 +897,7 @@ static DWORD WINAPI findNativePacker(void *unused) {
 }
 static DWORD WINAPI nativeLiveDrive(void *arg) {
     int drive = (int)(intptr_t)arg;
+    InterlockedExchange(findSearchable + drive, 0);
     FindVolume volume = {0};
     if (!findInitVolume(&volume, drive)) {
         findCloseVolume(&volume);
@@ -912,6 +907,9 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     PackView view = {0};
     NativeReplay replay = {0};
     int saved = nativeRestoreCursor(drive, &view, &replay) && view.header->volume == volume.volume;
+    if (!saved && !view.header && legacyImport(drive, volume.volume))
+        saved = nativeRestoreCursor(drive, &view, &replay) && view.header->volume == volume.volume;
+    if (saved) InterlockedExchange(findSearchable + drive, 1);
     int scoped = !!*findTestNativeScope;
     int ok = saved || nativeRebuild(drive, &volume, &view, &replay, 0);
     int recovering = ok && !scoped && (saved || replay.journal);
@@ -991,6 +989,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
                 InterlockedOr(&nativeMergeMask, 1u << drive);
         }
     }
+    InterlockedExchange(findSearchable + drive, 0);
     if (!ok) findStatus(drive, FIND_ERROR);
     packClose(&view);
     findCloseVolume(&volume);
@@ -1000,6 +999,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
 static DWORD WINAPI findNativeMaintain(void *unused) {
     HANDLE lanes[26] = {0};
     double retry[26] = {0};
+    double migration = 0;
     while (!findClosing) {
         DWORD connected = GetLogicalDrives();
         for (int drive = 0; drive < 26 && !findClosing; drive++) {
@@ -1013,6 +1013,7 @@ static DWORD WINAPI findNativeMaintain(void *unused) {
                 if (fixed) findStatus(drive, FIND_ERROR);
             }
             if (!fixed) {
+                InterlockedExchange(findSearchable + drive, 0);
                 if (InterlockedAnd(&findMask, ~bit) & bit) findStatus(drive, FIND_NONE);
                 continue;
             }
@@ -1025,6 +1026,10 @@ static DWORD WINAPI findNativeMaintain(void *unused) {
                     retry[drive] = now() + 2000;
                 }
             }
+        }
+        if (now() >= migration) {
+            legacyRetire();
+            migration = now() + 5000;
         }
         Sleep(200);
     }
