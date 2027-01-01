@@ -174,7 +174,8 @@ static int nativeCopyPart(FILE *part, FILE *output, Q expected) {
     return 1;
 }
 
-static SRWLOCK nativeWrites[26];
+static SRWLOCK nativeWrites[26], nativeOutputGate;
+static volatile LONG nativeMergeMask;
 static volatile LONG nativeListing[26];
 
 static int nativeSealPack(NativePack *p, DWORD volume) {
@@ -282,7 +283,11 @@ static int nativeBuildDrive(int drive, const USN_JOURNAL_DATA_V0 *head, int repl
     }
     if (count) WaitForMultipleObjects(count, lanes, TRUE, INFINITE);
     for (int i = 0; i < count; i++) CloseHandle(lanes[i]);
-    ok = ok && count && !p.failed && !p.pending && nativeSealPack(&p, serial);
+    if (ok && count && !p.failed && !p.pending) {
+        AcquireSRWLockExclusive(&nativeOutputGate);
+        ok = !findClosing && nativeSealPack(&p, serial);
+        ReleaseSRWLockExclusive(&nativeOutputGate);
+    } else ok = 0;
     while (p.pending) {
         NativeFolder *next = p.pending->next;
         free(p.pending);
@@ -912,6 +917,11 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
             attrs = GetFileAttributesW(native);
             if (attrs != INVALID_FILE_ATTRIBUTES) {
                 if (driven) fprintf(stderr, "search %c journal relist failed (%lu)\n", 'A' + drive, trouble);
+                if (trouble == ERROR_BUFFER_OVERFLOW) {
+                    InterlockedOr(&nativeMergeMask, 1u << drive);
+                    Sleep(40);
+                    return 1;
+                }
                 if (trouble == ERROR_ACCESS_DENIED || trouble == ERROR_SHARING_VIOLATION) {
                     replay->unread = 1;
                     continue;
@@ -928,9 +938,17 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
     }
     if (findClosing) return 0;
     if (replay->at == replay->count) {
+        Q before = replay->cursor;
         replay->cursor = replay->next;
         if (replay->changed && !nativeSaveCursor(drive, view, replay)) {
-            if (driven) fprintf(stderr, "search %c could not save journal cursor (%lu)\n", 'A' + drive, GetLastError());
+            DWORD error = GetLastError();
+            replay->cursor = before;
+            if (error == ERROR_BUFFER_OVERFLOW) {
+                InterlockedOr(&nativeMergeMask, 1u << drive);
+                Sleep(40);
+                return 1;
+            }
+            if (driven) fprintf(stderr, "search %c could not save journal cursor (%lu)\n", 'A' + drive, error);
             return -1;
         }
         replay->changed = 0;
@@ -981,14 +999,16 @@ static int nativeRebuild(int drive, FindVolume *volume, PackView *view, NativeRe
     return 1;
 }
 
-static volatile LONG nativeMergeMask;
 static volatile LONG nativeSwapped[26];
 static DWORD WINAPI findNativePacker(void *unused) {
     while (!findClosing) {
         DWORD work = InterlockedExchange(&nativeMergeMask, 0);
         for (int drive = 0; work && drive < 26 && !findClosing; drive++) {
-            if (!(work & (1u << drive)) || nativeListing[drive]) continue;
-            if (nativeCompact(drive, 0)) {
+            if (!(work & (1u << drive))) continue;
+            AcquireSRWLockExclusive(&nativeOutputGate);
+            int merged = !findClosing && nativeCompact(drive, 0);
+            ReleaseSRWLockExclusive(&nativeOutputGate);
+            if (merged) {
                 InterlockedIncrement(nativeSwapped + drive);
                 PostMessageW(app, FIND_CHANGED, 0, 0);
             }
