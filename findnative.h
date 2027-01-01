@@ -374,7 +374,7 @@ static int nativeCompact(int drive, int pause) {
         packClose(&view);
         return 0;
     }
-    if (!changes.count && !changes.journal) {
+    if (!changes.valid) {
         packChangesClose(&changes);
         packClose(&view);
         return 0;
