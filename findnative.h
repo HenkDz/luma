@@ -962,6 +962,8 @@ typedef struct {
     int count, capacity, capped, preferOld;
 } NativeNotices;
 
+enum { NATIVE_NOTICE_RENAME = 4 };
+
 static void nativeClearNotices(NativeNotices *list) {
     while (list->count) free(list->targets[--list->count].path);
     free(list->targets);
@@ -989,9 +991,11 @@ static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
         size_t bytes = (wcslen(path) + 1) * sizeof(WCHAR);
         while (list->count == list->capacity || list->pathBytes + bytes > NOTICE_PATH_BYTES) {
             list->capped = 1;
-            list->pathBytes -= (wcslen(list->targets[0].path) + 1) * sizeof(WCHAR);
-            free(list->targets[0].path);
-            memmove(list->targets, list->targets + 1, (--list->count) * sizeof(*list->targets));
+            int drop = 0;
+            while (drop + 1 < list->count && (list->targets[drop].mode & NATIVE_NOTICE_RENAME)) drop++;
+            list->pathBytes -= (wcslen(list->targets[drop].path) + 1) * sizeof(WCHAR);
+            free(list->targets[drop].path);
+            memmove(list->targets + drop, list->targets + drop + 1, (--list->count - drop) * sizeof(*list->targets));
         }
         list->pathBytes += bytes;
         at = list->count++;
@@ -1054,7 +1058,8 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
         if (!leaf) leaf = path + rootChars;
         WCHAR separator = *leaf;
         *leaf = 0;
-        int added = nativeNotifyPush(list, path, 0);
+        int rename = event->Action == FILE_ACTION_RENAMED_OLD_NAME || event->Action == FILE_ACTION_RENAMED_NEW_NAME;
+        int added = nativeNotifyPush(list, path, rename ? NATIVE_NOTICE_RENAME : 0);
         *leaf = separator;
         int deep = event->Action == FILE_ACTION_ADDED || event->Action == FILE_ACTION_RENAMED_NEW_NAME;
         if (added && (deep || event->Action == FILE_ACTION_MODIFIED) &&
@@ -1062,7 +1067,7 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
             DWORD attrs = GetFileAttributesW(native);
             if (attrs != INVALID_FILE_ATTRIBUTES &&
                 (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY)
-                added = nativeNotifyPush(list, path, deep ? NATIVE_RELIST_DEEP : 0);
+                added = nativeNotifyPush(list, path, (deep ? NATIVE_RELIST_DEEP : 0) | (rename ? NATIVE_NOTICE_RENAME : 0));
 #ifdef NATIVE_NOTIFY_ALIASES
             if (event->Action == FILE_ACTION_MODIFIED && attrs != INVALID_FILE_ATTRIBUTES &&
                 !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
@@ -1085,9 +1090,12 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
     int complete = 1;
     double deadline = now() + 100;
     while (list->count && !findClosing && now() < deadline) {
-        // Keep recent paths responsive while still draining older work.
+        // Publish both sides of a move promptly, alternating with older work.
         int remaining = --list->count;
         int at = list->preferOld ? 0 : remaining;
+        if (!list->preferOld)
+            for (int i = remaining; i >= 0; i--)
+                if (list->targets[i].mode & NATIVE_NOTICE_RENAME) { at = i; break; }
         list->preferOld = !list->preferOld;
         NativeNotice target = list->targets[at];
         memmove(list->targets + at, list->targets + at + 1, (remaining - at) * sizeof(*list->targets));
@@ -1096,7 +1104,7 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
         const WCHAR *folder = target.path;
         DWORD attrs = nativePath(folder, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
         int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
-            nativeUpdateFolder(drive, folder, target.mode, view) : NATIVE_UPDATED;
+            nativeUpdateFolder(drive, folder, target.mode & ~NATIVE_NOTICE_RENAME, view) : NATIVE_UPDATED;
         if (result == NATIVE_UPDATED_UNREADABLE) {
             if (unread) *unread = 1;
         } else if (!result) {
