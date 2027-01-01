@@ -1007,7 +1007,7 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     }
     Q generation = view->header->generation;
     U count = view->header->count;
-    int ok = 1;
+    int ok = 1, changedPaths = 0;
 #ifdef LUMA_TEST
     sqlite3 *s = standalone ? NULL : findOpen(drive, 0);
     Q seq = 0, floor = 0, epoch = 0;
@@ -1037,9 +1037,11 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
                 const PackRow *row = view->rows + position;
                 if (row->flags & PACK_DIR) {
                     char original[1200];
-                    changes.directories |= !(edit->flags & PACK_LOG_FOLDER) ||
-                        edit->parent != packIdForIndex(view, packParent(row)) ||
-                        strcmp(packChangeName(edit), packName(view, position, original));
+                    int folder = !!(edit->flags & PACK_LOG_FOLDER);
+                    int moved = folder && (edit->parent != packIdForIndex(view, packParent(row)) ||
+                        strcmp(packChangeName(edit), packName(view, position, original)));
+                    changes.directories |= !folder || moved;
+                    changedPaths |= moved;
                 }
             }
         }
@@ -1075,7 +1077,7 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     ok = ok && plan && work;
     if (ok)
         packPlan(plan, f, order, reverse, anchor);
-    BYTE *area = ok && !changes.directories ? packArea(view, plan->seed) : NULL;
+    BYTE *area = ok && !changedPaths ? packArea(view, plan->seed) : NULL;
     int countLanes = count < 200000 ? 1 : lanes;
     int started = 0;
     HANDLE threads[lanes];
