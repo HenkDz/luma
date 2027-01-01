@@ -145,6 +145,22 @@ static void updateTick(void) {
 }
 static void updated(int to, int fail) {
     if (up.state == UP_CHECKS) {
+        if (to == UP_CURRENT || to == UP_OFFER || to == UP_FAILED) {
+            up.checked = fileClock();
+            up.result = to == UP_CURRENT ? CHECK_CURRENT : to == UP_OFFER ? CHECK_AVAILABLE :
+                        fail == F_CANCELLED ? CHECK_CANCELLED : CHECK_FAILED;
+            HANDLE m = lockUpdate(0);
+            if (m) {
+                Choice c;
+                readChoice(&c);
+                if (c.check != NOT_ASKED) {
+                    c.checked = up.checked;
+                    c.result = up.result;
+                    writeChoice(&c);
+                }
+                unlockHome(m);
+            }
+        }
         if (to == UP_OFFER) {
             Choice c;
             readChoice(&c);

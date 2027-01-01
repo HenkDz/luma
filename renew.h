@@ -435,10 +435,11 @@ static void chooseKeeping(int on_) {
         notice(L"This choice could not be stored", on_ ? L"The settings file cannot be written, so saving stays as it was."
                : L"This window saves no more scans. But the settings file cannot be written, so Luma may save scans again after a restart, "
                  L"and other Luma windows may still save now. Try again later.");
-    else if (!on_ && files)
+    else if (!on_ && files && !settingsOpen)
         openSavedInfo(); // Turning it off keeps what is there. Say so and offer to delete it.
     else
-        say(on_ ? L"Scans are saved on this PC from now on." : L"Luma will not save scans.");
+        say(on_ ? L"Scans are saved on this PC from now on." :
+            files ? L"Saving is off. Existing scans are still on this PC." : L"Luma will not save scans.");
     resetTrend();
     listPasts();
     wantChange();

@@ -213,7 +213,7 @@ static void run(U cmd, U arg) {
         }
         break;
     case CMD_SETTINGS_DRIVES:
-        settingsDrives = max(0, settingsDrives + (arg ? 6 : -6));
+        settingsDrives = max(0, settingsDrives + (arg ? settingsDrivePage : -settingsDrivePage));
         redraw();
         break;
     case CMD_SETTINGS_BACK:

@@ -132,7 +132,7 @@ static void drawAge(Box b) {
         meter((Box){plate.l + F(12), plate.b - F(5), plate.r - F(12), plate.b - F(2)}, part / 100.f, ink.sun);
 }
 static void drawTop(Box win) {
-    if (!page)
+    if (!page || settingsOpen)
         scene(&bandScene, (Box){0, 0, win.r, at.head}, .60f, 1, .34f);
     emblem(F(28), F(24), F(13));
     text((Box){F(48), F(4), F(130), F(42)}, L"Luma", type.mark, ink.text, TEXT_LEFT);

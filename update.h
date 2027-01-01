@@ -10,11 +10,14 @@
 enum { UP_IDLE, UP_CHECKS, UP_CURRENT, UP_OFFER, UP_GETS, UP_PROVES, UP_HOLDS, UP_STARTS, UP_FAILED, UP_LEAVES };
 enum { F_NONE, F_OFFLINE, F_TIMEOUT, F_UNSAFE, F_LIMIT, F_SERVER, F_NORELEASE, F_ANSWER, F_FILES, F_CANCELLED, F_SPACE, F_FOLDER, F_CUT, F_SUM,
        F_VERIFY, F_START, F_TWO, F_SETTINGS };
+enum { CHECK_NONE, CHECK_CURRENT, CHECK_AVAILABLE, CHECK_FAILED, CHECK_CANCELLED };
 #define PAGE_URL L"https://github.com/HenkDz/luma/releases/latest"
 static struct {
     int state, fail, quiet; // quiet: the daily check, which speaks up only when there is something new.
     int later, asked;       // Put off until the next check. The question was open in this window.
     Version own;
+    Q checked;
+    int result;
     Release offer, next;    // The worker writes `next`. The window copies it.
     HANDLE thread, cancel, go;
     volatile LONG got, phase;
@@ -29,6 +32,8 @@ typedef struct {
     int check; // NOT_ASKED, KEEP_OFF or KEEP_ON.
     Q last;    // The last daily check, successful or not.
     Version skip;
+    Q checked; // The latest manual or daily result shown in Settings.
+    U result;
 } Choice;
 static volatile LONG updatesOff; // Turned off in this window, whatever the file says.
 static void readChoice(Choice *c) {
@@ -61,11 +66,21 @@ static void readChoice(Choice *c) {
             char *stop_;
             c->last = _strtoui64(p + 5, &stop_, 10);
             ok = p[5] >= '0' && p[5] <= '9' && !*stop_;
+        } else if (!strncmp(p, "checked=", 8)) {
+            char *end_;
+            Q value = _strtoui64(p + 8, &end_, 10);
+            if (p[8] >= '0' && p[8] <= '9' && !*end_)
+                c->checked = value;
+        } else if (!strncmp(p, "result=", 7)) {
+            if (p[7] >= '1' && p[7] <= '0' + CHECK_CANCELLED && !p[8])
+                c->result = p[7] - '0';
         } else if (!strncmp(p, "skip=", 5))
             ok = readVersion(p + 5, &c->skip); // Other names may come from a later version.
         p = end + 1;
     }
     c->check = ok && !updatesOff ? check_ : KEEP_OFF;
+    if (!ok || !c->checked)
+        c->result = CHECK_NONE;
 }
 static int writeChoice(const Choice *c) {
     WCHAR path[700], temp[700];
@@ -80,6 +95,8 @@ static int writeChoice(const Choice *c) {
         k += sprintf(s + k, "last=%llu\r\n", c->last);
     if (c->skip.part[0] | c->skip.part[1] | c->skip.part[2])
         k += sprintf(s + k, "skip=%u.%u.%u\r\n", c->skip.part[0], c->skip.part[1], c->skip.part[2]);
+    if (c->checked && c->result)
+        k += sprintf(s + k, "checked=%llu\r\nresult=%u\r\n", c->checked, c->result);
     HANDLE h = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
     int ok = h != INVALID_HANDLE_VALUE && WriteFile(h, s, k, &n, NULL) && n == (DWORD)k && FlushFileBuffers(h);
     if (h != INVALID_HANDLE_VALUE)
