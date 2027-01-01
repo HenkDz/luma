@@ -15,13 +15,7 @@ From 0.9.0 on Luma can update itself, see [Updates](#updates). Version 0.8.0 and
 (Get-FileHash .\Luma.exe -Algorithm SHA256).Hash
 ```
 
-![Cleanup: what may be worth removing, why, and how to get it back](docs/images/cleanup.png)
-
-![Worktrees: which can go, why, and what would be lost](docs/images/worktrees.png)
-
-![What changed since last week, as a list and on the map](docs/images/changes.png)
-
-![Folder tree and map](docs/images/tree.png)
+![Luma 0.13.0 showing the Sample Library folder tree, map, visible version and Settings gear](docs/images/tree.png)
 
 On the first launch choose a drive and press Scan drive, or choose Browse folder for a quicker look. Nothing is scanned until you ask, and nothing is saved until you agree. After that Luma opens your last saved scan at once and refreshes it in the background. A folder given on the command line is scanned at once.
 
@@ -39,6 +33,8 @@ Selection and focus carry over between browsing views. The sun marks the current
 
 **Map.** Folders are frames and files are tiles, sized by the space they use and colored by kind: video, images, audio, documents, archives, code, apps, data and other. Click to select, double-click or scroll to zoom, and use the path above the map to go back. Rest the pointer on a tile for its size, share, date and path. Items too small to draw share one gray "smaller items" tile with their true share of the area.
 
+![Full-window map sizing fictional media, project files, archives and documents by space used](docs/images/map.png)
+
 **Tree.** Click a chevron, double-click or press Enter to open a folder. Right opens or enters, Left closes or goes to the parent, Backspace goes up. Each level is sorted on its own. Share is relative to the parent folder. If you leave the scan alone, Luma opens up to two folders that each hold over 60% of their parent.
 
 **Types.** Hover over a type to find it on the map. Click a type or a kind to filter by it. The chart covers the whole scan.
@@ -47,8 +43,12 @@ Selection and focus carry over between browsing views. The sun marks the current
 
 **History.** The chart has one bar for each saved scan and one for now. The bars are evenly spaced, so look at the dates, not the distance. Choose a bar, or use Left and Right on the keyboard, to compare that scan with today. Select something in the list or on the map to see its own history; Show whole location goes back. When a change is small next to the total, the chart shows the differences instead. A striped bar means that a folder could not be read in one of the scans. "small" means that the item was too small for that summary or not there, "none" that it was empty or not there. When an earlier size is not known, Luma says so and does not count it as zero. A file with several names has its history at the name that carries the space. Luma follows a path, so a renamed or moved folder starts a new history. It never scans in the background: more scans make a better history. In a low window only a strip of bars is left.
 
+![Changes view comparing two Sample Library scans and highlighting a newly added video](docs/images/changes.png)
+
 ## Cleanup
 Cleanup looks through the finished scan for things that programs can make again or that were left behind. It lists them by category, largest first. When you open it, everything that **can be recreated** is already selected, and nothing that needs a closer look. Clean up... shows the full list first and removes nothing before you confirm. Clear takes the selection away, Select safe brings it back, and after your first change Luma leaves the selection to you. Each suggestion shows what it is, why it is listed, its size on disk, when it last changed, and one of two labels: **can be recreated**, with the way to do it such as `npm install`, or **needs a closer look**. When Luma is not sure, it says the second.
+
+![Cleanup suggestions for fictional projects, with reasons, selected recreatable folders and colored map tiles](docs/images/cleanup.png)
 
 | Category | Examples | What Luma looks for |
 | --- | --- | --- |
@@ -71,6 +71,8 @@ The check compares sizes and dates to the minute, not file contents. A change th
 
 ## Worktrees
 Programs such as Orca, Codex, Claude and Cursor make a linked Git worktree for each task and often leave it behind. This view finds the worktrees of every repository on the scanned location, whichever tool made them, and shows which of them can go. It asks Git itself, so it also finds worktrees on another drive and entries whose folder is gone. It needs Git for Windows. Nothing is written to a repository while Luma looks.
+
+![Worktrees view showing safe, modified and locked checkouts in the fictional Northstar Studio project](docs/images/worktrees.png)
 
 | Group | Means |
 | --- | --- |
@@ -102,6 +104,10 @@ Limits: Luma cannot see which files a program of another Windows account, or one
 Type in the search box to open a flat list across local fixed drives. The drive menu limits the list to one drive. Each result shows a file type icon, its name, folder, logical size and date changed. Click any column to sort and click again to reverse. Best match puts exact names first, then names that start with the search. Spaces, dashes, underscores and dots are ignored for that order. A long name keeps the match in view. Rest the pointer on it to read the full name. Clear the search to return to browsing. Use **Show in tree** from a result's menu to locate it in the tree.
 
 The **Everything** picker filters by file type and works with an empty search box. The choice lasts until you close Luma. Use the clear button next to the picker to reset it. Size and Date filters write editable terms into the box.
+
+![Search results for fictional invoices showing PDF, archive, spreadsheet and document icons beside the open file type picker](docs/images/search.png)
+
+![Short animation of Luma updating its results as the word invoice is typed](docs/images/search-typing.gif)
 
 - `invoice ext:pdf >1mb -draft`
 - `"annual report" type:file`
@@ -159,7 +165,7 @@ The Size on disk button changes the measure for sorting, size filters, shares an
 ## Updates
 Select the version beside **Luma** to open Updates in Settings. **Check for updates** shows the result there. The start screen and Ctrl+K also offer the check. Luma can check by itself at most once a day after a start. It asks before the first time, once, and separately from the question about saved scans. Until you say yes, it does not check by itself.
 
-![A new version: its size, its notes, and three choices](docs/images/update.png)
+![Example update offer showing download size, sample release notes and Update now, Later and Skip choices](docs/images/update.png)
 
 When there is a newer version, a button at the top says so. It opens the size and the release notes with three choices: Update now, Later, and Skip this version. Nothing is downloaded or installed without your click. Update now downloads the file, checks it, starts the new version in the same place and view, and then closes the old window. If a scan, a save, a deletion or a cleanup is running, or another Luma window is open, it says what it waits for. Settings and saved scans stay.
 
@@ -204,6 +210,8 @@ When several items are selected, the footer shows how many and their real total,
 ## Display and accessibility
 
 The gear at the top of the window opens Settings from any view. Settings brings together Updates, Saved scans, the size measure, Search list drive status and storage, and Worktrees rules.
+
+![Settings showing installed Luma 0.13.0, the latest example update check, the daily switch and release links](docs/images/settings.png)
 The window follows the scaling of each monitor and works from 820 x 535 logical pixels. Animations are short, never block input, and are off when Windows animations are off. Windows high contrast colors are used when that mode is on. Every control has a name, role and state for screen readers through one accessibility tree, and visible focus on the keyboard.
 
 Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `Luma.exe C:\Some\folder` scans that folder at once; both can be combined. When a Luma window is already open, starting Luma again brings it to the front, and with `--list` it changes to the list. For checks without changing Windows settings, `--scale 200` sets a scale in percent, `--contrast` uses the high contrast drawing with the current system colors, and `--still` turns motion off.
