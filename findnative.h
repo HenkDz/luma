@@ -1362,7 +1362,10 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
             if (copy) memcpy(copy, volume.buffer, bytes);
             ok = findArm(&volume);
+            double started = now();
             lost = !copy || (ok && !nativeNotifyFolders(drive, copy, bytes, &view, &changed, &replay.unread));
+            if (driven && now() - started > 250)
+                fprintf(stderr, "search %c notification batch took %.0f ms\n", 'A' + drive, now() - started);
             if (build && !listing.journal) {
                 if (!copy || pendingBytes + bytes + sizeof(NativePacket) > FIND_WATCH_BYTES) pendingLost = 1;
                 if (!pendingLost) {
@@ -1404,7 +1407,10 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             }
         }
         if (ok && !build && !retryListing && !scoped && replay.journal && (recovering || now() >= nextJournal)) {
+            double started = now();
             int more = nativeReplaySlice(drive, &volume, &view, &replay);
+            if (driven && now() - started > 250)
+                fprintf(stderr, "search %c journal slice took %.0f ms\n", 'A' + drive, now() - started);
             if (more < 0) {
                 InterlockedExchange(findRepair + drive, 1);
                 build = nativeStartListing(drive, &volume, &listing, 1);
