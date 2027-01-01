@@ -241,8 +241,8 @@ static void drawSearchSettings(Box b) {
     const WCHAR *labels[] = {L"Search cache on disk", L"Luma private memory"}, *values[] = {disk, memory};
     for (int i = 0; i < len(labels); i++) {
         Box row = {b.l, y, b.r, y + F(48)};
-        text((Box){left, row.t, split, row.b}, labels[i], type.strong, ink.text, TEXT_LEFT);
-        text((Box){split, row.t, right, row.b}, values[i], type.body, ink.soft, TEXT_RIGHT);
+        text((Box){left, row.t, items, row.b}, labels[i], type.strong, ink.text, TEXT_LEFT);
+        text((Box){items, row.t, right, row.b}, values[i], type.body, ink.soft, TEXT_RIGHT);
         swprintf(info, len(info), L"%ls, %ls", labels[i], values[i]);
         zone(KEY(K_FACT, 21 + i), row, keep(info), AS_TEXT);
         y = row.b;
