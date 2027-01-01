@@ -86,7 +86,67 @@ static unsigned findCheck(const WCHAR *folder) {
     sqlite3_close(s);
     if (!ok || !findCheckQuery(0, L"before", 0, 0, NULL) || !findCheckQuery(0, L"after", 0, 1, L"after.txt"))
         return 86;
+    // The indexed folder must be updated even if the rest of its volume is still building.
+    int drive = towupper(fixture[0]) - L'A';
+    if (drive < 0 || drive >= 26)
+        return 87;
+    s = findOpen(drive, 1);
+    b = (FindBuild){0};
+    ok = s && findBeginBuild(&b, s) && findSQL(s, "BEGIN; DELETE FROM volume; INSERT INTO volume VALUES(1);");
+    if (ok && drive != 0)
+        ok = findSaveItem(&b, 0, fixture, fixture, 1, 0, 0) && findWalk(&b, 0);
+    ok = ok && findSQL(s, "COMMIT;");
+    findEndBuild(&b);
+    sqlite3_close(s);
+    swprintf(path, len(path), L"%ls\\live-create.txt", photos);
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (!ok || file == INVALID_HANDLE_VALUE)
+        return 87;
+    CloseHandle(file);
+    DWORD packet[340] = {0};
+    FILE_NOTIFY_INFORMATION *event = (void *)packet;
+    event->Action = FILE_ACTION_ADDED;
+    event->FileNameLength = (DWORD)(wcslen(path + 3) * sizeof(WCHAR));
+    memcpy(event->FileName, path + 3, event->FileNameLength);
+    FindVolume building = {.volume = 1, .cold = 1};
+    if (findApply(drive, &building, (BYTE *)packet,
+                  offsetof(FILE_NOTIFY_INFORMATION, FileName) + event->FileNameLength) != 1 ||
+        !findCheckQuery(drive, L"live-create.txt", 0, 1, L"live-create.txt"))
+        return 88;
     puts("OK file search query and refresh");
+    return 0;
+}
+static unsigned findWatchCheck(const WCHAR *folder) {
+    WCHAR base[520], a[560], b[560], status[560], stopPath[560];
+    DWORD length = GetFullPathNameW(folder, len(base), base, NULL);
+    if (!length || length >= len(base))
+        return 91;
+    swprintf(a, len(a), L"%ls\\first", base);
+    swprintf(b, len(b), L"%ls\\second", base);
+    swprintf(findHome, len(findHome), L"%ls\\index", base);
+    swprintf(status, len(status), L"%ls\\status", base);
+    swprintf(stopPath, len(stopPath), L"%ls\\stop", base);
+    if (!makeFolder(findHome) || !makeFolder(a) || !makeFolder(b))
+        return 92;
+    findMask = 3;
+    findState[0] = findState[1] = FIND_QUEUED;
+    findTestRoots[0] = a;
+    findTestRoots[1] = b;
+    HANDLE writer = CreateThread(NULL, 0, findMaintain, NULL, 0, NULL);
+    if (!writer)
+        return 93;
+    double limit = now() + 180000;
+    while (GetFileAttributesW(stopPath) == INVALID_FILE_ATTRIBUTES && now() < limit) {
+        FILE *f = _wfopen(status, L"wb");
+        if (f) {
+            fprintf(f, "%ld %ld %ld %ld\n", findState[0], findState[1], findRepair[0], findRepair[1]);
+            fclose(f);
+        }
+        Sleep(20);
+    }
+    InterlockedExchange(&findClosing, 1);
+    WaitForSingleObject(writer, INFINITE);
+    CloseHandle(writer);
     return 0;
 }
 #endif

@@ -3,8 +3,23 @@
 #define FIND_CHANGED (WM_APP + 53)
 #define FIND_PAGE 512
 enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTIAL, FIND_ERROR };
-static volatile LONG findState[26], findUnread[26], findUncertain[26], findSerial, findClosing, findRecheck;
+static volatile LONG findState[26], findUnread[26], findUncertain[26], findRepair[26], findSerial, findClosing, findRecheck;
 static WCHAR findHome[600];
+#ifdef LUMA_TEST
+static const WCHAR *findTestRoots[26];
+static const WCHAR *findTestTrace;
+#endif
+static const WCHAR *findRoot(int drive, WCHAR root[4]) {
+#ifdef LUMA_TEST
+    if (findTestRoots[drive])
+        return findTestRoots[drive];
+#endif
+    root[0] = L'A' + drive;
+    root[1] = L':';
+    root[2] = L'\\';
+    root[3] = 0;
+    return root;
+}
 static HANDLE findWake, findWriter, findReader;
 static int findDrive = -1, findOrder, findReverse;
 static DWORD findMask;
@@ -103,7 +118,7 @@ static int findGoodName(const WCHAR *name, int n) {
 
 typedef struct {
     sqlite3 *db;
-    sqlite3_stmt *put, *since, *list, *pending, *expired, *erase, *stamp;
+    sqlite3_stmt *put, *since, *list, *pending, *live, *expired, *erase, *stamp;
     int partial;
 } FindBuild;
 static void findEndBuild(FindBuild *b) {
@@ -111,6 +126,7 @@ static void findEndBuild(FindBuild *b) {
     sqlite3_finalize(b->since);
     sqlite3_finalize(b->list);
     sqlite3_finalize(b->pending);
+    sqlite3_finalize(b->live);
     sqlite3_finalize(b->expired);
     sqlite3_finalize(b->erase);
     sqlite3_finalize(b->stamp);
@@ -125,6 +141,7 @@ static int findBeginBuild(FindBuild *b, sqlite3 *s) {
         " path TEXT, stamp INTEGER NOT NULL,seen INTEGER NOT NULL, UNIQUE(parent,name));"
         "CREATE UNIQUE INDEX IF NOT EXISTS folders ON entry(path) WHERE path IS NOT NULL;"
         "CREATE INDEX IF NOT EXISTS pending ON entry(id) WHERE path IS NOT NULL AND stamp=-1;"
+        "CREATE TABLE IF NOT EXISTS search_live(id INTEGER PRIMARY KEY);"
         "CREATE TEMP TABLE IF NOT EXISTS sized(id INTEGER PRIMARY KEY);"
         "CREATE TRIGGER IF NOT EXISTS folder_replaced AFTER UPDATE OF dir ON entry WHEN old.dir=1 AND new.dir=0 BEGIN"
         " DELETE FROM entry WHERE id IN (WITH RECURSIVE gone(id) AS (SELECT id FROM entry WHERE parent=old.id"
@@ -153,8 +170,10 @@ static int findBeginBuild(FindBuild *b, sqlite3 *s) {
         " DELETE FROM entry WHERE id IN gone;");
     b->list = findPrepare(s, "SELECT id,path,stamp FROM entry WHERE id>? AND path IS NOT NULL ORDER BY id LIMIT 1");
     b->pending = findPrepare(s, "SELECT id,path,stamp FROM entry WHERE id>? AND path IS NOT NULL AND stamp=-1 ORDER BY id LIMIT 1");
+    b->live = findPrepare(s, "SELECT e.id,e.path,e.stamp FROM search_live l CROSS JOIN entry e"
+                            " WHERE l.id>? AND e.id=l.id AND e.stamp=-1 ORDER BY l.id LIMIT 1;");
     b->stamp = findPrepare(s, "UPDATE entry SET stamp=? WHERE id=?");
-    return b->put && b->since && b->expired && b->erase && b->list && b->pending && b->stamp;
+    return b->put && b->since && b->expired && b->erase && b->list && b->pending && b->live && b->stamp;
 }
 static int findSaveItem(FindBuild *b, sqlite3_int64 parent, const WCHAR *name, const WCHAR *path,
                         int dir, Q size, Q changed) {
@@ -264,9 +283,8 @@ static int findTotals(FindBuild *b) {
     sqlite3_finalize(size);
     return ok && step == SQLITE_DONE;
 }
-static int findWalkSome(FindBuild *b, int offline, double until) {
-    sqlite3_int64 id = 0;
-    sqlite3_stmt *list = offline ? b->list : b->pending;
+static int findWalkSome(FindBuild *b, sqlite3_stmt *list, sqlite3_int64 *cursor, double until) {
+    sqlite3_int64 id = *cursor;
     while (!findClosing) {
         sqlite3_bind_int64(list, 1, id);
         int step = sqlite3_step(list);
@@ -299,21 +317,32 @@ static int findWalkSome(FindBuild *b, int offline, double until) {
         } else if (before != (sqlite3_int64)findTicks(data.ftLastWriteTime) &&
                    !findFolder(b, id, folder, findTicks(data.ftLastWriteTime)))
             return 0;
-        if (until && now() >= until)
+        if (until && now() >= until) {
+            *cursor = id;
             return findTotals(b) ? 2 : 0;
+        }
     }
     return 0;
 }
-static int findWalk(FindBuild *b, int offline) { return findWalkSome(b, offline, 0); }
+#ifdef LUMA_TEST
+static int findWalk(FindBuild *b, int offline) {
+    sqlite3_int64 cursor = 0;
+    return findWalkSome(b, offline ? b->list : b->pending, &cursor, 0);
+}
+#endif
 
 typedef struct {
     HANDLE handle, journal;
     OVERLAPPED watch;
     BYTE *buffer;
     DWORD volume;
-    int ready, cold, lost;
+    int ready, cold, lost, sync, stage, swept, canCheckpoint;
+    sqlite3_int64 cursor;
+    USN_JOURNAL_DATA_V0 checkpoint;
+    double retryAt;
 } FindVolume;
-#define FIND_WATCH_BYTES (512 * 1024)
+enum { FIND_SYNC_BEGIN, FIND_SYNC_PENDING, FIND_SYNC_SWEEP };
+#define FIND_WATCH_BYTES (4 * 1024 * 1024)
 static int findArm(FindVolume *v) {
     ResetEvent(v->watch.hEvent);
     return ReadDirectoryChangesW(v->handle, v->buffer, FIND_WATCH_BYTES, TRUE,
@@ -322,11 +351,12 @@ static int findArm(FindVolume *v) {
                                  NULL, &v->watch, NULL);
 }
 static int findInitVolume(FindVolume *v, int drive) {
-    WCHAR root[] = {'A' + drive, ':', '\\', 0};
-    WCHAR fs[24];
-    if (!GetVolumeInformationW(root, NULL, 0, &v->volume, NULL, NULL, fs, len(fs)))
+    WCHAR fs[24], fallback[4], mount[CAP];
+    const WCHAR *root = findRoot(drive, fallback);
+    if (!GetVolumePathNameW(root, mount, len(mount)) ||
+        !GetVolumeInformationW(mount, NULL, 0, &v->volume, NULL, NULL, fs, len(fs)))
         return 0;
-    if (!wcscmp(fs, L"NTFS")) {
+    if (root == fallback && !wcscmp(fs, L"NTFS")) {
         WCHAR volume[] = {'\\', '\\', '.', '\\', 'A' + drive, ':', 0};
         v->journal = CreateFileW(volume, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  NULL, OPEN_EXISTING, 0, NULL);
@@ -415,34 +445,53 @@ static int findSync(int drive, FindVolume *v) {
     sqlite3_progress_handler(s, 4096, findAbort, NULL);
     FindBuild b = {0};
     int ok = findBeginBuild(&b, s) && findSQL(s, "BEGIN IMMEDIATE;");
-    WCHAR root[] = {'A' + drive, ':', '\\', 0};
-    USN_JOURNAL_DATA_V0 journal;
-    int hasJournal = findJournalHead(v, &journal);
+    WCHAR fallback[4];
+    const WCHAR *root = findRoot(drive, fallback);
     if (ok && !findVolumeCurrent(s, v->volume)) {
-        ok = findSQL(s, "DELETE FROM entry; DELETE FROM volume; DELETE FROM coverage; DROP TABLE IF EXISTS journal;") &&
+        ok = findSQL(s, "DELETE FROM entry; DELETE FROM volume; DELETE FROM coverage; DELETE FROM search_live;"
+                        " DROP TABLE IF EXISTS journal;") &&
              findSaveItem(&b, 0, root, root, 1, 0, 0);
         sqlite3_stmt *q = findPrepare(s, "INSERT INTO volume VALUES(?)");
         sqlite3_bind_int64(q, 1, v->volume);
         ok = ok && findWrite(q);
         sqlite3_finalize(q);
     }
-    int cold = !findCoverage(s, &b.partial);
-    int replayed = 0;
-    if (ok && hasJournal && !cold) {
-        sqlite3_stmt *q = findPrepare(s, "SELECT id,next FROM journal;");
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            Q id = sqlite3_column_int64(q, 0);
-            USN next = sqlite3_column_int64(q, 1);
-            if (id == journal.UsnJournalID && next >= max(journal.FirstUsn, journal.LowestValidUsn) && next <= journal.NextUsn)
-                replayed = findJournalRead(&b, v, id, next, journal.NextUsn);
+    int complete = findCoverage(s, &b.partial);
+    if (ok && v->stage == FIND_SYNC_BEGIN) {
+        v->canCheckpoint = findJournalHead(v, &v->checkpoint);
+        int replayed = 0;
+        if (v->canCheckpoint && complete) {
+            USN_JOURNAL_DATA_V0 j = v->checkpoint;
+            sqlite3_stmt *q = findPrepare(s, "SELECT id,next FROM journal;");
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                Q id = sqlite3_column_int64(q, 0);
+                USN next = sqlite3_column_int64(q, 1);
+                if (id == j.UsnJournalID && next >= max(j.FirstUsn, j.LowestValidUsn) && next <= j.NextUsn)
+                    replayed = findJournalRead(&b, v, id, next, j.NextUsn);
+            }
+            sqlite3_finalize(q);
         }
-        sqlite3_finalize(q);
+        v->swept = complete && !replayed;
+        v->stage = v->swept ? FIND_SYNC_SWEEP : FIND_SYNC_PENDING;
+        v->cursor = 0;
     }
-    double deadline = cold ? now() + 420 : 0;
-    int done = ok ? findWalkSome(&b, !cold && !replayed, deadline) : 0;
-    if (done == 1) {
+    sqlite3_int64 pending = 0;
+    int sweep = v->stage == FIND_SYNC_SWEEP;
+    double deadline = now() + 145;
+    int done = ok ? findWalkSome(&b, b.live, &pending, deadline) : 0;
+    if (done && !findSQL(s, "DELETE FROM search_live WHERE NOT EXISTS"
+                           " (SELECT 1 FROM entry WHERE id=search_live.id AND stamp=-1);"))
+        done = 0;
+    pending = 0;
+    if (done == 1)
+        done = findWalkSome(&b, sweep ? b.list : b.pending, sweep ? &v->cursor : &pending, deadline);
+    if (done == 1 && sweep) {
+        v->stage = FIND_SYNC_PENDING;
+        done = 2;
+    }
+    if (done == 1 && (v->cold || findState[drive] == FIND_SAVED)) {
         // Folder timestamps can miss changes made while notifications were unavailable.
-        InterlockedExchange(findUncertain + drive, !cold && !replayed);
+        InterlockedExchange(findUncertain + drive, v->swept);
         sqlite3_stmt *unread = findPrepare(s, "SELECT count(*) FROM entry WHERE path IS NOT NULL AND stamp=-2;");
         if (sqlite3_step(unread) == SQLITE_ROW)
             InterlockedExchange(findUnread + drive, sqlite3_column_int(unread, 0));
@@ -450,67 +499,119 @@ static int findSync(int drive, FindVolume *v) {
     }
     ok = done && findSQL(s, "DELETE FROM coverage;");
     sqlite3_stmt *coverage = findPrepare(s, "INSERT INTO coverage VALUES(?,?);");
-    sqlite3_bind_int(coverage, 1, done == 1);
+    sqlite3_bind_int(coverage, 1, complete || done == 1);
     sqlite3_bind_int(coverage, 2, b.partial);
     ok = ok && findWrite(coverage);
     sqlite3_finalize(coverage);
-    if (ok && hasJournal && done == 1) {
+    if (ok && v->canCheckpoint && done == 1) {
         ok = findSQL(s, "CREATE TABLE IF NOT EXISTS journal(id INTEGER,next INTEGER); DELETE FROM journal;");
         sqlite3_stmt *q = findPrepare(s, "INSERT INTO journal VALUES(?,?);");
-        sqlite3_bind_int64(q, 1, journal.UsnJournalID);
-        sqlite3_bind_int64(q, 2, journal.NextUsn);
+        sqlite3_bind_int64(q, 1, v->checkpoint.UsnJournalID);
+        sqlite3_bind_int64(q, 2, v->checkpoint.NextUsn);
         ok = ok && findWrite(q);
         sqlite3_finalize(q);
     }
     ok = ok && findSQL(s, "COMMIT;");
     findEndBuild(&b);
     sqlite3_close(s);
-    return !ok ? FIND_ERROR : done == 2 ? FIND_BUILDING : b.partial ? FIND_PARTIAL : FIND_READY;
+    v->sync = done == 2;
+    if (done == 1) {
+        v->stage = FIND_SYNC_BEGIN;
+        v->canCheckpoint = 0;
+    }
+    return !ok ? FIND_ERROR : done == 2 ? (v->cold ? FIND_BUILDING : findState[drive]) : b.partial ? FIND_PARTIAL : FIND_READY;
 }
 static int findApply(int drive, FindVolume *v, const BYTE *data, DWORD size) {
-    sqlite3 *s = findOpen(drive, 1);
-    if (!s)
-        return 0;
-    sqlite3_progress_handler(s, 4096, findAbort, NULL);
+    sqlite3 *s = NULL;
+    sqlite3_stmt *touch = NULL;
     FindBuild b = {0};
-    int ok = findBeginBuild(&b, s) && findVolumeCurrent(s, v->volume) && findSQL(s, "BEGIN IMMEDIATE;");
-    sqlite3_stmt *touch = findPrepare(s, "UPDATE entry SET stamp=-1 WHERE path=? AND stamp<>-1;");
+    int ok = 1;
     int touched = 0;
+#ifdef LUMA_TEST
+    int traced = 0;
+#endif
     WCHAR path[CAP], previous[CAP] = L"";
+    WCHAR fallback[4];
+    const WCHAR *root = findRoot(drive, fallback);
+    const size_t rootLen = wcslen(root), prefix = rootLen + (root[rootLen - 1] != L'\\');
+    wcscpy(path, root);
+    path[prefix - 1] = L'\\';
     for (DWORD at = 0; ok && at + offsetof(FILE_NOTIFY_INFORMATION, FileName) <= size;) {
         const FILE_NOTIFY_INFORMATION *e = (const void *)(data + at);
         int n = e->FileNameLength / sizeof(WCHAR);
-        if (n < 1 || n >= CAP - 4 || at + offsetof(FILE_NOTIFY_INFORMATION, FileName) + e->FileNameLength > size) {
+        if (n < 1 || prefix + n >= CAP || at + offsetof(FILE_NOTIFY_INFORMATION, FileName) + e->FileNameLength > size) {
             ok = 0;
             break;
         }
-        path[0] = 'A' + drive;
-        path[1] = ':';
-        path[2] = '\\';
-        wmemcpy(path + 3, e->FileName, n);
-        path[3 + n] = 0;
-        WCHAR *leaf = wcsrchr(path + 3, '\\');
-        if (leaf)
-            *leaf = 0;
-        else
-            path[3] = 0;
+        path[prefix - 1] = L'\\';
+        wmemcpy(path + prefix, e->FileName, n);
+        path[prefix + n] = 0;
+#ifdef LUMA_TEST
+        if (findTestTrace && wcsstr(path, findTestTrace)) {
+            fprintf(stderr, "file-watch %.0f %c notification action=%lu\n", now(), 'A' + drive, e->Action);
+            traced++;
+        }
+#endif
         int homeLen = (int)wcslen(findHome), pathLen = (int)wcslen(path);
         if (!(pathLen >= homeLen && !_wcsnicmp(path, findHome, homeLen) &&
-              (!path[homeLen] || path[homeLen] == '\\')) && wcscmp(path, previous)) {
-            findBind(touch, 1, path);
-            ok = findWrite(touch);
-            touched |= sqlite3_changes(s) != 0;
-            wcscpy(previous, path);
+              (!path[homeLen] || path[homeLen] == '\\'))) {
+            WCHAR *leaf = wcsrchr(path + prefix, '\\');
+            if (leaf)
+                *leaf = 0;
+            else
+                path[rootLen] = 0;
+            if (wcscmp(path, previous)) {
+                // A packet containing only cache writes must not open a writer and generate more notifications.
+                if (!s) {
+                    s = findOpen(drive, 1);
+                    if (s)
+                        sqlite3_progress_handler(s, 4096, findAbort, NULL);
+                    ok = s && findBeginBuild(&b, s) && findVolumeCurrent(s, v->volume) &&
+                         findSQL(s, "BEGIN IMMEDIATE; CREATE TEMP TABLE changed_folders(id INTEGER PRIMARY KEY);");
+                    if (ok)
+                        touch = findPrepare(s, "INSERT OR IGNORE INTO changed_folders SELECT id FROM entry WHERE path=?;");
+                    if (!touch) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                findBind(touch, 1, path);
+                ok = findWrite(touch);
+                touched |= sqlite3_changes(s) != 0;
+                wcscpy(previous, path);
+            }
         }
         if (!e->NextEntryOffset || e->NextEntryOffset > size - at)
             break;
         at += e->NextEntryOffset;
     }
+    if (!s)
+        return ok ? 2 : 0;
     sqlite3_finalize(touch);
-    ok = ok && (!touched || v->cold || findWalk(&b, 0)) && findSQL(s, "COMMIT;");
+    if (ok && touched) {
+        sqlite3_int64 cursor = 0;
+        ok = findSQL(s, "UPDATE entry SET stamp=-1 WHERE id IN changed_folders;");
+        sqlite3_stmt *changed = findPrepare(s, "SELECT e.id,e.path,e.stamp FROM changed_folders d CROSS JOIN entry e"
+                                             " WHERE d.id>? AND e.id=d.id ORDER BY d.id LIMIT 1;");
+        ok = ok && changed && findWalkSome(&b, changed, &cursor, now() + 145);
+        sqlite3_finalize(changed);
+        ok = ok && findSQL(s, "INSERT OR IGNORE INTO search_live SELECT e.id FROM changed_folders d"
+                              " CROSS JOIN entry e WHERE e.id=d.id AND e.stamp=-1;");
+        // Finish any newly discovered subfolders, or the remainder of a large packet.
+        if (!v->sync)
+            v->stage = FIND_SYNC_PENDING;
+        v->sync = 1;
+    }
+    if (ok && b.partial)
+        ok = findSQL(s, "UPDATE coverage SET partial=1;");
+    ok = ok && findSQL(s, "COMMIT;");
     findEndBuild(&b);
     sqlite3_close(s);
-    if (ok && b.partial)
+#ifdef LUMA_TEST
+    if (traced)
+        fprintf(stderr, "file-watch %.0f %c applied ok=%d touched=%d\n", now(), 'A' + drive, ok, touched);
+#endif
+    if (ok && b.partial && !v->cold && findState[drive] != FIND_SAVED)
         InterlockedExchange(findState + drive, FIND_PARTIAL);
     return ok ? touched ? 1 : 2 : 0;
 }
@@ -525,97 +626,125 @@ static int findResetDrive(int drive, FindVolume *v) {
     sqlite3_close(s);
     return ok;
 }
+static void findCloseVolume(FindVolume *v) {
+    if (v->handle && v->handle != INVALID_HANDLE_VALUE) {
+        DWORD bytes;
+        CancelIoEx(v->handle, &v->watch);
+        if (v->watch.hEvent)
+            GetOverlappedResult(v->handle, &v->watch, &bytes, TRUE);
+        CloseHandle(v->handle);
+    }
+    if (v->watch.hEvent)
+        CloseHandle(v->watch.hEvent);
+    if (v->journal && v->journal != INVALID_HANDLE_VALUE)
+        CloseHandle(v->journal);
+    free(v->buffer);
+    *v = (FindVolume){0};
+}
+static void findWatchFailed(int drive, FindVolume *v) {
+    findCloseVolume(v);
+    v->retryAt = now() + 2000;
+    InterlockedExchange(findRepair + drive, 1);
+    findStatus(drive, FIND_ERROR);
+}
+static void findWatchDrive(int drive, FindVolume *v) {
+    if (!findInitVolume(v, drive)) {
+        findWatchFailed(drive, v);
+        return;
+    }
+    v->ready = v->sync = 1;
+    sqlite3 *s = findOpen(drive, 0);
+    int partial = 0;
+    v->cold = !s || !findVolumeCurrent(s, v->volume) || !findCoverage(s, &partial);
+    sqlite3_close(s);
+    findStatus(drive, v->cold ? FIND_BUILDING : FIND_SAVED);
+}
 static DWORD WINAPI findMaintain(void *unused) {
     FindVolume volumes[26] = {0};
     BYTE *batch = malloc(FIND_WATCH_BYTES);
     for (int i = 0; i < 26 && !findClosing; i++) {
         if (!(findMask & (1u << i)))
             continue;
-        FindVolume *v = volumes + i;
-        if (!findInitVolume(v, i)) {
-            findStatus(i, FIND_ERROR);
-            continue;
-        }
-        v->ready = 1;
-        sqlite3 *s = findOpen(i, 0);
-        if (s && findVolumeCurrent(s, v->volume)) {
-            int partial = 0;
-            v->cold = !findCoverage(s, &partial);
-            findStatus(i, v->cold ? FIND_BUILDING : FIND_SAVED);
-        } else
-            v->cold = 1;
-        sqlite3_close(s);
+        findWatchDrive(i, volumes + i);
     }
-    for (int i = 0; i < 26 && !findClosing; i++)
-        if (volumes[i].ready) {
-            int state = findSync(i, volumes + i);
-            volumes[i].ready = state != FIND_ERROR;
-            volumes[i].cold = state == FIND_BUILDING;
-            findStatus(i, state);
-        }
+    int nextDrive = 0;
     while (batch && !findClosing) {
         DWORD recheck = InterlockedExchange(&findRecheck, 0);
         for (int i = 0; i < 26 && !findClosing; i++) {
             FindVolume *v = volumes + i;
+            if (!v->ready && v->retryAt && now() >= v->retryAt)
+                findWatchDrive(i, v);
             if (v->ready && (recheck & (1u << i))) {
                 int reset_ = findResetDrive(i, v);
-                v->ready = v->cold = reset_;
-                findStatus(i, reset_ ? FIND_BUILDING : FIND_ERROR);
+                if (reset_) {
+                    v->cold = v->sync = 1;
+                    v->stage = FIND_SYNC_BEGIN;
+                    findStatus(i, FIND_BUILDING);
+                } else
+                    findWatchFailed(i, v);
             }
             DWORD size = 0;
             if (!v->ready || WaitForSingleObject(v->watch.hEvent, 0) != WAIT_OBJECT_0)
                 continue;
-            if (GetOverlappedResult(v->handle, &v->watch, &size, FALSE) && size)
+            BOOL completed = GetOverlappedResult(v->handle, &v->watch, &size, FALSE);
+#ifdef LUMA_TEST
+            DWORD notifyError = completed ? 0 : GetLastError();
+#endif
+            if (completed && size && size <= FIND_WATCH_BYTES)
                 memcpy(batch, v->buffer, size);
             else
                 size = 0;
             if (!findArm(v)) {
-                v->ready = 0;
-                findStatus(i, FIND_ERROR);
+                findWatchFailed(i, v);
             } else {
                 int update = size ? findApply(i, v, batch, size) : 0;
-                if (!update && v->cold)
-                    v->lost = 1;
-                else if (!update) {
-                    findStatus(i, FIND_SAVED);
-                    int state = findSync(i, v);
-                    v->ready = state != FIND_ERROR;
-                    findStatus(i, state == FIND_READY ? FIND_PARTIAL : state);
+                if (!update) {
+#ifdef LUMA_TEST
+                    if (findTestTrace)
+                        fprintf(stderr, "file-watch %.0f %c loss bytes=%lu error=%lu phase=%d\n",
+                                now(), 'A' + i, size, notifyError, v->stage);
+#endif
+                    InterlockedExchange(findRepair + i, 1);
+                    if (v->sync && v->stage != FIND_SYNC_BEGIN)
+                        v->lost = 1;
+                    else
+                        v->sync = 1;
+                    if (!v->cold)
+                        findStatus(i, FIND_SAVED);
                 } else if (update == 1)
                     PostMessageW(app, FIND_CHANGED, 0, 0);
             }
         }
-        for (int i = 0; i < 26 && !findClosing; i++) {
+        int worked = 0;
+        for (int n = 0; n < 26 && !findClosing; n++) {
+            int i = (nextDrive + n) % 26;
             FindVolume *v = volumes + i;
-            if (!v->ready || !v->cold)
+            if (!v->ready || !v->sync)
                 continue;
+            // Wait on no other drive's full reconciliation before collecting notifications.
             int state = findSync(i, v);
-            v->ready = state != FIND_ERROR;
+            if (state == FIND_ERROR) {
+                findWatchFailed(i, v);
+                continue;
+            }
             v->cold = state == FIND_BUILDING;
-            if (v->lost && v->ready && !v->cold) {
-                findStatus(i, FIND_SAVED);
-                state = findSync(i, v);
-                if (state == FIND_READY)
-                    state = FIND_PARTIAL;
+            if (!v->sync) {
+                if (v->lost) {
+                    v->lost = 0;
+                    v->sync = 1;
+                    state = FIND_SAVED;
+                } else
+                    InterlockedExchange(findRepair + i, 0);
             }
             findStatus(i, state);
+            worked = 1;
+            nextDrive = (i + 1) % 26;
+            break;
         }
-        Sleep(200);
+        Sleep(worked ? 1 : 100);
     }
-    for (int i = 0; i < 26; i++) {
-        FindVolume *v = volumes + i;
-        if (v->handle && v->handle != INVALID_HANDLE_VALUE) {
-            DWORD bytes;
-            CancelIoEx(v->handle, &v->watch);
-            GetOverlappedResult(v->handle, &v->watch, &bytes, TRUE);
-            CloseHandle(v->handle);
-        }
-        if (v->watch.hEvent)
-            CloseHandle(v->watch.hEvent);
-        if (v->journal && v->journal != INVALID_HANDLE_VALUE)
-            CloseHandle(v->journal);
-        free(v->buffer);
-    }
+    for (int i = 0; i < 26; i++)
+        findCloseVolume(volumes + i);
     free(batch);
     return 0;
 }

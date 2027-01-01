@@ -154,8 +154,9 @@ static void findScopeMenu(Box anchor) {
             if (type_ != DRIVE_FIXED && type_ != DRIVE_REMOVABLE)
                 continue;
             swprintf(label, len(label), L"%c:  %ls", 'A' + i,
-                     type_ == DRIVE_REMOVABLE ? L"Removable, excluded" : findStateText(findState[i]));
-            if (findState[i] == FIND_PARTIAL && findUnread[i] > 0)
+                     type_ == DRIVE_REMOVABLE ? L"Removable, excluded" :
+                     findRepair[i] && findState[i] != FIND_ERROR ? L"Recovering missed changes" : findStateText(findState[i]));
+            if (!findRepair[i] && findState[i] == FIND_PARTIAL && findUnread[i] > 0)
                 swprintf(label, len(label), L"%c:  %ld folders unreadable", 'A' + i, findUnread[i]);
             else if (findState[i] == FIND_READY && findUncertain[i])
                 swprintf(label, len(label), L"%c:  Saved details may be old", 'A' + i);
@@ -349,17 +350,20 @@ static const WCHAR *findVisibleName(const WCHAR *name, float room, WCHAR *out, i
 static void drawFindRows(Box b) {
     float label = b.l + F(14), y = b.t + F(30), right = b.r - F(14);
     WCHAR status[300] = L"", s[180], count[40];
-    int ready = 0, indexing = 0, blocked = 0, checking = 0, uncertain = 0;
+    int ready = 0, indexing = 0, blocked = 0, checking = 0, uncertain = 0, repairing = 0;
     for (int i = 0; i < 26; i++)
         if ((findMask & (1u << i)) && (findDrive < 0 || findDrive == i)) {
             int state = findState[i];
             ready |= state >= FIND_BUILDING && state <= FIND_PARTIAL;
             indexing |= state == FIND_QUEUED || state == FIND_BUILDING;
             checking |= state == FIND_SAVED;
+            repairing |= findRepair[i] && state != FIND_ERROR;
             blocked |= state == FIND_PARTIAL || state == FIND_ERROR;
             uncertain |= findUncertain[i];
         }
-    if (indexing || checking)
+    if (repairing)
+        wcscpy(status, L"Recovering missed changes. Some results may be out of date.");
+    else if (indexing || checking)
         wcscpy(status, indexing ? L"Indexing drives. More results will appear." : L"Checking for changes. Saved results are available.");
     if (blocked && uncertain && !*status)
         wcscpy(status, L"Some items were skipped. Saved results may miss changes. F5 rechecks files.");

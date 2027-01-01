@@ -871,10 +871,16 @@ unsigned lens_run(void) {
         historyTestStart(argv[2]);
     }
 #ifdef LUMA_TEST
+    WCHAR watchTrace[128];
+    DWORD traceLength = GetEnvironmentVariableW(L"LUMA_TEST_WATCH_TRACE", watchTrace, len(watchTrace));
+    if (traceLength && traceLength < len(watchTrace))
+        findTestTrace = watchTrace;
     if (argc == 3 && !wcscmp(argv[1], L"--answers"))
         return answerTest(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-check"))
         return findCheck(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-watch-check"))
+        return findWatchCheck(argv[2]);
 #endif
     forwarded = calloc(CAP, 2 * sizeof(WCHAR));
     for (; !testing && i < argc && argv[i][0] == '-'; i++) {
