@@ -4,6 +4,9 @@
 #include <sherrors.h>
 enum { SWEEP_STEP = WM_APP + 13 };
 enum { T_WAITS, T_MOVED, T_SKIPPED, T_FAILED };
+// shortcut: bound recursive removal checks, use an explicit work list if deeper removal is needed.
+#define CLEAN_TREE_DEPTH 512
+static const WCHAR cleanTooDeep[] = L"Folder nesting is too deep to check safely";
 typedef struct {
     size_t path; // Offset in sweep.text.
     const WCHAR *own; // Or the path itself, for fell.h.
@@ -62,7 +65,8 @@ static void digestIndex(U folder, Q up, Digest *d) {
     }
 }
 // Reads the folder again, the way the scan did: links are left out, because they stay links in the bin.
-static const WCHAR *digestDisk(WCHAR *native, size_t used, Q up, Digest *d, U most) {
+static const WCHAR *digestDiskAt(WCHAR *native, size_t used, Q up, Digest *d, U most, unsigned depth) {
+    if (depth == CLEAN_TREE_DEPTH) return cleanTooDeep;
     WIN32_FIND_DATAW f;
     char name[1024];
     if (used + 300 > CAP)
@@ -91,13 +95,16 @@ static const WCHAR *digestDisk(WCHAR *native, size_t used, Q up, Digest *d, U mo
             size_t m = wcslen(f.cFileName);
             native[used] = '\\';
             wcscpy(native + used + 1, f.cFileName);
-            bad = digestDisk(native, used + 1 + m, key, d, most);
+            bad = digestDiskAt(native, used + 1 + m, key, d, most, depth + 1);
         }
     } while (!bad && FindNextFileW(h, &f));
     if (!bad && GetLastError() != ERROR_NO_MORE_FILES)
         bad = L"Part of it cannot be read now";
     FindClose(h);
     return bad;
+}
+static const WCHAR *digestDisk(WCHAR *native, size_t used, Q up, Digest *d, U most) {
+    return digestDiskAt(native, used, up, d, most, 0);
 }
 static int fileId(const WCHAR *path, FILE_ID_INFO *id) {
     WCHAR *native = malloc((CAP + 16) * sizeof(WCHAR));
@@ -264,10 +271,10 @@ static HRESULT recycleOne(const WCHAR *path, Guard *g) {
     return FAILED(g->result) ? g->result : hr;
 }
 // Windows often reports "access denied" for a folder with an open file. Finds that file by name.
-static int heldFile(WCHAR *native, size_t used, WCHAR *name, int cap, int *left) {
+static int heldFile(WCHAR *native, size_t used, WCHAR *name, int cap, int *left, unsigned depth) {
     WIN32_FIND_DATAW f;
     int hit = 0;
-    if (used + 300 > CAP)
+    if (used + 300 > CAP || depth == CLEAN_TREE_DEPTH)
         return 0;
     wcscpy(native + used, L"\\*");
     HANDLE h = FindFirstFileW(native, &f);
@@ -279,7 +286,7 @@ static int heldFile(WCHAR *native, size_t used, WCHAR *name, int cap, int *left)
         native[used] = '\\';
         wcscpy(native + used + 1, f.cFileName);
         if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            hit = heldFile(native, used + 1 + wcslen(f.cFileName), name, cap, left);
+            hit = heldFile(native, used + 1 + wcslen(f.cFileName), name, cap, left, depth + 1);
         else {
             HANDLE file = CreateFileW(native, DELETE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
             hit = file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
@@ -302,7 +309,7 @@ static void whyFailed(Toss *t, HRESULT hr) {
     int denied = code == ERROR_ACCESS_DENIED || hr == COPYENGINE_E_ACCESS_DENIED_SRC || hr == COPYENGINE_E_ACCESSDENIED_READONLY;
     int used = code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION || hr == COPYENGINE_E_SHARING_VIOLATION_SRC;
     if (t->is.folder && native && nativePath(tossPath(t), native, CAP + 16))
-        used |= heldFile(native, wcslen(native), name, len(name), &left);
+        used |= heldFile(native, wcslen(native), name, len(name), &left, 0);
     free(native);
     if (used) {
         swprintf(s, len(s), *name ? L"In use: %.70ls is open in another program" : L"In use by another program", name);

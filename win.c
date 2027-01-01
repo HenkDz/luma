@@ -918,6 +918,8 @@ unsigned lens_run(void) {
         return findLogCompact(argv[2], _wtoi(argv[3]));
     if (argc == 3 && !wcscmp(argv[1], L"--find-log-watch"))
         return findLogWatch(argv[2]);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-reliability"))
+        return findReliability(argv[2], argv[3]);
     if (argc == 5 && !wcscmp(argv[1], L"--find-log-query"))
         return findLogQuery(argv[2], argv[3], _wtoi(argv[4]));
     if (argc == 3 && !wcscmp(argv[1], L"--find-probe-drive"))

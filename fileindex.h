@@ -2,7 +2,7 @@
 #define FIND_DONE (WM_APP + 52)
 #define FIND_CHANGED (WM_APP + 53)
 #define FIND_PAGE 512
-enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTIAL, FIND_ERROR };
+enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTIAL, FIND_ERROR, FIND_OBSERVING, FIND_RETRYING };
 static volatile LONG findState[26], findUnread[26], findUncertain[26], findRepair[26], findSerial, findClosing, findRecheck;
 static WCHAR findHome[600];
 static WCHAR findLegacyHome[600], findRetiredHome[600];
@@ -1419,7 +1419,6 @@ static void findStart(void) {
 #endif
         {
             findWriter = CreateThread(NULL, 0, findNativeMaintain, NULL, 0, NULL);
-            findPacker = CreateThread(NULL, 0, findNativePacker, NULL, 0, NULL);
         }
         if (findPacker)
             SetThreadPriority(findPacker, THREAD_PRIORITY_BELOW_NORMAL);

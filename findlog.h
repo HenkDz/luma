@@ -1,7 +1,8 @@
 // One writer appends these frames. The snapshot's generation is its replay watermark.
 #define PACK_LOG_LIMIT (8u * 1024 * 1024)
 #define PACK_LOG_MAGIC 0x314c504cu
-enum { PACK_LOG_PUT = 1, PACK_LOG_DELETE = 2, PACK_LOG_FOLDER = 4, PACK_LOG_CURSOR = 8 };
+enum { PACK_LOG_PUT = 1, PACK_LOG_DELETE = 2, PACK_LOG_FOLDER = 4, PACK_LOG_CURSOR = 8,
+       PACK_LOG_BEGIN = 16, PACK_LOG_COMMIT = 32 };
 #pragma pack(push, 1)
 typedef struct {
     U magic, bytes, seal, flags;
@@ -34,6 +35,9 @@ static U packChangeSeal(const PackChange *frame) {
 static const char *packChangeName(const PackChange *frame) { return (const char *)(frame + 1); }
 
 static int packChangeValid(const PackChange *frame) {
+    if (frame->flags == PACK_LOG_BEGIN || frame->flags == PACK_LOG_COMMIT)
+        return frame->bytes == sizeof(*frame) && frame->sequence &&
+               !frame->size && !frame->id && !frame->parent && !frame->changed;
     if (frame->flags == PACK_LOG_CURSOR)
         return frame->bytes == sizeof(*frame) && frame->sequence && frame->size && !frame->changed;
     if (!frame->id || frame->id >= PACK_LIMIT || !frame->sequence)
@@ -73,12 +77,15 @@ static int packChangesRead(HANDLE file, Q epoch, Q generation, PackChanges *out)
     out->body = malloc(bytes);
     out->latest = malloc((bytes / sizeof(PackChange) + 1) * sizeof(*out->latest));
     DWORD got = 0;
-    if (!out->body || !out->latest || !ReadFile(file, out->body, bytes, &got, NULL) || got != bytes)
+    if (!out->body || !out->latest || !ReadFile(file, out->body, bytes, &got, NULL))
         goto bad;
-    while (out->valid < bytes) {
-        U left = bytes - out->valid;
+    U at = 0, savedCount = 0;
+    Q sequence = 0, savedJournal = 0, savedCursor = 0;
+    int batch = 0;
+    while (at < got) {
+        U left = got - at;
         if (left < sizeof(PackChange)) break;
-        PackChange *frame = (void *)(out->body + out->valid);
+        PackChange *frame = (void *)(out->body + at);
         if (frame->magic != PACK_LOG_MAGIC || frame->bytes < sizeof(*frame) || frame->bytes > sizeof(*frame) + 1200)
             goto bad;
         if (frame->bytes > left) break;
@@ -88,18 +95,36 @@ static int packChangesRead(HANDLE file, Q epoch, Q generation, PackChanges *out)
         }
         if (!packChangeValid(frame)) goto bad;
         // A replacement snapshot owns a fresh epoch. Until the first append, the old log may still be on disk.
-        if (!out->valid && frame->epoch != epoch) break;
-        if (frame->epoch != epoch || frame->sequence <= out->lastSequence)
+        if (!at && frame->epoch != epoch) break;
+        if (frame->epoch != epoch || frame->sequence <= sequence)
             goto bad;
-        out->lastSequence = frame->sequence;
-        if (frame->sequence > generation) {
+        sequence = frame->sequence;
+        if (frame->flags == PACK_LOG_BEGIN) {
+            if (batch) goto bad;
+            batch = 1;
+            savedCount = out->count;
+            savedJournal = out->journal;
+            savedCursor = out->cursor;
+        } else if (frame->flags == PACK_LOG_COMMIT) {
+            if (!batch) goto bad;
+            batch = 0;
+        } else if (frame->sequence > generation) {
             if (frame->flags == PACK_LOG_CURSOR) {
                 out->journal = frame->size;
                 out->cursor = (Q)frame->parent << 32 | frame->id;
             } else
                 out->latest[out->count++] = frame;
         }
-        out->valid += frame->bytes;
+        at += frame->bytes;
+        if (!batch) {
+            out->lastSequence = sequence;
+            out->valid = at;
+        }
+    }
+    if (batch) {
+        out->count = savedCount;
+        out->journal = savedJournal;
+        out->cursor = savedCursor;
     }
     out->torn = out->valid != bytes;
     qsort(out->latest, out->count, sizeof(*out->latest), packChangeOrder);
@@ -125,28 +150,53 @@ static const PackChange *packChangesFind(const PackChanges *changes, U id) {
     return NULL;
 }
 
-static HANDLE packLogFile(int drive, int writing) {
+static void packLogPath(int drive, WCHAR *path, int cap, const PackHeader *h) {
+    WCHAR suffix[32] = L".changes";
+    if (h->magic == PACK_EPOCH_MAGIC)
+        swprintf(suffix, len(suffix), L".%016llx.changes", h->epoch);
+    packPath(drive, path, cap, suffix);
+}
+
+// The published header chooses the only active log. This also finishes cleanup after a crash.
+static void packLogRetire(int drive, const PackHeader *h) {
+    if (h->magic != PACK_EPOCH_MAGIC) return;
     WCHAR path[660];
+    packPath(drive, path, len(path), L".*.changes");
+    WIN32_FIND_DATAW found;
+    HANDLE list = FindFirstFileW(path, &found);
+    if (list != INVALID_HANDLE_VALUE) {
+        do {
+            const WCHAR *name = found.cFileName + 1;
+            if (name[0] != '.' || wcsspn(name + 1, L"0123456789abcdef") != 16 ||
+                wcscmp(name + 17, L".changes") || _wcstoui64(name + 1, NULL, 16) == h->epoch)
+                continue;
+            packPath(drive, path, len(path), name);
+            DeleteFileW(path);
+        } while (FindNextFileW(list, &found));
+        FindClose(list);
+    }
     packPath(drive, path, len(path), L".changes");
+    DeleteFileW(path);
+}
+
+static HANDLE packLogFile(int drive, const PackHeader *h, int writing) {
+    WCHAR path[660];
+    packLogPath(drive, path, len(path), h);
     HANDLE file = CreateFileW(path, GENERIC_READ | (writing ? GENERIC_WRITE : 0),
-                              writing ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              writing ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               NULL, writing ? OPEN_ALWAYS : OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file != INVALID_HANDLE_VALUE) {
-        FILE_ATTRIBUTE_TAG_INFO tag;
-        if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) ||
-            (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
-            CloseHandle(file);
-            SetLastError(ERROR_INVALID_DATA);
-            return INVALID_HANDLE_VALUE;
-        }
+    if (file != INVALID_HANDLE_VALUE && !packSingleFile(file)) {
+        CloseHandle(file);
+        SetLastError(ERROR_INVALID_DATA);
+        return INVALID_HANDLE_VALUE;
     }
     return file;
 }
 
-static int packLogLoad(int drive, Q epoch, Q generation, PackChanges *changes) {
-    HANDLE file = packLogFile(drive, 0);
+static int packLogLoad(int drive, const PackHeader *h, PackChanges *changes) {
+    HANDLE file = packLogFile(drive, h, 0);
     if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
-    int ok = packChangesRead(file, epoch, generation, changes);
+    int ok = packChangesRead(file, h->epoch, h->generation, changes);
     CloseHandle(file);
     return ok;
 }
@@ -156,23 +206,24 @@ typedef struct {
     PackChanges old;
     Q epoch, sequence;
     U bytes;
+    int batch;
 } PackLogWriter;
 
-static int packLogBegin(PackLogWriter *writer, int drive, Q epoch, Q generation) {
-    writer->file = packLogFile(drive, 1);
-    writer->epoch = epoch;
+static int packLogBegin(PackLogWriter *writer, int drive, const PackHeader *h) {
+    writer->file = packLogFile(drive, h, 1);
+    writer->epoch = h->epoch;
     if (writer->file == INVALID_HANDLE_VALUE) return 0;
-    if (!packChangesRead(writer->file, epoch, generation, &writer->old)) return 0;
-    writer->sequence = max(generation, writer->old.lastSequence);
+    if (!packChangesRead(writer->file, h->epoch, h->generation, &writer->old)) return 0;
+    writer->sequence = max(h->generation, writer->old.lastSequence);
     writer->bytes = writer->old.valid;
     LARGE_INTEGER at = {.QuadPart = writer->bytes};
     return SetFilePointerEx(writer->file, at, NULL, FILE_BEGIN) && (!writer->old.torn || SetEndOfFile(writer->file));
 }
 
-static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
+static int packLogFrame(PackLogWriter *writer, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
     BYTE raw[sizeof(PackChange) + 1200] = {0};
     PackChange *frame = (void *)raw;
-    int empty = flags == PACK_LOG_DELETE || flags == PACK_LOG_CURSOR;
+    int empty = !(flags & PACK_LOG_PUT);
     int bytes = empty ? 0 : WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
         name, -1, (char *)(frame + 1), 1200, NULL, NULL);
     if (!empty && !bytes) return 0;
@@ -181,57 +232,70 @@ static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U 
     frame->seal = packChangeSeal(frame);
     DWORD written = 0;
     if (!packChangeValid(frame)) { SetLastError(ERROR_INVALID_DATA); return 0; }
-    if (frame->bytes > PACK_LOG_LIMIT - writer->bytes) { SetLastError(ERROR_BUFFER_OVERFLOW); return 0; }
+    if (frame->bytes > PACK_LOG_LIMIT - writer->bytes) {
+        SetLastError(writer->old.valid ? ERROR_BUFFER_OVERFLOW : ERROR_FILE_TOO_LARGE);
+        return 0;
+    }
     if (!WriteFile(writer->file, frame, frame->bytes, &written, NULL) || written != frame->bytes) return 0;
     writer->sequence = frame->sequence;
     writer->bytes += written;
     return 1;
 }
 
+static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
+    if (!writer->batch) {
+        writer->batch = 1;
+        if (!packLogFrame(writer, PACK_LOG_BEGIN, 0, 0, 0, 0, NULL)) return 0;
+    }
+    return packLogFrame(writer, flags, id, parent, size, changed, name);
+}
+
 static int packLogEnd(PackLogWriter *writer, int written) {
+    if (written && writer->batch)
+        written = packLogFrame(writer, PACK_LOG_COMMIT, 0, 0, 0, 0, NULL);
     int changed = writer->bytes != writer->old.valid || writer->old.torn;
     int ok = written && (!changed || FlushFileBuffers(writer->file));
     DWORD error = GetLastError();
+    if (!ok && writer->batch) {
+        LARGE_INTEGER start = {.QuadPart = writer->old.valid};
+        if (SetFilePointerEx(writer->file, start, NULL, FILE_BEGIN) && SetEndOfFile(writer->file))
+            FlushFileBuffers(writer->file);
+    }
     packChangesClose(&writer->old);
     if (writer->file != INVALID_HANDLE_VALUE) CloseHandle(writer->file);
     if (!ok) SetLastError(error);
     return ok;
 }
 
-static int packLogAppend(int drive, Q epoch, Q generation, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
+static int packLogAppend(int drive, const PackHeader *h, U flags, U id, U parent, Q size, U changed, const WCHAR *name) {
     PackLogWriter writer = {0};
-    int ok = packLogBegin(&writer, drive, epoch, generation) && packLogPut(&writer, flags, id, parent, size, changed, name);
+    int ok = packLogBegin(&writer, drive, h) && packLogFrame(&writer, flags, id, parent, size, changed, name);
     return packLogEnd(&writer, ok);
 }
 
-static void packLogDiscard(int drive, Q epoch, Q generation) {
-    HANDLE source = packLogFile(drive, 1);
+static void packLogDiscard(int drive, const PackHeader *h) {
+    HANDLE source = packLogFile(drive, h, 1);
     if (source == INVALID_HANDLE_VALUE) return;
     PackChanges current = {0};
-    int ok = packChangesRead(source, epoch, generation, &current);
+    int ok = packChangesRead(source, h->epoch, h->generation, &current);
     U start = 0;
     while (ok && start < current.valid) {
         const PackChange *frame = (const void *)(current.body + start);
-        if (frame->sequence > generation) break;
+        if (frame->sequence > h->generation) break;
         start += frame->bytes;
     }
-    if (ok && start == current.valid) {
-        LARGE_INTEGER zero = {0};
-        if (SetFilePointerEx(source, zero, NULL, FILE_BEGIN) && SetEndOfFile(source)) FlushFileBuffers(source);
-    }
     CloseHandle(source);
-    if (ok && start && start < current.valid) {
+    if (ok && (start || current.torn)) {
         WCHAR stage[660], target[660];
         packPath(drive, stage, len(stage), L".changes-pending");
-        packPath(drive, target, len(target), L".changes");
+        packLogPath(drive, target, len(target), h);
         HANDLE file = CreateFileW(stage, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (file != INVALID_HANDLE_VALUE) {
-            BY_HANDLE_FILE_INFORMATION info;
             DWORD written = 0, bytes = current.valid - start;
-            int owned = GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
-                        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
-            ok = owned && SetEndOfFile(file) && WriteFile(file, current.body + start, bytes, &written, NULL) &&
+            int owned = packSingleFile(file);
+            ok = owned && SetEndOfFile(file) &&
+                 (!bytes || WriteFile(file, current.body + start, bytes, &written, NULL)) &&
                  written == bytes && FlushFileBuffers(file);
             CloseHandle(file);
             if (ok) ok = MoveFileExW(stage, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);

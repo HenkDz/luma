@@ -148,6 +148,8 @@ static const WCHAR *findStateText(int state) {
     case FIND_SAVED: return L"Checking changes";
     case FIND_READY: return L"Ready";
     case FIND_PARTIAL: return L"Some items skipped";
+    case FIND_OBSERVING: return L"Using shared cache";
+    case FIND_RETRYING: return L"Using saved results, retrying";
     default: return L"Could not read";
     }
 }
@@ -169,7 +171,8 @@ static void findScopeMenu(Box anchor) {
             swprintf(label, len(label), L"%c:  %ls", 'A' + i,
                      type_ == DRIVE_REMOVABLE ? L"Removable, excluded" :
                      nativeListing[i] && findSearchable[i] ? L"Relisting files" :
-                     findRepair[i] && findState[i] != FIND_ERROR ? L"Recovering missed changes" : findStateText(findState[i]));
+                     findRepair[i] && findState[i] != FIND_ERROR && findState[i] != FIND_RETRYING ?
+                         L"Recovering missed changes" : findStateText(findState[i]));
             if (findState[i] == FIND_BUILDING && findEntryCount[i] > 0) {
                 WCHAR total[40];
                 swprintf(label, len(label), L"%c: %ls entries listed", 'A' + i, countText((U)findEntryCount[i], total));
@@ -376,7 +379,7 @@ static void drawFindRows(Box b) {
             ready |= findUsesPacked() ? !!findSearchable[i] : state >= FIND_BUILDING && state <= FIND_PARTIAL;
             indexing |= state == FIND_QUEUED || state == FIND_BUILDING;
             if (state == FIND_BUILDING) entries += (U)findEntryCount[i];
-            checking |= state == FIND_SAVED;
+            checking |= state == FIND_SAVED || state == FIND_RETRYING;
             relisting |= nativeListing[i] && findSearchable[i];
             repairing |= findRepair[i] && state != FIND_ERROR;
             blocked |= state == FIND_PARTIAL || state == FIND_ERROR;

@@ -295,6 +295,7 @@ static unsigned findCheck(const WCHAR *folder) {
     return 0;
 }
 static WCHAR findLogRoot[560];
+static const PackHeader findOldLog = {0};
 static int findLogHome(const WCHAR *folder) {
     WCHAR base[520];
     DWORD chars = GetFullPathNameW(folder, len(base), base, NULL);
@@ -314,11 +315,11 @@ static unsigned findLogCheck(const WCHAR *folder) {
     if (sample == INVALID_HANDLE_VALUE) return 101;
     CloseHandle(sample);
     if (nativeIndexDrive(NULL) || !findCheckPack(0, L"before", 1, L"before.txt")) return 102;
-    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT, 1, 0, 81, 0, L"After.txt") ||
+    if (!packLogAppend(0, &findOldLog, PACK_LOG_PUT, 1, 0, 81, 0, L"After.txt") ||
         !findCheckPack(0, L"before", 0, NULL) || !findCheckPack(0, L"after >80b", 1, L"After.txt")) return 103;
-    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT, 2, 0, 2, 0, L"Override.bin") ||
+    if (!packLogAppend(0, &findOldLog, PACK_LOG_PUT, 2, 0, 2, 0, L"Override.bin") ||
         !findCheckPack(0, L"ext:bin", 1, L"Override.bin")) return 104;
-    HANDLE log = packLogFile(0, 1);
+    HANDLE log = packLogFile(0, &findOldLog, 1);
     DWORD bytes = 0;
     PackChange shortTail = {.magic = PACK_LOG_MAGIC, .bytes = sizeof(PackChange) + 30};
     LARGE_INTEGER zero = {0};
@@ -326,20 +327,21 @@ static unsigned findLogCheck(const WCHAR *folder) {
     int ok = SetFilePointerEx(log, zero, NULL, FILE_END) && WriteFile(log, &shortTail, sizeof(shortTail) - 1, &bytes, NULL);
     CloseHandle(log);
     PackChanges changes = {0};
-    ok = ok && packLogLoad(0, 0, 0, &changes) && changes.torn && changes.count == 2 && changes.lastSequence == 2;
+    ok = ok && packLogLoad(0, &findOldLog, &changes) && changes.torn && changes.count == 2 && changes.lastSequence == 2;
     packChangesClose(&changes);
     if (!ok || !findCheckPack(0, L"ext:bin", 1, L"Override.bin") ||
-        !packLogAppend(0, 0, 0, PACK_LOG_DELETE, 2, 0, 0, 0, NULL) ||
+        !packLogAppend(0, &findOldLog, PACK_LOG_DELETE, 2, 0, 0, 0, NULL) ||
         !findCheckPack(0, L"ext:bin", 0, NULL)) return 106;
-    ok = packLogLoad(0, 0, 2, &changes) && !changes.torn && changes.count == 1 && changes.lastSequence == 3;
+    ok = packLogLoad(0, &(PackHeader){.generation = 2}, &changes) &&
+         !changes.torn && changes.count == 1 && changes.lastSequence == 3;
     packChangesClose(&changes);
     if (!ok) return 107;
-    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT, 3, 0, 5, 0, L"Survives.txt") ||
+    if (!packLogAppend(0, &findOldLog, PACK_LOG_PUT, 3, 0, 5, 0, L"Survives.txt") ||
         !findCheckPack(0, L"survives", 1, L"Survives.txt")) return 108;
-    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT | PACK_LOG_FOLDER, 4, 0, 3, 0, L"Before-folder") ||
-        !packLogAppend(0, 0, 0, PACK_LOG_PUT, 5, 4, 3, 0, L"Nested.txt") ||
+    if (!packLogAppend(0, &findOldLog, PACK_LOG_PUT | PACK_LOG_FOLDER, 4, 0, 3, 0, L"Before-folder") ||
+        !packLogAppend(0, &findOldLog, PACK_LOG_PUT, 5, 4, 3, 0, L"Nested.txt") ||
         !findCheckPack(0, L"path:before-folder nested", 1, L"Nested.txt") ||
-        !packLogAppend(0, 0, 0, PACK_LOG_PUT | PACK_LOG_FOLDER, 4, 0, 3, 0, L"After-folder") ||
+        !packLogAppend(0, &findOldLog, PACK_LOG_PUT | PACK_LOG_FOLDER, 4, 0, 3, 0, L"After-folder") ||
         !findCheckPack(0, L"path:before-folder nested", 0, NULL) ||
         !findCheckPack(0, L"path:after-folder nested", 1, L"Nested.txt")) return 108;
     puts("OK standalone packed search, durable changes and a torn tail");
@@ -353,11 +355,182 @@ static unsigned findLogProbe(const WCHAR *folder) {
     return 0;
 }
 static unsigned findLogCompact(const WCHAR *folder, int pause) {
-    return findLogHome(folder) && nativeCompact(0, pause) ? 0 : 110;
+    if (!findLogHome(folder)) return 110;
+    HANDLE lease = nativeWriterLease();
+    if (lease == INVALID_HANDLE_VALUE) return 110;
+    nativeDiscardStages();
+    int ok = nativeCompact(0, pause);
+    CloseHandle(lease);
+    return ok ? 0 : 110;
 }
 static unsigned findLogQuery(const WCHAR *folder, const WCHAR *query, int count) {
     if (!findLogHome(folder) || !findCheckPack(0, query, count, NULL)) return 112;
     return 0;
+}
+static void findTestNoSpace(void) { packTestWritable = 0; }
+static void findTestCloseListing(void) { InterlockedExchange(&findClosing, 1); }
+static unsigned findReliabilityStorage(const WCHAR *mode) {
+    int close = !wcscmp(mode, L"close");
+    if (nativeIndexDrive(NULL) ||
+        !packLogAppend(0, &findOldLog, PACK_LOG_PUT, 1, 0, 29, 0, L"retained.txt"))
+        return 127;
+    PackView before = {0}, after = {0};
+    if (!packOpen(0, &before)) return 127;
+    nativeTestAfterRows = close ? findTestCloseListing : findTestNoSpace;
+    int failed = nativeBuildDrive(0, NULL, 1);
+    nativeTestAfterRows = NULL;
+    packTestWritable = SIZE_MAX;
+    InterlockedExchange(&findClosing, 0);
+    int ok = failed && packOpen(0, &after) && packSameFile(&before.key, &after.key) &&
+             findCheckPack(0, L"retained >20b", 1, L"retained.txt");
+    if (ok && !close) {
+        packTestWritable = sizeof(PackHeader);
+        failed = !nativeCompact(0, 0);
+        packTestWritable = SIZE_MAX;
+        ok = failed && packOpen(0, &after) && packSameFile(&before.key, &after.key) &&
+             findCheckPack(0, L"retained >20b", 1, L"retained.txt");
+    }
+    packClose(&after);
+    packClose(&before);
+    WCHAR path[660];
+    swprintf(path, len(path), L"%ls\\*", findHome);
+    WIN32_FIND_DATAW found;
+    HANDLE list = FindFirstFileW(path, &found);
+    if (list == INVALID_HANDLE_VALUE) return 127;
+    do {
+        if (wcsstr(found.cFileName, L"pending") || wcsstr(found.cFileName, L".native-")) ok = 0;
+    } while (FindNextFileW(list, &found));
+    FindClose(list);
+    if (!ok || !nativeCompact(0, 0) || !findCheckPack(0, L"retained >20b", 1, L"retained.txt"))
+        return 127;
+    puts(close ? "Cancelled listing retained previous pack and log" :
+                 "Failed stage writes retained previous pack and log");
+    return 0;
+}
+
+static unsigned findReliabilityGrowth(void) {
+    PackView view = {0};
+    DWORD before = 0, after = 0;
+    SIZE_T memory = 0;
+    for (int turn = 0; turn < 64; turn++) {
+        if (nativeBuildDrive(0, NULL, 1) || !packOpen(0, &view) ||
+            !packLogAppend(0, view.header, PACK_LOG_PUT, 1, 0, 29, 0, L"retained.txt") ||
+            !nativeCompact(0, 0) || !findCheckPack(0, L"retained >20b", 1, L"retained.txt"))
+            return 128;
+        packClose(&view);
+        packClose(packViews);
+        PROCESS_MEMORY_COUNTERS_EX current = {.cb = sizeof current};
+        if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&current, sizeof current) ||
+            !GetProcessHandleCount(GetCurrentProcess(), &after)) return 128;
+        if (turn == 7) {
+            before = after;
+            memory = current.PrivateUsage;
+        } else if (turn > 7 && (after > before + 2 || current.PrivateUsage > memory + 8 * 1024 * 1024))
+            return 128;
+    }
+    printf("64 cycles, handles %lu to %lu\n", before, after);
+    return 0;
+}
+
+static unsigned findReliability(const WCHAR *mode, const WCHAR *folder) {
+    if (!findLogHome(folder)) return 120;
+    if (!wcscmp(mode, L"cleanup-depth")) {
+        WCHAR ordinary[1800], path[1808];
+        wcscpy(ordinary, findLogRoot);
+        for (int level = 0; level < 513; level++) {
+            wcscat(ordinary, L"\\a");
+            if (!nativePath(ordinary, path, len(path)) || !CreateDirectoryW(path, NULL)) return 130;
+        }
+        if (!nativePath(findLogRoot, path, len(path))) return 130;
+        Digest d = {0};
+        const WCHAR *failure = digestDisk(path, wcslen(path), 0, &d, 1000);
+        if (failure != cleanTooDeep || !nativePath(findLogRoot, path, len(path))) return 131;
+        WCHAR file[80];
+        if (loadedFile(path, wcslen(path), file, len(file), 0) != -1 ||
+            !nativePath(findLogRoot, path, len(path))) return 131;
+        Joints joints = {0};
+        takeOffAll(path, wcslen(path), &joints, 0);
+        int safe = joints.failed == 2 && !joints.n;
+        putBack(&joints, 1);
+        return safe ? 0 : 131;
+    }
+    if (!wcscmp(mode, L"diskfull") || !wcscmp(mode, L"close"))
+        return findReliabilityStorage(mode);
+    if (!wcscmp(mode, L"growth")) return findReliabilityGrowth();
+    if (!wcscmp(mode, L"observe")) {
+        PackView view = {0};
+        WIN32_FILE_ATTRIBUTE_DATA log = {0};
+        InterlockedExchange(&packObserving, 1);
+        nativeObserve(0, &view, &log, 1);
+        int ok = findState[0] == FIND_OBSERVING && findSearchable[0] &&
+                 findCheckPack(0, L"survives", 1, L"Survives.txt");
+        packClose(&view);
+        return ok ? 0 : 129;
+    }
+    if (!wcscmp(mode, L"lease")) {
+        HANDLE lease = nativeWriterLease();
+        if (lease == INVALID_HANDLE_VALUE) return 129;
+        CloseHandle(lease);
+        return 0;
+    }
+    if (!wcscmp(mode, L"hardlink")) {
+        WCHAR log[660], other[660];
+        packPath(0, log, len(log), L".changes");
+        packPath(0, other, len(other), L".fixture");
+        HANDLE file = CreateFileW(other, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) return 121;
+        CloseHandle(file);
+        if (!CreateHardLinkW(log, other, NULL)) return 121;
+        file = packLogFile(0, &findOldLog, 1);
+        if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_INVALID_DATA ? 0 : 121;
+        CloseHandle(file);
+        puts("Writable opener accepted a multiply linked log");
+        return 122;
+    }
+    if (!wcscmp(mode, L"transaction")) {
+        if (!packLogAppend(0, &findOldLog, PACK_LOG_PUT, 1, 0, 1, 0, L"committed.txt")) return 123;
+        PackLogWriter writer = {0};
+        if (!packLogBegin(&writer, 0, &findOldLog) ||
+            !packLogPut(&writer, PACK_LOG_PUT, 2, 0, 2, 0, L"uncommitted.txt")) return 123;
+        // Simulate process exit before the commit, including readable bytes from the successful write.
+        CloseHandle(writer.file);
+        packChangesClose(&writer.old);
+        PackChanges changes = {0};
+        int ok = packLogLoad(0, &findOldLog, &changes) && changes.count == 1 &&
+                 packChangesFind(&changes, 1) && !packChangesFind(&changes, 2);
+        printf("Readable rows after abandoned batch: %u\n", changes.count);
+        packChangesClose(&changes);
+        return ok ? 0 : 124;
+    }
+    int freshEpoch = !wcscmp(mode, L"epoch-corrupt");
+    PackView view = {0};
+    if (nativeBuildDrive(0, NULL, freshEpoch) || !packOpen(0, &view)) return 125;
+    WCHAR path[660];
+    packLogPath(0, path, len(path), view.header);
+    packClose(&view);
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 125;
+    PackChange bad = {0};
+    DWORD written = 0;
+    int ok = WriteFile(file, &bad, sizeof(bad), &written, NULL) && written == sizeof(bad);
+    if (ok && !wcscmp(mode, L"oversize")) {
+        LARGE_INTEGER end = {.QuadPart = PACK_LOG_LIMIT + 1};
+        ok = SetFilePointerEx(file, end, NULL, FILE_BEGIN) && SetEndOfFile(file);
+    }
+    CloseHandle(file);
+    if (!ok) return 125;
+    swprintf(path, len(path), L"%ls\\restored.txt", findLogRoot);
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 125;
+    CloseHandle(file);
+    NativeReplay replay = {0};
+    FindVolume volume = {0};
+    if (nativeRestoreCursor(0, &view, &replay)) return 125;
+    ok = nativeRebuild(0, &volume, &view, &replay, 0) &&
+         findSearchable[0] && findCheckPack(0, L"restored", 1, L"restored.txt");
+    packClose(&view);
+    if (!ok) puts("Fresh snapshot remained unsearchable after encountering the same bad log");
+    return ok ? 0 : 126;
 }
 static unsigned findLogWatch(const WCHAR *folder) {
     WCHAR status[580], stop[580];

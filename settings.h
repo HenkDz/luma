@@ -202,7 +202,8 @@ static void drawSearchSettings(Box b) {
         U unread = findUnread[i], listed = findListedCount[i];
         const WCHAR *state = kind == DRIVE_REMOVABLE ? L"Removable, excluded"
                                : nativeListing[i] && searchable ? L"Relisting drive"
-                               : (findRepair[i] || state_ == FIND_SAVED) && state_ != FIND_ERROR ? L"Catching up"
+                               : (findRepair[i] || state_ == FIND_SAVED) && state_ != FIND_ERROR &&
+                                 state_ != FIND_RETRYING ? L"Catching up"
                                : findUncertain[i] && state_ == FIND_READY ? L"Saved details may be old"
                                : state_ == FIND_READY || state_ == FIND_PARTIAL ? L"Up to date"
                                : state_ == FIND_NONE ? L"Waiting to list" : findStateText(state_);

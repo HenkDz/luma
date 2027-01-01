@@ -4,6 +4,7 @@
 #include <fcntl.h>
 
 #define PACK_MAGIC 0x334b434150414d55ull
+#define PACK_EPOCH_MAGIC 0x344b434150414d55ull
 #define PACK_LIMIT 64000000u
 #define PACK_WORDS 8u
 #define PACK_DELTA_LIMIT 65536u
@@ -71,6 +72,7 @@ static SRWLOCK packMapGate[26];
 static PackView packViews[26];
 static volatile LONG packBad[26];
 static SRWLOCK packLiveGate[26];
+static volatile LONG packObserving;
 
 static U packBlocks(U lastId) { return lastId / (64 * PACK_WORDS) + 1; }
 static Q packRowsAt(U lastId) {
@@ -119,6 +121,11 @@ static U packIdForIndex(const PackView *view, U index) {
 static void packPath(int drive, WCHAR *out, int cap, const WCHAR *suffix) {
     swprintf(out, cap, L"%ls\\%c%ls", findHome, 'A' + drive, suffix);
 }
+static int packSingleFile(HANDLE file) {
+    BY_HANDLE_FILE_INFORMATION info;
+    return GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
+           !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
+}
 #include "findlog.h"
 static int packSeal(const PackHeader *header, const BYTE *body, BYTE *out) {
     BCRYPT_ALG_HANDLE algorithm = NULL;
@@ -160,7 +167,8 @@ static int packSameFile(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FIL
            a->nFileSizeLow == b->nFileSizeLow && a->nFileSizeHigh == b->nFileSizeHigh;
 }
 static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
-    if (bytes < sizeof(*header) || header->magic != PACK_MAGIC || header->bytes != bytes ||
+    if (bytes < sizeof(*header) || (header->magic != PACK_MAGIC && header->magic != PACK_EPOCH_MAGIC) ||
+        (header->magic == PACK_EPOCH_MAGIC && !header->epoch) || header->bytes != bytes ||
         bytes > UINT32_MAX || !header->count || !header->lastId || header->lastId > PACK_LIMIT ||
         header->count > header->lastId || (!header->journal && header->cursor) ||
         header->names != packRowsAt(header->lastId) + (Q)header->count * sizeof(PackRow) ||
@@ -208,11 +216,14 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
     view->names = names;
     return 1;
 }
-static int packOpen(int drive, PackView *view) {
+static HANDLE packSource(int drive) {
     WCHAR file[660];
     packPath(drive, file, len(file), L".packed");
-    HANDLE h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                          FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    return CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                       FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+static int packOpen(int drive, PackView *view) {
+    HANDLE h = packSource(drive);
     if (h == INVALID_HANDLE_VALUE) {
         packClose(view);
         return 0;
@@ -263,6 +274,23 @@ static int packOpen(int drive, PackView *view) {
     return 1;
 }
 
+// Another process can replace the pack between our mapping it and opening its remaining edits.
+static int packReadChanges(int drive, PackView *view, PackChanges *changes, int observing) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int ok = packLogLoad(drive, view->header, changes);
+        if (!observing) return ok;
+        BY_HANDLE_FILE_INFORMATION key;
+        HANDLE file = packSource(drive);
+        int same = file != INVALID_HANDLE_VALUE && GetFileInformationByHandle(file, &key) &&
+                   packSameFile(&view->key, &key);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (same) return ok;
+        packChangesClose(changes);
+        if (!packOpen(drive, view)) return 0;
+    }
+    return 0;
+}
+
 #ifdef LUMA_TEST
 static int packTrack(sqlite3 *s) {
     sqlite3_stmt *version = findPrepare(s, "PRAGMA user_version;");
@@ -305,7 +333,19 @@ static int packClock(sqlite3 *s, Q *seq, Q *floor, U *volume, Q *epoch) {
     return ok;
 }
 #endif
+#ifdef LUMA_TEST
+static size_t packTestWritable = SIZE_MAX;
+#endif
 static int packPut(FILE *file, const void *data, size_t bytes) {
+#ifdef LUMA_TEST
+    if (packTestWritable != SIZE_MAX) {
+        if (bytes > packTestWritable) {
+            SetLastError(ERROR_DISK_FULL);
+            return 0;
+        }
+        packTestWritable -= bytes;
+    }
+#endif
     return fwrite(data, 1, bytes, file) == bytes;
 }
 typedef struct {
@@ -325,30 +365,22 @@ static FILE *packStream(HANDLE file, int writingOnly) {
     else _close(fd);
     return out;
 }
-static int packOutputOpen(PackOutput *out, int drive, PackHeader *h, const Q *ids, const U *ranks, int reuse) {
+static void packStage(int drive, WCHAR *out, int cap) {
+    swprintf(out, cap, L"%ls\\%c-%lu-%llu.pending", findHome, 'A' + drive,
+             GetCurrentProcessId(), GetTickCount64());
+}
+static int packOutputOpen(PackOutput *out, int drive, PackHeader *h, const Q *ids, const U *ranks) {
     packPath(drive, out->target, len(out->target), L".packed");
-    if (reuse)
-        packPath(drive, out->stage, len(out->stage), L".merge-pending");
-    else
-        swprintf(out->stage, len(out->stage), L"%ls\\%c-%lu-%llu.pending", findHome, 'A' + drive,
-                 GetCurrentProcessId(), GetTickCount64());
+    packStage(drive, out->stage, len(out->stage));
     DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    HANDLE a = CreateFileW(out->stage, GENERIC_READ | GENERIC_WRITE, share, NULL, reuse ? OPEN_ALWAYS : CREATE_NEW,
+    HANDLE a = CreateFileW(out->stage, GENERIC_READ | GENERIC_WRITE, share, NULL, CREATE_NEW,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (a == INVALID_HANDLE_VALUE) return 0;
-    FILE_ATTRIBUTE_TAG_INFO tag;
-    BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandleEx(a, FileAttributeTagInfo, &tag, sizeof(tag)) ||
-        (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
-        (reuse && (!GetFileInformationByHandle(a, &info) || info.nNumberOfLinks != 1))) {
+    if (!packSingleFile(a)) {
         CloseHandle(a);
         return 0;
     }
     out->owns = 1;
-    if (reuse && !SetEndOfFile(a)) {
-        CloseHandle(a);
-        return 0;
-    }
     HANDLE b = ReOpenFile(a, GENERIC_WRITE, share, 0);
     out->names = packStream(a, 0);
     out->rows = packStream(b, 1);
@@ -442,7 +474,7 @@ static int packExport(int drive, sqlite3 *s, int legacy) {
     }
     ok = ok && rank == h.count;
     PackOutput out = {0};
-    ok = ok && packOutputOpen(&out, drive, &h, ids, ranks, legacy);
+    ok = ok && packOutputOpen(&out, drive, &h, ids, ranks);
     q = findPrepare(s, "SELECT parent,name,label,size,changed,dir FROM entry ORDER BY id;");
     U offset = 0, count = 0;
     ok = ok && q;
@@ -999,16 +1031,24 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     PackView *view = &mapped;
 #endif
     int standalone = findUsesPacked();
+    int observing = packObserving;
     if (standalone) AcquireSRWLockShared(packLiveGate + drive);
     int opened = packOpen(drive, view);
     if (!opened) {
         if (standalone) ReleaseSRWLockShared(packLiveGate + drive);
         return 0;
     }
-    Q generation = view->header->generation;
-    U count = view->header->count;
     int ok = 1, changedPaths = 0;
+    PackChanges changes = {0};
+    if (standalone)
+        ok = !findAbort(&p->serial) && packReadChanges(drive, view, &changes, observing);
+    if (!view->header) {
+        if (standalone) ReleaseSRWLockShared(packLiveGate + drive);
+        return 0;
+    }
+    U count = view->header->count;
 #ifdef LUMA_TEST
+    Q generation = view->header->generation;
     sqlite3 *s = standalone ? NULL : findOpen(drive, 0);
     Q seq = 0, floor = 0, epoch = 0;
     U volume = 0;
@@ -1022,9 +1062,7 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     int step = SQLITE_DONE;
 #endif
     BYTE *skip = NULL;
-    PackChanges changes = {0};
     if (standalone) {
-        ok = !findAbort(&p->serial) && packLogLoad(drive, view->header->epoch, generation, &changes);
         if (ok && changes.count) {
             skip = calloc((count + 7u) / 8u, 1);
             ok = skip != NULL;

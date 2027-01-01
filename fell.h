@@ -68,8 +68,12 @@ static int takeOff(const WCHAR *native, Joints *all) { // Removes the junction i
     all->n++;
     return RemoveDirectoryW(native);
 }
-static void takeOffAll(WCHAR *native, size_t used, Joints *all) {
+static void takeOffAll(WCHAR *native, size_t used, Joints *all, unsigned depth) {
     WIN32_FIND_DATAW f;
+    if (depth == CLEAN_TREE_DEPTH) {
+        all->failed = 2;
+        return;
+    }
     if (used + 300 > CAP) {
         all->failed = 1;
         return;
@@ -86,7 +90,7 @@ static void takeOffAll(WCHAR *native, size_t used, Joints *all) {
         native[used] = '\\';
         wcscpy(native + used + 1, f.cFileName);
         if (!(f.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-            takeOffAll(native, used + 1 + wcslen(f.cFileName), all);
+            takeOffAll(native, used + 1 + wcslen(f.cFileName), all, depth + 1);
         else if (f.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)
             all->failed |= !takeOff(native, all);
         else if (f.dwReserved0 != IO_REPARSE_TAG_SYMLINK)
@@ -113,9 +117,10 @@ static void putBack(Joints *all, int restore) {
     ZeroMemory(all, sizeof *all);
 }
 // A program file that is loaded cannot be written, although nobody has it open.
-static int loadedFile(WCHAR *native, size_t used, WCHAR *name, int cap) {
+static int loadedFile(WCHAR *native, size_t used, WCHAR *name, int cap, unsigned depth) {
     WIN32_FIND_DATAW f;
     int hit = 0;
+    if (depth == CLEAN_TREE_DEPTH) return -1;
     if (used + 300 > CAP)
         return 0;
     wcscpy(native + used, L"\\*");
@@ -132,7 +137,7 @@ static int loadedFile(WCHAR *native, size_t used, WCHAR *name, int cap) {
         native[used] = '\\';
         wcscpy(native + used + 1, f.cFileName);
         if (dir) {
-            hit = loadedFile(native, used + 1 + wcslen(f.cFileName), name, cap);
+            hit = loadedFile(native, used + 1 + wcslen(f.cFileName), name, cap, depth + 1);
             continue;
         }
         HANDLE file = CreateFileW(native, FILE_WRITE_DATA, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -168,9 +173,9 @@ static int heldNow(const WCHAR *path, WCHAR *name, int cap) {
         } else
             held = 0;
         if (held || p[-1] == '\\')
-            held |= heldFile(a, used, name, cap, &left);
+            held |= heldFile(a, used, name, cap, &left, 0);
         if (!held)
-            held = loadedFile(a, used, name, cap);
+            held = loadedFile(a, used, name, cap, 0);
     }
     free(a);
     free(b);
@@ -233,7 +238,10 @@ static void removeTree(Cut *c, int kind) {
         fellTest(1, was);
     if (!why && (protectedPath(was->path) || !validPath(was->path, &folder, 0, 1) || (was->repo->main && within_(was->repo->main, was->path)) || !linkedBothWays(&c->fresh)))
         why = L"Its path is protected or leads through a link";
-    if (!why && heldNow(was->path, name, len(name))) {
+    int inUse = why ? 0 : heldNow(was->path, name, len(name));
+    if (inUse < 0)
+        why = cleanTooDeep;
+    else if (inUse) {
         swprintf(s, len(s), *name ? L"In use: %.70ls is open in a program. Close it and try again" : L"In use: a program works in this folder. Close it and try again", name);
         why = s;
     }
@@ -244,12 +252,13 @@ static void removeTree(Cut *c, int kind) {
     Joints joints = {0};
     WCHAR *native = malloc((CAP + 16) * sizeof(WCHAR)), *path = forGit(was->path);
     if (native && path && nativePath(was->path, native, CAP + 16))
-        takeOffAll(native, wcslen(native), &joints);
+        takeOffAll(native, wcslen(native), &joints, 0);
     else
         joints.failed = 1;
     if (joints.failed) {
+        int tooDeep = joints.failed == 2;
         putBack(&joints, 1);
-        cutDone(c, X_SKIPPED, L"It holds a link that Luma could not take off safely");
+        cutDone(c, X_SKIPPED, tooDeep ? cleanTooDeep : L"It holds a link that Luma could not take off safely");
     } else {
         Reply r;
         int bad = 0; // Git looks into the worktree by itself before it removes it, so its filters have to be off here too.
@@ -379,7 +388,10 @@ static void slimPart(Cut *c, const Tree *t) { // t: the worktree as it is now.
         why = binRefuses(toss);
     }
     WCHAR name[100], held[200];
-    if (!why && heldNow(path, name, len(name))) {
+    int inUse = why ? 0 : heldNow(path, name, len(name));
+    if (inUse < 0)
+        why = cleanTooDeep;
+    else if (inUse) {
         swprintf(held, len(held), *name ? L"In use: %.70ls is open in a program" : L"In use: a program works in this folder", name);
         why = held;
     }
