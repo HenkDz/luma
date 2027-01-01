@@ -592,8 +592,10 @@ typedef struct {
 } FindTerm;
 typedef struct {
     WCHAR words[2200], rank[1100], fts[4096];
+    WCHAR pathSeed[1100], parentPath[CAP];
     const WCHAR *firstWord;
-    int count, directory;
+    sqlite3_int64 lastParent;
+    int count, directory, volume;
     FindTerm terms[512];
 } FindFilter;
 static const struct {
@@ -612,6 +614,7 @@ static int findPrefix(const WCHAR *s, const WCHAR *prefix) {
 static void findParse(FindFilter *f, const WCHAR *query) {
     WCHAR *out = f->words;
     const WCHAR *at = query;
+    f->volume = -1;
     while (*at && f->count < len(f->terms)) {
         while (*at && iswspace(*at))
             at++;
@@ -671,6 +674,20 @@ static void findParse(FindFilter *f, const WCHAR *query) {
             for (WCHAR *slash = s; *slash; slash++)
                 if (*slash == '/')
                     *slash = '\\';
+            if (s[0] >= 'a' && s[0] <= 'z' && s[1] == ':')
+                f->volume = s[0] - 'a';
+            if (!*f->pathSeed && !wcspbrk(s, L"*?")) {
+                const WCHAR *end = s + wcslen(s);
+                while (end > s && end[-1] == '\\')
+                    end--;
+                const WCHAR *start = end;
+                while (start > s && start[-1] != '\\')
+                    start--;
+                if (start > s && end > start) {
+                    wmemcpy(f->pathSeed, start, end - start);
+                    f->pathSeed[end - start] = 0;
+                }
+            }
         } else if (wcspbrk(s, L"*?"))
             k = FIND_PATTERN;
         f->terms[f->count++] = (FindTerm){s, k, limit};
@@ -770,13 +787,18 @@ static void findMatch(sqlite3_context *ctx, int argc, sqlite3_value **v) {
         case FIND_PATTERN: ok = findGlob(name, s); break;
         case FIND_PATH:
             if (!pathReady) {
-                const WCHAR *path = sqlite3_value_text16(v[1]);
-                if (!path) {
-                    ok = 0;
-                    break;
+                sqlite3_int64 parent = sqlite3_value_int64(v[6]);
+                if (f->lastParent != parent) {
+                    const WCHAR *path = sqlite3_value_text16(v[1]);
+                    if (!path) {
+                        ok = 0;
+                        break;
+                    }
+                    findFold(path, f->parentPath, CAP);
+                    f->lastParent = parent;
                 }
-                findFold(path, folded, CAP);
-                size_t n = wcslen(folded);
+                size_t n = wcslen(f->parentPath);
+                wmemcpy(folded, f->parentPath, n + 1);
                 if (n && n + wcslen(name) + 2 < CAP) {
                     if (folded[n - 1] != '\\')
                         folded[n++] = '\\';
@@ -868,7 +890,8 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
         return;
     }
     sqlite3_create_collation(s, "filename", SQLITE_UTF16, NULL, findCollate);
-    sqlite3_create_function(s, "match_entry", 6, SQLITE_UTF16, f, findMatch, NULL, NULL);
+    f->lastParent = 0;
+    sqlite3_create_function(s, "match_entry", 7, SQLITE_UTF16, f, findMatch, NULL, NULL);
     sqlite3_create_function(s, "rank_entry", 1, SQLITE_UTF16 | SQLITE_DETERMINISTIC, f, findRank, NULL, NULL);
     int back = anchor->pageDirection < 0;
     FindBoundary boundary = {{anchor->name, anchor->folder, anchor->size, anchor->changed, 0, anchor->rank},
@@ -878,28 +901,48 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
     sqlite3_progress_handler(s, 512, findAbort, &p->serial);
     static const char *const orders[] = {"7", "e.name COLLATE filename", "d.path COLLATE filename", "e.size", "e.changed"};
     sqlite3_stmt *q = NULL;
-    char sql[820];
-    for (int fts = *f->fts != 0; fts >= 0 && !q; fts--) {
+    char sql[1300], area[420];
+    WCHAR seedGram[6] = L"";
+    if (wcslen(f->pathSeed) >= 3) {
+        const WCHAR *p = f->pathSeed;
+        if (p[0] >= 32 && p[0] <= 126 && p[1] >= 32 && p[1] <= 126 && p[2] >= 32 && p[2] <= 126 &&
+            p[0] != '"' && p[1] != '"' && p[2] != '"')
+            swprintf(seedGram, len(seedGram), L"\"%.3ls\"", p);
+    }
+    for (int fts = *f->fts || *seedGram; fts >= 0 && !q; fts--) {
+        *area = 0;
+        if (*f->pathSeed)
+            snprintf(area, len(area),
+                "WITH RECURSIVE area(id) AS (SELECT seed.id FROM entry seed %s"
+                " WHERE substr(seed.label,1,length(?3))=?3"
+                " UNION SELECT child.id FROM area JOIN entry child ON child.parent=area.id)"
+                " ",
+                fts && *seedGram ? "JOIN names ON seed.id=names.rowid AND names MATCH ?4" : "");
         snprintf(sql, len(sql),
-                 "SELECT e.name,d.path,e.size,e.changed,e.dir,e.id,rank_entry(e.label)"
-                 " FROM entry e JOIN entry d ON d.id=e.parent %s"
+                 "%sSELECT e.name,d.path,e.size,e.changed,e.dir,e.id,rank_entry(e.label)"
+                 " FROM %s JOIN entry d ON d.id=e.parent %s"
                  " WHERE 1 %s %s %s %s"
                  " ORDER BY %s %s,e.name COLLATE filename %s,d.path COLLATE filename %s,"
                  " e.name COLLATE binary %s,d.path COLLATE binary %s LIMIT %d;",
-                 fts ? "JOIN names ON e.id=names.rowid AND names MATCH ?1" : "",
+                 area, *area ? "area JOIN entry e ON e.id=area.id" : "entry e",
+                 fts && *f->fts ? "JOIN names ON e.id=names.rowid AND names MATCH ?1" : "",
                  f->firstWord ? "AND instr(e.label,?2)>0" : "",
                  f->directory < 0 ? "" : f->directory ? "AND e.dir=1" : "AND e.dir=0",
                  f->count == 1 && (f->firstWord || f->directory >= 0) ? "" :
-                     "AND match_entry(e.label,d.path,e.size,e.changed,e.dir,e.name)",
+                     "AND match_entry(e.label,d.path,e.size,e.changed,e.dir,e.name,e.parent)",
                  anchor->pageDirection ? "AND after_entry(e.name,d.path,e.size,e.changed,rank_entry(e.label))" : "",
                  orders[order], (reverse ^ back) ? "DESC" : "ASC",
                  ((order == 1 && reverse) ^ back) ? "DESC" : "ASC", back ? "DESC" : "ASC",
                  back ? "DESC" : "ASC", back ? "DESC" : "ASC", FIND_PAGE + 1);
         q = findPrepare(s, sql);
-        if (q && fts)
+        if (q && fts && *f->fts)
             findBind(q, 1, f->fts);
         if (q && f->firstWord)
             findBind(q, 2, f->firstWord);
+        if (q && *area)
+            findBind(q, 3, f->pathSeed);
+        if (q && fts && *seedGram)
+            findBind(q, 4, seedGram);
     }
     int step = SQLITE_DONE;
     while (q && (step = sqlite3_step(q)) == SQLITE_ROW && !findAbort(&p->serial)) {
@@ -959,7 +1002,8 @@ static DWORD WINAPI findQueries(void *unused) {
         FindFilter f = {0};
         findParse(&f, task.query);
         for (int i = 0; i < 26 && !findAbort(&p->serial); i++)
-            if ((task.drive < 0 || task.drive == i) && findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL)
+            if ((task.drive < 0 || task.drive == i) && (f.volume < 0 || f.volume == i) &&
+                findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL)
                 findReadDrive(p, &f, i, task.order, task.reverse, &task.anchor);
         if (task.anchor.pageDirection < 0) {
             for (int i = 0, j = p->count - 1; i < j; i++, j--) {

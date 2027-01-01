@@ -55,6 +55,8 @@ static unsigned findCheck(const WCHAR *folder) {
         !findCheckQuery(0, L"emoji-?.txt", 0, 1, L"emoji-\U0001f431.txt") ||
         !findCheckQuery(0, L">3b newer:1d doc:", 1, 5, NULL) ||
         !findCheckQuery(0, L"path:photos jpg tabby", 0, 1, L"tabby-cat.jpg") ||
+        !findCheckQuery(0, L"\\photos\\cat", 0, 2, L"cat.pdf") ||
+        !findCheckQuery(0, L"\\photos\\", 0, 7, NULL) ||
         !findCheckQuery(0, L"nonesuch-97ZZ45", 0, 0, NULL))
         return 84;
     swprintf(path, len(path), L"%ls\\before.txt", photos);
