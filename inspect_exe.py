@@ -8,6 +8,7 @@ data = path.read_bytes()
 bad = []
 # Part of Windows itself. Anything else, such as VCRUNTIME140.dll, would have to be installed first.
 SYSTEM = {'user32', 'shell32', 'comctl32', 'gdi32', 'ole32', 'shlwapi', 'dwrite', 'dwmapi', 'oleacc', 'oleaut32', 'advapi32', 'cabinet', 'kernel32', 'bcrypt', 'version'}
+SYSTEM.add('winsqlite3')
 u16 = lambda o: struct.unpack_from('<H', data, o)[0]
 u32 = lambda o: struct.unpack_from('<I', data, o)[0]
 pe = u32(60)
@@ -50,7 +51,7 @@ for s in plain:
     if re.search(r'(?i)\w\.pdb\b', s): bad.append('names a debug file')
 # The test options of the updater must not be in here, and it must know no addresses but GitHub's. The test program next to it
 # shows that this search finds them when they are there.
-MARKS = ['--rig', '--answers', 'X-Test-Host', '127.0.0.1', 'LumaRig']
+MARKS = ['--rig', '--answers', '--find-check', 'X-Test-Host', '127.0.0.1', 'LumaRig']
 both = plain[0] + plain[1] + plain[2]
 for mark in MARKS:
     if mark in both: bad.append(f'has the test option {mark}')

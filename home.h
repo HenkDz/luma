@@ -96,6 +96,8 @@ static void drawHome(Box win) {
     float w = wide(win), h = tall(win);
     int low = h < F(660);
     float y = low ? F(56) : max(F(84), h * .17f), first = y + F(low ? 88 : 104);
+    if (!testing && y < F(108))
+        first += F(108) - y, y = F(108);
     // The far ridge follows the first row of drives, so the sun always stands clear above it.
     scene(&homeScene, win, w > F(900) ? .76f : .82f, .92f, (first + F(26)) / h);
     float side = max(F(32), (w - F(980)) / 2), l = side, r = w - side;

@@ -15,6 +15,7 @@ for($i=0;$i -lt 100;$i++){
 Write-Output "Generated 10,000 test files under $fixture"
 ./LumaBench.exe --bench 1000000
 ./LumaBench.exe --bench $fixture
+./LumaBench.exe --find-check "$fixture-find"
 # Shared space, saved scans, damaged files and comparisons. Everything stays inside the folder given.
 function Start-Test($test,$part){
   # Cleanup never suggests project folders inside AppData, where the temp folder is, so its tests run beside the program.

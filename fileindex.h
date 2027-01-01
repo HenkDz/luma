@@ -1,0 +1,1001 @@
+// Search owns its database and never borrows a tree. One writer, one cancellable reader.
+#define FIND_DONE (WM_APP + 52)
+#define FIND_CHANGED (WM_APP + 53)
+#define FIND_PAGE 512
+enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTIAL, FIND_ERROR };
+static volatile LONG findState[26], findSerial, findClosing;
+static WCHAR findHome[600];
+static HANDLE findWake, findWriter, findReader;
+static int findDrive = -1, findOrder, findReverse;
+static DWORD findMask;
+static SRWLOCK findGate = SRWLOCK_INIT;
+typedef struct {
+    WCHAR *name, *folder;
+    Q size;
+    U changed;
+    int dir, rank;
+} FindRow;
+typedef struct {
+    WCHAR name[300], folder[CAP];
+    Q size;
+    U changed;
+    int rank, pageDirection;
+} FindAnchor;
+static struct {
+    WCHAR query[1100];
+    int drive, order, reverse;
+    LONG serial;
+    FindAnchor anchor;
+} findJob;
+typedef struct {
+    LONG serial;
+    int count, more, back, error;
+    FindRow row[FIND_PAGE + 1];
+} FindPage;
+static void freeFindPage(FindPage *p) {
+    if (p) {
+        for (int i = 0; i < p->count; i++) {
+            free(p->row[i].name);
+            free(p->row[i].folder);
+        }
+        free(p);
+    }
+}
+static int findSQL(sqlite3 *s, const char *sql) { return sqlite3_exec(s, sql, NULL, NULL, NULL) == SQLITE_OK; }
+static sqlite3_stmt *findPrepare(sqlite3 *s, const char *sql) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_prepare_v2(s, sql, -1, &q, NULL);
+    return q;
+}
+static void findBind(sqlite3_stmt *q, int k, const WCHAR *value) {
+    sqlite3_bind_text16(q, k, value, -1, SQLITE_TRANSIENT);
+}
+static int findWrite(sqlite3_stmt *q) {
+    int ok = sqlite3_step(q) == SQLITE_DONE;
+    sqlite3_reset(q);
+    return ok;
+}
+static int findAbort(void *serial) {
+    return findClosing || (serial && findSerial != *(LONG *)serial);
+}
+static void findFold(const WCHAR *s, WCHAR *out, int cap) {
+    if (!LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s, -1, out, cap, NULL, NULL, 0))
+        lstrcpynW(out, s, cap);
+}
+static sqlite3 *findOpen(int drive, int writing) {
+    WCHAR path[650];
+    swprintf(path, len(path), L"%ls\\%c.sqlite", findHome, 'A' + drive);
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return NULL;
+    char name[2600];
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, name, len(name), NULL, NULL))
+        return NULL;
+    sqlite3 *s = NULL;
+    int mode = writing ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY;
+    if (sqlite3_open_v2(name, &s, mode | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
+        sqlite3_close(s);
+        return NULL;
+    }
+    sqlite3_busy_timeout(s, 200);
+    if (!findSQL(s, writing ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192;"
+                            : "PRAGMA cache_size=-1024; PRAGMA temp_store=FILE; PRAGMA query_only=ON;")) {
+        sqlite3_close(s);
+        return NULL;
+    }
+    return s;
+}
+static void findStatus(int drive, int status) {
+    LONG previous = InterlockedExchange(findState + drive, status);
+    PostMessageW(app, FIND_CHANGED, previous != status, 0);
+}
+static Q findTicks(FILETIME t) { return ((Q)t.dwHighDateTime << 32) | t.dwLowDateTime; }
+
+typedef struct {
+    sqlite3 *db;
+    sqlite3_stmt *put, *since, *list, *pending, *expired, *erase, *stamp;
+    int partial;
+} FindBuild;
+static void findEndBuild(FindBuild *b) {
+    sqlite3_finalize(b->put);
+    sqlite3_finalize(b->since);
+    sqlite3_finalize(b->list);
+    sqlite3_finalize(b->pending);
+    sqlite3_finalize(b->expired);
+    sqlite3_finalize(b->erase);
+    sqlite3_finalize(b->stamp);
+}
+static int findBeginBuild(FindBuild *b, sqlite3 *s) {
+    b->db = s;
+    if (!findSQL(s,
+        "CREATE TABLE IF NOT EXISTS volume(serial INTEGER);"
+        "CREATE TABLE IF NOT EXISTS coverage(complete INTEGER,partial INTEGER);"
+        "CREATE TABLE IF NOT EXISTS entry(id INTEGER PRIMARY KEY,parent INTEGER NOT NULL,name TEXT NOT NULL,"
+        " label TEXT NOT NULL,size INTEGER NOT NULL,changed INTEGER NOT NULL,dir INTEGER NOT NULL,"
+        " path TEXT, stamp INTEGER NOT NULL,seen INTEGER NOT NULL, UNIQUE(parent,name));"
+        "CREATE UNIQUE INDEX IF NOT EXISTS folders ON entry(path) WHERE path IS NOT NULL;"
+        "CREATE INDEX IF NOT EXISTS pending ON entry(id) WHERE path IS NOT NULL AND stamp=-1;"
+        "CREATE TEMP TABLE IF NOT EXISTS sized(id INTEGER PRIMARY KEY);"
+        "CREATE TRIGGER IF NOT EXISTS folder_replaced AFTER UPDATE OF dir ON entry WHEN old.dir=1 AND new.dir=0 BEGIN"
+        " DELETE FROM entry WHERE id IN (WITH RECURSIVE gone(id) AS (SELECT id FROM entry WHERE parent=old.id"
+        " UNION ALL SELECT e.id FROM entry e JOIN gone g ON e.parent=g.id) SELECT id FROM gone); END;"))
+        return 0;
+    // Older Windows builds may ship SQLite without the trigram tokenizer.
+    findSQL(s, "CREATE VIRTUAL TABLE IF NOT EXISTS names USING fts5(label,content='entry',content_rowid='id',"
+               "tokenize='trigram case_sensitive 1',detail=none);"
+               "CREATE TRIGGER IF NOT EXISTS names_insert AFTER INSERT ON entry BEGIN"
+               " INSERT INTO names(rowid,label) VALUES(new.id,new.label); END;"
+               "CREATE TRIGGER IF NOT EXISTS names_remove AFTER DELETE ON entry BEGIN"
+               " INSERT INTO names(names,rowid,label) VALUES('delete',old.id,old.label); END;");
+    b->put = findPrepare(s,
+        "INSERT INTO entry(parent,name,label,size,changed,dir,path,stamp,seen) VALUES(?,?,?,?,?,?,?,-1,1)"
+        " ON CONFLICT(parent,name) DO UPDATE SET size=CASE WHEN entry.dir=1 AND excluded.dir=1 THEN entry.size ELSE excluded.size END,"
+        " changed=excluded.changed,seen=1,"
+        " stamp=CASE WHEN entry.dir=excluded.dir THEN entry.stamp ELSE -1 END, dir=excluded.dir,path=excluded.path;");
+    b->since = findPrepare(s, "UPDATE entry SET seen=0 WHERE parent=?");
+    b->expired = findPrepare(s,
+        "WITH RECURSIVE gone(id) AS (SELECT id FROM entry WHERE parent=? AND seen=0"
+        " UNION ALL SELECT e.id FROM entry e JOIN gone g ON e.parent=g.id)"
+        " DELETE FROM entry WHERE id IN gone;");
+    b->erase = findPrepare(s,
+        "WITH RECURSIVE gone(id) AS (SELECT id FROM entry WHERE path=? AND parent<>0"
+        " UNION ALL SELECT e.id FROM entry e JOIN gone g ON e.parent=g.id)"
+        " DELETE FROM entry WHERE id IN gone;");
+    b->list = findPrepare(s, "SELECT id,path,stamp FROM entry WHERE id>? AND path IS NOT NULL ORDER BY id LIMIT 1");
+    b->pending = findPrepare(s, "SELECT id,path,stamp FROM entry WHERE id>? AND path IS NOT NULL AND stamp=-1 ORDER BY id LIMIT 1");
+    b->stamp = findPrepare(s, "UPDATE entry SET stamp=? WHERE id=?");
+    return b->put && b->since && b->expired && b->erase && b->list && b->pending && b->stamp;
+}
+static int findSaveItem(FindBuild *b, sqlite3_int64 parent, const WCHAR *name, const WCHAR *path,
+                        int dir, Q size, Q changed) {
+    WCHAR label[300];
+    findFold(name, label, len(label));
+    sqlite3_stmt *q = b->put;
+    sqlite3_bind_int64(q, 1, parent);
+    findBind(q, 2, name);
+    findBind(q, 3, label);
+    sqlite3_bind_int64(q, 4, size);
+    sqlite3_bind_int64(q, 5, minutesOf(changed));
+    sqlite3_bind_int(q, 6, dir);
+    if (dir)
+        findBind(q, 7, path);
+    else
+        sqlite3_bind_null(q, 7);
+    return findWrite(q);
+}
+static int findFolder(FindBuild *b, sqlite3_int64 id, const WCHAR *path, Q stamp) {
+    WCHAR native[CAP + 16], child[CAP];
+    if (!nativePath(path, native, len(native)))
+        return 0;
+    HANDLE h = CreateFileW(native, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    if (h == INVALID_HANDLE_VALUE ||
+        !GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag) ||
+        (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+        b->partial = 1;
+        sqlite3_bind_int64(b->stamp, 1, -2);
+        sqlite3_bind_int64(b->stamp, 2, id);
+        return findWrite(b->stamp);
+    }
+    sqlite3_bind_int64(b->since, 1, id);
+    int ok = findWrite(b->since), complete = 1;
+    BYTE buffer[65536] __attribute__((aligned(8)));
+    const int prefix = (int)wcslen(path);
+    while (ok && !findClosing) {
+        if (!GetFileInformationByHandleEx(h, FileFullDirectoryInfo, buffer, sizeof buffer)) {
+            if (GetLastError() != ERROR_NO_MORE_FILES && GetLastError() != ERROR_FILE_NOT_FOUND)
+                b->partial = 1, complete = 0;
+            break;
+        }
+        FILE_FULL_DIR_INFO *item = (FILE_FULL_DIR_INFO *)buffer;
+        for (;;) {
+            int n = item->FileNameLength / sizeof(WCHAR);
+            const WCHAR *name = item->FileName;
+            int dir = !!(item->FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+            if (n && n < 300 && prefix + n + 2 < CAP &&
+                !(n <= 2 && name[0] == '.' && (n == 1 || name[1] == '.')) &&
+                !(item->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                wcscpy(child, path);
+                int at = prefix;
+                if (child[at - 1] != '\\')
+                    child[at++] = '\\';
+                wmemcpy(child + at, name, n);
+                child[at + n] = 0;
+                if (CompareStringOrdinal(child, -1, findHome, -1, TRUE) != CSTR_EQUAL)
+                    ok = findSaveItem(b, id, child + at, child, dir, dir ? 0 : item->EndOfFile.QuadPart,
+                                      item->LastWriteTime.QuadPart);
+            }
+            if (!ok || !item->NextEntryOffset)
+                break;
+            item = (FILE_FULL_DIR_INFO *)((BYTE *)item + item->NextEntryOffset);
+        }
+    }
+    CloseHandle(h);
+    sqlite3_bind_int64(b->expired, 1, id);
+    sqlite3_bind_int64(b->stamp, 1, stamp);
+    sqlite3_bind_int64(b->stamp, 2, id);
+    if (!ok || findClosing || (complete && (!findWrite(b->expired) || !findWrite(b->stamp))))
+        return 0;
+    if (!complete) {
+        sqlite3_bind_int64(b->stamp, 1, -2);
+        sqlite3_bind_int64(b->stamp, 2, id);
+        if (!findWrite(b->stamp))
+            return 0;
+    }
+    sqlite3_stmt *sized = findPrepare(b->db, "INSERT OR IGNORE INTO sized VALUES(?);");
+    sqlite3_bind_int64(sized, 1, id);
+    ok = findWrite(sized);
+    sqlite3_finalize(sized);
+    return ok;
+}
+static int findTotals(FindBuild *b) {
+    if (!findSQL(b->db, "WITH RECURSIVE ancestors(id) AS (SELECT id FROM sized UNION "
+                        "SELECT e.parent FROM entry e JOIN ancestors a ON e.id=a.id WHERE e.parent<>0)"
+                        " INSERT OR IGNORE INTO sized SELECT id FROM ancestors;"))
+        return 0;
+    sqlite3_stmt *list = findPrepare(b->db, "SELECT id FROM sized ORDER BY id DESC;");
+    sqlite3_stmt *size = findPrepare(b->db, "UPDATE entry SET size=(SELECT coalesce(total(size),0)"
+                                           " FROM entry WHERE parent=?) WHERE id=?;");
+    int step, ok = list && size;
+    while (ok && (step = sqlite3_step(list)) == SQLITE_ROW) {
+        sqlite3_int64 id = sqlite3_column_int64(list, 0);
+        sqlite3_bind_int64(size, 1, id);
+        sqlite3_bind_int64(size, 2, id);
+        ok = !findClosing && findWrite(size);
+    }
+    sqlite3_finalize(list);
+    sqlite3_finalize(size);
+    return ok && step == SQLITE_DONE;
+}
+static int findWalkSome(FindBuild *b, int offline, double until) {
+    sqlite3_int64 id = 0;
+    sqlite3_stmt *list = offline ? b->list : b->pending;
+    while (!findClosing) {
+        sqlite3_bind_int64(list, 1, id);
+        int step = sqlite3_step(list);
+        if (step != SQLITE_ROW) {
+            sqlite3_reset(list);
+            return step == SQLITE_DONE && findTotals(b);
+        }
+        id = sqlite3_column_int64(list, 0);
+        sqlite3_int64 before = sqlite3_column_int64(list, 2);
+        WCHAR folder[CAP], native[CAP + 16];
+        lstrcpynW(folder, sqlite3_column_text16(list, 1), CAP);
+        sqlite3_reset(list);
+        WIN32_FILE_ATTRIBUTE_DATA data;
+        if (!nativePath(folder, native, len(native)) || !GetFileAttributesExW(native, GetFileExInfoStandard, &data)) {
+            if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) {
+                findBind(b->erase, 1, folder);
+                if (!findWrite(b->erase))
+                    return 0;
+            } else {
+                b->partial = 1;
+                sqlite3_bind_int64(b->stamp, 1, -2);
+                sqlite3_bind_int64(b->stamp, 2, id);
+                if (!findWrite(b->stamp))
+                    return 0;
+            }
+        } else if ((data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
+            findBind(b->erase, 1, folder);
+            if (!findWrite(b->erase))
+                return 0;
+        } else if (before != (sqlite3_int64)findTicks(data.ftLastWriteTime) &&
+                   !findFolder(b, id, folder, findTicks(data.ftLastWriteTime)))
+            return 0;
+        if (until && now() >= until)
+            return findTotals(b) ? 2 : 0;
+    }
+    return 0;
+}
+static int findWalk(FindBuild *b, int offline) { return findWalkSome(b, offline, 0); }
+
+typedef struct {
+    HANDLE handle, journal;
+    OVERLAPPED watch;
+    BYTE *buffer;
+    DWORD volume;
+    int ready, cold, lost;
+} FindVolume;
+#define FIND_WATCH_BYTES (512 * 1024)
+static int findArm(FindVolume *v) {
+    ResetEvent(v->watch.hEvent);
+    return ReadDirectoryChangesW(v->handle, v->buffer, FIND_WATCH_BYTES, TRUE,
+                                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                                 FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+                                 NULL, &v->watch, NULL);
+}
+static int findInitVolume(FindVolume *v, int drive) {
+    WCHAR root[] = {'A' + drive, ':', '\\', 0};
+    WCHAR fs[24];
+    if (!GetVolumeInformationW(root, NULL, 0, &v->volume, NULL, NULL, fs, len(fs)))
+        return 0;
+    if (!wcscmp(fs, L"NTFS")) {
+        WCHAR volume[] = {'\\', '\\', '.', '\\', 'A' + drive, ':', 0};
+        v->journal = CreateFileW(volume, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING, 0, NULL);
+    }
+    v->watch.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    v->buffer = malloc(FIND_WATCH_BYTES);
+    v->handle = CreateFileW(root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    return v->watch.hEvent && v->buffer && v->handle != INVALID_HANDLE_VALUE && findArm(v);
+}
+static int findVolumeCurrent(sqlite3 *s, DWORD id) {
+    sqlite3_stmt *q = findPrepare(s, "SELECT serial FROM volume");
+    int yes = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int64(q, 0) == id;
+    sqlite3_finalize(q);
+    return yes;
+}
+static int findCoverage(sqlite3 *s, int *partial) {
+    sqlite3_stmt *q = findPrepare(s, "SELECT complete,partial FROM coverage;");
+    int complete = 0;
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        complete = sqlite3_column_int(q, 0);
+        *partial = sqlite3_column_int(q, 1);
+    }
+    sqlite3_finalize(q);
+    return complete;
+}
+static int findJournalHead(FindVolume *v, USN_JOURNAL_DATA_V0 *info) {
+    DWORD size;
+    return v->journal && v->journal != INVALID_HANDLE_VALUE &&
+           DeviceIoControl(v->journal, FSCTL_QUERY_USN_JOURNAL, NULL, 0, info, sizeof *info, &size, NULL) &&
+           size >= sizeof *info;
+}
+static int findJournalRead(FindBuild *b, FindVolume *v, Q journal, USN next, USN through) {
+    READ_USN_JOURNAL_DATA_V1 call = { .StartUsn = next, .UsnJournalID = journal, .MinMajorVersion = 2, .MaxMajorVersion = 2,
+        .ReasonMask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME |
+                      USN_REASON_RENAME_NEW_NAME | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION |
+                      USN_REASON_DATA_OVERWRITE | USN_REASON_BASIC_INFO_CHANGE };
+    BYTE buffer[65536] __attribute__((aligned(8)));
+    sqlite3_stmt *touch = findPrepare(b->db, "UPDATE entry SET stamp=-1 WHERE path=? AND stamp<>-1;");
+    int ok = touch != NULL;
+    Q last = 0;
+    while (ok && call.StartUsn < through && !findClosing) {
+        DWORD size = 0;
+        ok = DeviceIoControl(v->journal, FSCTL_READ_USN_JOURNAL, &call, sizeof call, buffer, sizeof buffer, &size, NULL)
+             && size >= sizeof(USN) && *(USN *)buffer > call.StartUsn;
+        if (!ok)
+            break;
+        for (DWORD at = sizeof(USN); ok && at < size;) {
+            USN_RECORD_V2 *r = (USN_RECORD_V2 *)(buffer + at);
+            if (size - at < offsetof(USN_RECORD_V2, FileName) || r->MajorVersion != 2 ||
+                r->RecordLength < offsetof(USN_RECORD_V2, FileName) || r->RecordLength > size - at) {
+                ok = 0;
+                break;
+            }
+            at += r->RecordLength;
+            if (r->Usn >= through || last == r->ParentFileReferenceNumber)
+                continue;
+            last = r->ParentFileReferenceNumber;
+            FILE_ID_DESCRIPTOR id = {.dwSize = sizeof id, .Type = FileIdType, .FileId.QuadPart = last};
+            HANDLE h = OpenFileById(v->journal, &id, FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+            if (h != INVALID_HANDLE_VALUE) {
+                WCHAR path[CAP];
+                DWORD n = GetFinalPathNameByHandleW(h, path, CAP, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+                CloseHandle(h);
+                int homeLen = (int)wcslen(findHome);
+                if (n >= 7 && n < CAP && !wcsncmp(path, L"\\\\?\\", 4) && path[5] == ':' &&
+                    !(n >= homeLen + 4 && !_wcsnicmp(path + 4, findHome, homeLen) &&
+                      (!path[homeLen + 4] || path[homeLen + 4] == '\\'))) {
+                    findBind(touch, 1, path + 4);
+                    ok = findWrite(touch);
+                }
+            } else if (GetLastError() == ERROR_ACCESS_DENIED)
+                b->partial = 1;
+        }
+        call.StartUsn = *(USN *)buffer;
+    }
+    sqlite3_finalize(touch);
+    return ok && !findClosing;
+}
+static int findSync(int drive, FindVolume *v, int full) {
+    sqlite3 *s = findOpen(drive, 1);
+    if (!s)
+        return FIND_ERROR;
+    sqlite3_progress_handler(s, 4096, findAbort, NULL);
+    FindBuild b = {0};
+    int ok = findBeginBuild(&b, s) && findSQL(s, "BEGIN IMMEDIATE;");
+    WCHAR root[] = {'A' + drive, ':', '\\', 0};
+    USN_JOURNAL_DATA_V0 journal;
+    int hasJournal = findJournalHead(v, &journal);
+    if (ok && !findVolumeCurrent(s, v->volume)) {
+        ok = findSQL(s, "DELETE FROM entry; DELETE FROM volume; DELETE FROM coverage; DROP TABLE IF EXISTS journal;") &&
+             findSaveItem(&b, 0, root, root, 1, 0, 0);
+        sqlite3_stmt *q = findPrepare(s, "INSERT INTO volume VALUES(?)");
+        sqlite3_bind_int64(q, 1, v->volume);
+        ok = ok && findWrite(q);
+        sqlite3_finalize(q);
+    }
+    if (ok && full)
+        ok = findSQL(s, "UPDATE entry SET stamp=-1 WHERE path IS NOT NULL;");
+    int cold = !findCoverage(s, &b.partial);
+    int replayed = 0;
+    if (ok && hasJournal && !full && !cold) {
+        sqlite3_stmt *q = findPrepare(s, "SELECT id,next FROM journal;");
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            Q id = sqlite3_column_int64(q, 0);
+            USN next = sqlite3_column_int64(q, 1);
+            if (id == journal.UsnJournalID && next >= max(journal.FirstUsn, journal.LowestValidUsn) && next <= journal.NextUsn)
+                replayed = findJournalRead(&b, v, id, next, journal.NextUsn);
+        }
+        sqlite3_finalize(q);
+    }
+    double deadline = cold ? now() + 420 : 0;
+    int done = ok ? findWalkSome(&b, !full && !cold && !replayed, deadline) : 0;
+    ok = done && findSQL(s, "DELETE FROM coverage;");
+    sqlite3_stmt *coverage = findPrepare(s, "INSERT INTO coverage VALUES(?,?);");
+    sqlite3_bind_int(coverage, 1, done == 1);
+    sqlite3_bind_int(coverage, 2, b.partial);
+    ok = ok && findWrite(coverage);
+    sqlite3_finalize(coverage);
+    if (ok && hasJournal && done == 1) {
+        ok = findSQL(s, "CREATE TABLE IF NOT EXISTS journal(id INTEGER,next INTEGER); DELETE FROM journal;");
+        sqlite3_stmt *q = findPrepare(s, "INSERT INTO journal VALUES(?,?);");
+        sqlite3_bind_int64(q, 1, journal.UsnJournalID);
+        sqlite3_bind_int64(q, 2, journal.NextUsn);
+        ok = ok && findWrite(q);
+        sqlite3_finalize(q);
+    }
+    ok = ok && findSQL(s, "COMMIT;");
+    findEndBuild(&b);
+    sqlite3_close(s);
+    return !ok ? FIND_ERROR : done == 2 ? FIND_BUILDING : b.partial ? FIND_PARTIAL : FIND_READY;
+}
+static int findApply(int drive, FindVolume *v, const BYTE *data, DWORD size) {
+    sqlite3 *s = findOpen(drive, 1);
+    if (!s)
+        return 0;
+    sqlite3_progress_handler(s, 4096, findAbort, NULL);
+    FindBuild b = {0};
+    int ok = findBeginBuild(&b, s) && findVolumeCurrent(s, v->volume) && findSQL(s, "BEGIN IMMEDIATE;");
+    sqlite3_stmt *touch = findPrepare(s, "UPDATE entry SET stamp=-1 WHERE path=? AND stamp<>-1;");
+    int touched = 0;
+    WCHAR path[CAP], previous[CAP] = L"";
+    for (DWORD at = 0; ok && at + offsetof(FILE_NOTIFY_INFORMATION, FileName) <= size;) {
+        const FILE_NOTIFY_INFORMATION *e = (const void *)(data + at);
+        int n = e->FileNameLength / sizeof(WCHAR);
+        if (n < 1 || n >= CAP - 4 || at + offsetof(FILE_NOTIFY_INFORMATION, FileName) + e->FileNameLength > size) {
+            ok = 0;
+            break;
+        }
+        path[0] = 'A' + drive;
+        path[1] = ':';
+        path[2] = '\\';
+        wmemcpy(path + 3, e->FileName, n);
+        path[3 + n] = 0;
+        WCHAR *leaf = wcsrchr(path + 3, '\\');
+        if (leaf)
+            *leaf = 0;
+        else
+            path[3] = 0;
+        int homeLen = (int)wcslen(findHome), pathLen = (int)wcslen(path);
+        if (!(pathLen >= homeLen && !_wcsnicmp(path, findHome, homeLen) &&
+              (!path[homeLen] || path[homeLen] == '\\')) && wcscmp(path, previous)) {
+            findBind(touch, 1, path);
+            ok = findWrite(touch);
+            touched |= sqlite3_changes(s) != 0;
+            wcscpy(previous, path);
+        }
+        if (!e->NextEntryOffset || e->NextEntryOffset > size - at)
+            break;
+        at += e->NextEntryOffset;
+    }
+    sqlite3_finalize(touch);
+    ok = ok && (!touched || v->cold || findWalk(&b, 0)) && findSQL(s, "COMMIT;");
+    findEndBuild(&b);
+    sqlite3_close(s);
+    if (ok && b.partial)
+        InterlockedExchange(findState + drive, FIND_PARTIAL);
+    return ok ? touched ? 1 : 2 : 0;
+}
+static DWORD WINAPI findMaintain(void *unused) {
+    FindVolume volumes[26] = {0};
+    BYTE *batch = malloc(FIND_WATCH_BYTES);
+    for (int i = 0; i < 26 && !findClosing; i++) {
+        if (!(findMask & (1u << i)))
+            continue;
+        FindVolume *v = volumes + i;
+        if (!findInitVolume(v, i)) {
+            findStatus(i, FIND_ERROR);
+            continue;
+        }
+        v->ready = 1;
+        sqlite3 *s = findOpen(i, 0);
+        if (s && findVolumeCurrent(s, v->volume)) {
+            int partial = 0;
+            v->cold = !findCoverage(s, &partial);
+            findStatus(i, v->cold ? FIND_BUILDING : FIND_SAVED);
+        } else
+            v->cold = 1;
+        sqlite3_close(s);
+    }
+    for (int i = 0; i < 26 && !findClosing; i++)
+        if (volumes[i].ready) {
+            int state = findSync(i, volumes + i, 0);
+            volumes[i].ready = state != FIND_ERROR;
+            volumes[i].cold = state == FIND_BUILDING;
+            findStatus(i, state);
+        }
+    while (batch && !findClosing) {
+        for (int i = 0; i < 26 && !findClosing; i++) {
+            FindVolume *v = volumes + i;
+            DWORD size = 0;
+            if (!v->ready || WaitForSingleObject(v->watch.hEvent, 0) != WAIT_OBJECT_0)
+                continue;
+            if (GetOverlappedResult(v->handle, &v->watch, &size, FALSE) && size)
+                memcpy(batch, v->buffer, size);
+            else
+                size = 0;
+            if (!findArm(v)) {
+                v->ready = 0;
+                findStatus(i, FIND_ERROR);
+            } else {
+                int update = size ? findApply(i, v, batch, size) : 0;
+                if (!update && v->cold)
+                    v->lost = 1;
+                else if (!update) {
+                    findStatus(i, FIND_SAVED);
+                    int state = findSync(i, v, 1);
+                    v->ready = state != FIND_ERROR;
+                    findStatus(i, state);
+                } else if (update == 1)
+                    PostMessageW(app, FIND_CHANGED, 0, 0);
+            }
+        }
+        for (int i = 0; i < 26 && !findClosing; i++) {
+            FindVolume *v = volumes + i;
+            if (!v->ready || !v->cold)
+                continue;
+            int state = findSync(i, v, 0);
+            v->ready = state != FIND_ERROR;
+            v->cold = state == FIND_BUILDING;
+            if (v->lost && v->ready && !v->cold) {
+                findStatus(i, FIND_SAVED);
+                state = findSync(i, v, 0);
+            }
+            findStatus(i, state);
+        }
+        Sleep(200);
+    }
+    for (int i = 0; i < 26; i++) {
+        FindVolume *v = volumes + i;
+        if (v->handle && v->handle != INVALID_HANDLE_VALUE) {
+            DWORD bytes;
+            CancelIoEx(v->handle, &v->watch);
+            GetOverlappedResult(v->handle, &v->watch, &bytes, TRUE);
+            CloseHandle(v->handle);
+        }
+        if (v->watch.hEvent)
+            CloseHandle(v->watch.hEvent);
+        if (v->journal && v->journal != INVALID_HANDLE_VALUE)
+            CloseHandle(v->journal);
+        free(v->buffer);
+    }
+    free(batch);
+    return 0;
+}
+
+extern Q lens_search_amount(const char *, size_t);
+extern Q lens_search_age(const char *, size_t);
+enum { FIND_WORD, FIND_EXCLUDE, FIND_PATH, FIND_PATTERN, FIND_EXT, FIND_KIND, FIND_TYPE,
+       FIND_MIN, FIND_MAX, FIND_OLDER, FIND_NEWER };
+typedef struct {
+    WCHAR *text;
+    int kind;
+    Q limit;
+} FindTerm;
+typedef struct {
+    WCHAR words[2200], rank[1100], fts[4096];
+    const WCHAR *firstWord;
+    int count, directory;
+    FindTerm terms[512];
+} FindFilter;
+static const struct {
+    const WCHAR *prefix, *value;
+    int kind;
+} findAliases[] = {
+    {L"folder:", L"dir", FIND_TYPE}, {L"file:", L"file", FIND_TYPE},
+    {L"audio:", L"audio", FIND_KIND}, {L"zip:", L"archive", FIND_KIND},
+    {L"doc:", L"document", FIND_KIND}, {L"exe:", L"app", FIND_KIND},
+    {L"pic:", L"image", FIND_KIND}, {L"image:", L"image", FIND_KIND},
+    {L"video:", L"video", FIND_KIND}
+};
+static int findPrefix(const WCHAR *s, const WCHAR *prefix) {
+    return !wcsncmp(s, prefix, wcslen(prefix));
+}
+static void findParse(FindFilter *f, const WCHAR *query) {
+    WCHAR *out = f->words;
+    const WCHAR *at = query;
+    while (*at && f->count < len(f->terms)) {
+        while (*at && iswspace(*at))
+            at++;
+        if (!*at)
+            break;
+        WCHAR term[1100], *p = term;
+        int quoted = 0;
+        do {
+            if (*at == '"')
+                quoted = !quoted;
+            else
+                *p++ = *at;
+            at++;
+        } while (*at && (quoted || !iswspace(*at)));
+        *p = 0;
+        if (p == term)
+            continue;
+        findFold(term, out, len(f->words) - (out - f->words));
+        WCHAR *s = out;
+        out += wcslen(out) + 1;
+        for (int i = 0; i < len(findAliases); i++)
+            if (findPrefix(s, findAliases[i].prefix) && f->count + 1 < len(f->terms)) {
+                f->terms[f->count++] = (FindTerm){(WCHAR *)findAliases[i].value, findAliases[i].kind, 0};
+                s += wcslen(findAliases[i].prefix);
+                break;
+            }
+        if (!*s)
+            continue;
+        int k = FIND_WORD;
+        Q limit = 0;
+        if (findPrefix(s, L"size:"))
+            s += 5;
+        if (*s == '>' || *s == '<') {
+            k = *s++ == '>' ? FIND_MIN : FIND_MAX;
+            char value[1024];
+            int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, value, len(value), NULL, NULL);
+            limit = n ? lens_search_amount(value, n - 1) : 0;
+        } else if (findPrefix(s, L"older:") || findPrefix(s, L"newer:")) {
+            k = *s == 'o' ? FIND_OLDER : FIND_NEWER;
+            s += 6;
+            char value[1024];
+            int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, value, len(value), NULL, NULL);
+            Q age = n ? lens_search_age(value, n - 1) : 0, clock = clockNow();
+            limit = age ? clock - min(age, clock) : k == FIND_OLDER ? 0 : UINT32_MAX;
+        } else if (findPrefix(s, L"ext:"))
+            k = FIND_EXT, s += 4;
+        else if (findPrefix(s, L"kind:"))
+            k = FIND_KIND, s += 5;
+        else if (findPrefix(s, L"type:"))
+            k = FIND_TYPE, s += 5;
+        else if (*s == '-' && s[1])
+            k = FIND_EXCLUDE, s++;
+        else if (findPrefix(s, L"path:") || wcspbrk(s, L"\\/") || (s[0] >= 'a' && s[0] <= 'z' && s[1] == ':')) {
+            if (findPrefix(s, L"path:"))
+                s += 5;
+            k = FIND_PATH;
+            for (WCHAR *slash = s; *slash; slash++)
+                if (*slash == '/')
+                    *slash = '\\';
+        } else if (wcspbrk(s, L"*?"))
+            k = FIND_PATTERN;
+        f->terms[f->count++] = (FindTerm){s, k, limit};
+        if (k == FIND_WORD) {
+            if (!f->firstWord)
+                f->firstWord = s;
+            if (*f->rank)
+                wcscat(f->rank, L" ");
+            wcscat(f->rank, s);
+        }
+        if (k == FIND_WORD || k == FIND_PATTERN) {
+            // Every required literal contributes trigrams. Quoting avoids FTS query operators.
+            for (const WCHAR *t = s; t[0] && t[1] && t[2] && wcslen(f->fts) < len(f->fts) - 13; t++) {
+                if (t[0] < 32 || t[0] > 126 || t[1] < 32 || t[1] > 126 || t[2] < 32 || t[2] > 126 ||
+                    wcschr(L"*?\"", t[0]) || wcschr(L"*?\"", t[1]) || wcschr(L"*?\"", t[2]))
+                    continue;
+                WCHAR gram[] = {'"', t[0], t[1], t[2], '"', 0};
+                if (wcsstr(f->fts, gram))
+                    continue;
+                if (*f->fts)
+                    wcscat(f->fts, L" AND ");
+                wcscat(f->fts, gram);
+            }
+        }
+    }
+    f->directory = -1;
+    for (int i = 0; i < f->count; i++)
+        if (f->terms[i].kind == FIND_TYPE && !wcscmp(f->terms[i].text, L"dir"))
+            f->directory = 1;
+        else if (f->terms[i].kind == FIND_TYPE && !wcscmp(f->terms[i].text, L"file"))
+            f->directory = 0;
+}
+static const WCHAR *findLetter(const WCHAR *p) {
+    return p + (p[0] >= 0xd800 && p[0] <= 0xdbff && p[1] >= 0xdc00 && p[1] <= 0xdfff ? 2 : 1);
+}
+static int findGlob(const WCHAR *text, const WCHAR *pattern) {
+    const WCHAR *star = NULL, *known = NULL;
+    while (*text) {
+        if (*pattern == '*')
+            star = ++pattern, known = text;
+        else if (*pattern == '?')
+            pattern++, text = findLetter(text);
+        else if (*pattern == *text)
+            pattern++, text++;
+        else if (star)
+            pattern = star, text = known = findLetter(known);
+        else
+            return 0;
+    }
+    while (*pattern == '*')
+        pattern++;
+    return !*pattern;
+}
+static int findAmong(const WCHAR *set, const WCHAR *word) {
+    size_t n = wcslen(word);
+    if (!n)
+        return 0;
+    for (const WCHAR *p = set; p; ) {
+        const WCHAR *end = wcspbrk(p, L",;");
+        if ((end ? (size_t)(end - p) : wcslen(p)) == n && !wcsncmp(p, word, n))
+            return 1;
+        p = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+static int findJoinPath(WCHAR *out, const WCHAR *folder, const WCHAR *name) {
+    size_t n = wcslen(folder);
+    return n && swprintf(out, CAP, L"%ls%ls%ls", folder, folder[n - 1] == '\\' ? L"" : L"\\", name) >= 0;
+}
+static int findShared(const WCHAR *folder, const WCHAR *name) {
+    WCHAR path[CAP], native[CAP + 16];
+    if (!findJoinPath(path, folder, name) || !nativePath(path, native, len(native)))
+        return 0;
+    HANDLE h = CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    int shared = GetFileInformationByHandle(h, &info) && info.nNumberOfLinks > 1 &&
+                 !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    CloseHandle(h);
+    return shared;
+}
+static void findMatch(sqlite3_context *ctx, int argc, sqlite3_value **v) {
+    FindFilter *f = sqlite3_user_data(ctx);
+    const WCHAR *name = sqlite3_value_text16(v[0]);
+    Q size = sqlite3_value_int64(v[2]), changed = sqlite3_value_int64(v[3]);
+    int dir = sqlite3_value_int(v[4]), ok = name != NULL;
+    WCHAR folded[CAP];
+    int pathReady = 0, shared = 0;
+    for (int i = 0; i < f->count && ok; i++) {
+        FindTerm *t = f->terms + i;
+        WCHAR *s = t->text;
+        switch (t->kind) {
+        case FIND_WORD: ok = wcsstr(name, s) != NULL; break;
+        case FIND_EXCLUDE: ok = wcsstr(name, s) == NULL; break;
+        case FIND_PATTERN: ok = findGlob(name, s); break;
+        case FIND_PATH:
+            if (!pathReady) {
+                const WCHAR *path = sqlite3_value_text16(v[1]);
+                if (!path) {
+                    ok = 0;
+                    break;
+                }
+                findFold(path, folded, CAP);
+                size_t n = wcslen(folded);
+                if (n && n + wcslen(name) + 2 < CAP) {
+                    if (folded[n - 1] != '\\')
+                        folded[n++] = '\\';
+                    wcscpy(folded + n, name);
+                }
+                pathReady = 1;
+            }
+            ok = wcspbrk(s, L"*?") ? findGlob(folded, s) : wcsstr(folded, s) != NULL;
+            break;
+        case FIND_EXT:
+        case FIND_KIND: {
+            const WCHAR *dot = wcsrchr(name, '.');
+            if (t->kind == FIND_EXT)
+                ok = !dir && dot && dot != name && findAmong(s, dot + 1);
+            else {
+                char ext[17] = "";
+                WCHAR family[24];
+                if (dot && dot != name)
+                    WideCharToMultiByte(CP_UTF8, 0, dot + 1, -1, ext, len(ext), NULL, NULL);
+                ext[len(ext) - 1] = 0;
+                swprintf(family, len(family), L"%hs", families[familyOf(ext)].term);
+                ok = !dir && findAmong(s, family);
+            }
+            break;
+        }
+        case FIND_TYPE:
+            if (!wcscmp(s, L"shared"))
+                shared = 1, ok = !dir;
+            else
+                ok = dir ? !wcscmp(s, L"dir") : !wcscmp(s, L"file");
+            break;
+        case FIND_MIN: ok = size > t->limit; break;
+        case FIND_MAX: ok = size < t->limit; break;
+        case FIND_OLDER: ok = changed && changed < t->limit; break;
+        case FIND_NEWER: ok = changed >= t->limit; break;
+        }
+    }
+    if (ok && shared) {
+        const WCHAR *path = sqlite3_value_text16(v[1]), *actual = sqlite3_value_text16(v[5]);
+        ok = path && actual && findShared(path, actual);
+    }
+    sqlite3_result_int(ctx, ok);
+}
+static void findRank(sqlite3_context *ctx, int argc, sqlite3_value **v) {
+    FindFilter *f = sqlite3_user_data(ctx);
+    const WCHAR *name = sqlite3_value_text16(v[0]);
+    int rank = 2;
+    if (name && *f->rank)
+        rank = !wcscmp(name, f->rank) ? 0 : findPrefix(name, f->rank) ? 1 : 2;
+    sqlite3_result_int(ctx, rank);
+}
+static int findCompareName(const WCHAR *a, const WCHAR *b) {
+    return CompareStringOrdinal(a, -1, b, -1, TRUE) - CSTR_EQUAL;
+}
+static int findCompare(const FindRow *a, const FindRow *b, int order, int reverse) {
+    int cmp = order == 0 ? a->rank - b->rank :
+              order == 2 ? findCompareName(a->folder, b->folder) :
+              order == 3 ? (a->size > b->size) - (a->size < b->size) :
+              order == 4 ? (a->changed > b->changed) - (a->changed < b->changed) : 0;
+    if (cmp)
+        return reverse ? -cmp : cmp;
+    cmp = findCompareName(a->name, b->name);
+    if (cmp)
+        return order == 1 && reverse ? -cmp : cmp;
+    cmp = findCompareName(a->folder, b->folder);
+    if (cmp)
+        return cmp;
+    cmp = wcscmp(a->name, b->name);
+    return cmp ? cmp : wcscmp(a->folder, b->folder);
+}
+static int findCollate(void *unused, int an, const void *a, int bn, const void *b) {
+    return CompareStringOrdinal(a, an / (int)sizeof(WCHAR), b, bn / (int)sizeof(WCHAR), TRUE) - CSTR_EQUAL;
+}
+typedef struct {
+    FindRow row;
+    int order, reverse, direction;
+} FindBoundary;
+static void findAfter(sqlite3_context *ctx, int argc, sqlite3_value **v) {
+    FindBoundary *b = sqlite3_user_data(ctx);
+    FindRow row = {(WCHAR *)sqlite3_value_text16(v[0]), (WCHAR *)sqlite3_value_text16(v[1]),
+                   sqlite3_value_int64(v[2]), sqlite3_value_int64(v[3]), 0, sqlite3_value_int(v[4])};
+    sqlite3_result_int(ctx, row.name && row.folder &&
+                       b->direction * findCompare(&row, &b->row, b->order, b->reverse) > 0);
+}
+static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int reverse, FindAnchor *anchor) {
+    sqlite3 *s = findOpen(drive, 0);
+    if (!s) {
+        p->error = 1;
+        return;
+    }
+    sqlite3_create_collation(s, "filename", SQLITE_UTF16, NULL, findCollate);
+    sqlite3_create_function(s, "match_entry", 6, SQLITE_UTF16, f, findMatch, NULL, NULL);
+    sqlite3_create_function(s, "rank_entry", 1, SQLITE_UTF16 | SQLITE_DETERMINISTIC, f, findRank, NULL, NULL);
+    int back = anchor->pageDirection < 0;
+    FindBoundary boundary = {{anchor->name, anchor->folder, anchor->size, anchor->changed, 0, anchor->rank},
+                             order, reverse, anchor->pageDirection};
+    if (anchor->pageDirection)
+        sqlite3_create_function(s, "after_entry", 5, SQLITE_UTF16 | SQLITE_DETERMINISTIC, &boundary, findAfter, NULL, NULL);
+    sqlite3_progress_handler(s, 512, findAbort, &p->serial);
+    static const char *const orders[] = {"7", "e.name COLLATE filename", "d.path COLLATE filename", "e.size", "e.changed"};
+    sqlite3_stmt *q = NULL;
+    char sql[820];
+    for (int fts = *f->fts != 0; fts >= 0 && !q; fts--) {
+        snprintf(sql, len(sql),
+                 "SELECT e.name,d.path,e.size,e.changed,e.dir,e.id,rank_entry(e.label)"
+                 " FROM entry e JOIN entry d ON d.id=e.parent %s"
+                 " WHERE 1 %s %s %s %s"
+                 " ORDER BY %s %s,e.name COLLATE filename %s,d.path COLLATE filename %s,"
+                 " e.name COLLATE binary %s,d.path COLLATE binary %s LIMIT %d;",
+                 fts ? "JOIN names ON e.id=names.rowid AND names MATCH ?1" : "",
+                 f->firstWord ? "AND instr(e.label,?2)>0" : "",
+                 f->directory < 0 ? "" : f->directory ? "AND e.dir=1" : "AND e.dir=0",
+                 f->count == 1 && (f->firstWord || f->directory >= 0) ? "" :
+                     "AND match_entry(e.label,d.path,e.size,e.changed,e.dir,e.name)",
+                 anchor->pageDirection ? "AND after_entry(e.name,d.path,e.size,e.changed,rank_entry(e.label))" : "",
+                 orders[order], (reverse ^ back) ? "DESC" : "ASC",
+                 ((order == 1 && reverse) ^ back) ? "DESC" : "ASC", back ? "DESC" : "ASC",
+                 back ? "DESC" : "ASC", back ? "DESC" : "ASC", FIND_PAGE + 1);
+        q = findPrepare(s, sql);
+        if (q && fts)
+            findBind(q, 1, f->fts);
+        if (q && f->firstWord)
+            findBind(q, 2, f->firstWord);
+    }
+    int step = SQLITE_DONE;
+    while (q && (step = sqlite3_step(q)) == SQLITE_ROW && !findAbort(&p->serial)) {
+        FindRow row = {NULL, NULL, sqlite3_column_int64(q, 2), sqlite3_column_int64(q, 3),
+                       sqlite3_column_int(q, 4), sqlite3_column_int(q, 6)};
+        const WCHAR *name = sqlite3_column_text16(q, 0), *path = sqlite3_column_text16(q, 1);
+        if (!name || !path) {
+            p->error = 1;
+            break;
+        }
+        row.name = (WCHAR *)name;
+        row.folder = (WCHAR *)path;
+        // Each drive is sorted. Once a row falls past the page, the rest do too.
+        int direction = back ? -1 : 1;
+        if (p->count == FIND_PAGE && direction * findCompare(&row, p->row + p->count - 1, order, reverse) >= 0) {
+            p->more = 1;
+            break;
+        }
+        row.name = _wcsdup(name);
+        row.folder = _wcsdup(path);
+        if (!row.name || !row.folder) {
+            free(row.name);
+            free(row.folder);
+            p->error = 1;
+            break;
+        }
+        int at = p->count;
+        if (at == FIND_PAGE) {
+            at--;
+            free(p->row[at].name);
+            free(p->row[at].folder);
+            p->more = 1;
+        } else
+            p->count++;
+        while (at && direction * findCompare(&row, p->row + at - 1, order, reverse) < 0) {
+            p->row[at] = p->row[at - 1];
+            at--;
+        }
+        p->row[at] = row;
+    }
+    if (!q || (step != SQLITE_ROW && step != SQLITE_DONE && step != SQLITE_INTERRUPT))
+        p->error = 1;
+    sqlite3_finalize(q);
+    sqlite3_close(s);
+}
+static DWORD WINAPI findQueries(void *unused) {
+    while (WaitForSingleObject(findWake, INFINITE) == WAIT_OBJECT_0 && !findClosing) {
+        AcquireSRWLockShared(&findGate);
+        typeof(findJob) task = findJob;
+        ReleaseSRWLockShared(&findGate);
+        if (!*task.query)
+            continue;
+        FindPage *p = calloc(1, sizeof *p);
+        if (!p)
+            continue;
+        p->serial = task.serial;
+        FindFilter f = {0};
+        findParse(&f, task.query);
+        for (int i = 0; i < 26 && !findAbort(&p->serial); i++)
+            if ((task.drive < 0 || task.drive == i) && findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL)
+                findReadDrive(p, &f, i, task.order, task.reverse, &task.anchor);
+        if (task.anchor.pageDirection < 0) {
+            for (int i = 0, j = p->count - 1; i < j; i++, j--) {
+                FindRow row = p->row[i];
+                p->row[i] = p->row[j];
+                p->row[j] = row;
+            }
+            p->back = p->more;
+            p->more = 1;
+        } else
+            p->back = task.anchor.pageDirection > 0;
+        if (findAbort(&p->serial) || !PostMessageW(app, FIND_DONE, 0, (LPARAM)p))
+            freeFindPage(p);
+    }
+    return 0;
+}
+static void findStart(void) {
+    if (findWake)
+        return;
+    WCHAR home[600];
+    if (!homeOf(home, len(home), L"") || !makeFolder(home) ||
+        !homeOf(findHome, len(findHome), L"\\file-search-v1") || !makeFolder(findHome))
+        return;
+    DWORD connected = GetLogicalDrives();
+    for (int i = 0; i < 26; i++) {
+        WCHAR root[] = {'A' + i, ':', '\\', 0};
+        if ((connected & (1u << i)) && GetDriveTypeW(root) == DRIVE_FIXED) {
+            findMask |= 1u << i;
+            findState[i] = FIND_QUEUED;
+        }
+    }
+    findWake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (findWake) {
+        findReader = CreateThread(NULL, 0, findQueries, NULL, 0, NULL);
+        findWriter = CreateThread(NULL, 0, findMaintain, NULL, 0, NULL);
+        if (findWriter)
+            SetThreadPriority(findWriter, THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}

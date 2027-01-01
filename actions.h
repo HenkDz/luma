@@ -432,6 +432,16 @@ static void actionDone(void) {
     EnableWindow(app, TRUE);
     SetForegroundWindow(app);
     int failed = FAILED(batch.result) || batch.skipped;
+    if (!batch.ids) { // A search result is independent of the browsing tree.
+        endAction();
+        if (failed)
+            notice(L"Could not recycle this item", L"Windows did not move the search result to the Recycle Bin.");
+        else
+            say(L"Moved to the Recycle Bin");
+        if (db.n)
+            renewSoon();
+        return;
+    }
     WCHAR text_[400], size[40];
     bytes(batch.frees, size);
     if (failed)

@@ -7,8 +7,6 @@ static struct {
 static Scene bandScene;
 static float renewedPart(void);
 static float drawOffer(Box win);
-static WCHAR said[300];
-static double saidAt;
 static double tipAt;
 static POINT mouse;
 
@@ -29,6 +27,8 @@ static void layout(void) {
     at.foot = (Box){0, h - F(50), w, h};
     float units = F(150), views = F(w < F(1060) ? 270 : 584);
     at.search = (Box){m, F(54), w - m - units - views - F(20), F(96)};
+    if (!testing && (findActive || page == 1))
+        at.search.r = w - m - F(332);
     at.bar = (Box){m, at.head + F(6), w - m, at.head + F(44)};
     float top = at.bar.b + F(6), bottom = at.foot.t - F(2);
     at.list = at.map = at.types = at.crumbs = at.grip = at.pane = (Box){0};
@@ -58,7 +58,7 @@ static void layout(void) {
             at.types = (Box){left, bottom - types, w - m, bottom};
     }
     UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
-    int show = !page && !modal();
+    int show = (!page || (!testing && (findActive || page == 1))) && !modal();
     SetWindowPos(edit, NULL, (int)(at.search.l + F(42)), (int)(at.search.t + F(11)),
                  (int)max(20, wide(at.search) - F(80)), D(21), flags | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     if (pop.kind == P_PLACE || pop.kind == P_PALETTE) {
@@ -86,7 +86,7 @@ static void showPage(int to) {
         dropScene(&liveScene);
     layout();
     if (!testing) {
-        SetFocus(page ? app : edit);
+        SetFocus(page && !findActive ? app : edit);
         focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : !page && view == V_DIFF ? KEY(K_LIST, 3) : !page && view == V_CLEAN ? KEY(K_LIST, 4) : !page && view == V_TREES ? KEY(K_LIST, 6) : 0;
     }
     redraw();
@@ -174,6 +174,16 @@ static void drawSearch(void) {
              n ? ink.text : ink.dim, TEXT_LEFT);
     if (n)
         button(KEY(K_CMD, CMD_CLEAR), (Box){b.r - F(36), b.t + F(6), b.r - F(6), b.b - F(6)}, L"\xe711", L"Clear search (Esc)", GHOST, -1, 0);
+    if (!testing && (findActive || page == 1)) {
+        WCHAR scope[40] = L"All local drives";
+        if (findDrive >= 0)
+            swprintf(scope, len(scope), L"Drive %c:", 'A' + findDrive);
+        button(KEY(K_CMD, CMD_FIND_SCOPE), (Box){b.r + F(8), b.t, b.r + F(148), b.b}, L"\xe70d", keep(scope), SOLID, -1, 0);
+        button(KEY(K_CMD, CMD_FILTER_KIND), (Box){b.r + F(156), b.t, b.r + F(292), b.b}, L"\xe70d", findTypes[findType], SOLID, -1, 0);
+        if (findType != FIND_ALL)
+            button(KEY(K_CMD, CMD_FIND_TYPE_SET), (Box){b.r + F(296), b.t, b.r + F(332), b.b}, L"\xe711", L"Everything", GHOST, -1, 0);
+        return;
+    }
     // Views and units.
     static const WCHAR *names[] = {L"Tree", L"Map", L"List", L"Changes", L"Cleanup", L"Worktrees"}, *icons[] = {L"\xe8b7", L"\xe809", L"\xe8fd", L"\xe81c", L"\xe74c", L"\xe8f1"};
     float cell = F(at.win.r < F(1060) ? 45 : 94), more = at.win.r < F(1060) ? 0 : F(20), x = b.r + F(10);
@@ -230,14 +240,20 @@ static void drawBar(void) {
         gfxFill((Box){x + F(2), at.bar.t + F(10), x + F(3), at.bar.b - F(10)}, ink.line);
         x += F(12);
     }
-    for (int m = 0; m < 3; m++) {
+    for (int m = findActive ? 1 : 0; m < 3; m++) {
         static const WCHAR *names[] = {L"Kind", L"Size", L"Date"};
         int active = groupToken(q, T_WHAT + m, t, len(t));
         const WCHAR *plain = t;
         if (!wcsncmp(t, L"kind:", 5) || !wcsncmp(t, L"type:", 5))
             plain = t + 5;
         swprintf(label, len(label), active ? L"%ls: %ls" : L"%ls", names[m], plain);
+        if (!testing && m == 0 && !active)
+            wcscpy(label, findTypes[findType]);
         x = chip(KEY(K_CMD, CMD_FILTER_KIND + m), x, label, active, 1);
+    }
+    if (findActive) {
+        x = chip(KEY(K_CMD, CMD_FIND_SORT), x, L"Best match", !findOrder, 0);
+        return;
     }
     gfxFill((Box){x + F(2), at.bar.t + F(10), x + F(3), at.bar.b - F(10)}, ink.line);
     x += F(12);
@@ -415,6 +431,20 @@ static void drawFoot(Box win) {
 static void drawTip(Box win) {
     if (pop.kind || pressed || !hot || busy)
         return;
+    if (KIND(hot) == K_FIND_ROW && findResults && ARG(hot) < (U)findResults->count && frameTime - tipAt >= 480) {
+        Zone *z = findZone(hot);
+        if (!z)
+            return;
+        FindRow *row = findResults->row + ARG(hot);
+        float w = min(win.r - F(24), max(F(300), gfxWidth(row->name, -1, type.body) + F(24)));
+        float x = max(F(12), min(win.r - w - F(12), mouse.x));
+        float y = z->box.b + F(63) < win.b ? z->box.b + F(4) : z->box.t - F(58);
+        Box b = {x, y, x + w, y + F(54)};
+        sheet(b, F(7));
+        text((Box){x + F(12), y + F(3), b.r - F(12), y + F(29)}, row->name, type.body, ink.text, TEXT_LEFT);
+        text((Box){x + F(12), y + F(28), b.r - F(12), b.b - F(3)}, row->folder, type.fine, ink.soft, TEXT_LEFT);
+        return;
+    }
     if (KIND(hot) == K_CMD || KIND(hot) == K_BAR) {
         Zone *z = findZone(hot);
         if (!z || !z->name || frameTime - tipAt < 480 || (KIND(hot) == K_CMD && wide(z->box) >= F(48)))
@@ -536,15 +566,27 @@ static void paint(HDC dc, const RECT *dirty) {
     zoneCount = popupZone = wordsUsed = 0;
     moving = 0;
     Box win = {0, 0, (float)c.right, (float)c.bottom};
-    if (page == 1)
+    if (findActive) {
+        gfxFill(win, ink.night);
+        drawTop(win);
+        drawSearch();
+        int oldView = view;
+        view = V_LIST;
+        drawBar();
+        view = oldView;
+        drawFindRows((Box){F(16), at.bar.b, win.r - F(16), win.b - F(12)});
+    } else if (page == 1) {
         drawHome(win);
+        if (!testing)
+            drawSearch();
+    }
     else if (page == 2)
         drawLive(win);
     else if (page == 3)
         drawOpening(win);
     else
         drawResults(win);
-    if (page)
+    if (page && !findActive)
         drawTop(win);
     drawTip(win);
     drawCaption(win);

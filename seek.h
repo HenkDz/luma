@@ -2,6 +2,7 @@
 static WCHAR recent[10][256];
 static int recentCount;
 static void setView(int);
+static void findQuickOrder(int, int);
 
 enum { T_WORD, T_WHAT, T_SIZE, T_AGE };
 static int tokenClass(const WCHAR *t, int n) {
@@ -62,7 +63,8 @@ static void setQuery(const WCHAR *q) {
     SetWindowTextW(edit, q);
     int n = (int)wcslen(q);
     SendMessageW(edit, EM_SETSEL, n, n);
-    request(0);
+    if (testing)
+        request(0);
 }
 // Turn one filter on or off. Filters of one group replace each other; plain words stay.
 static void toggleToken(const WCHAR *token) {
@@ -118,10 +120,13 @@ static void openQuick(int i) {
         setQuery(L"");
         return;
     }
-    setView(V_LIST);
-    sortBy = quick[i].order;
-    reverse = quick[i].back;
-    scrollPos = 0;
+    if (testing) {
+        setView(V_LIST);
+        sortBy = quick[i].order;
+        reverse = quick[i].back;
+        scrollPos = 0;
+    } else
+        findQuickOrder(quick[i].order, quick[i].back);
     setQuery(quick[i].query);
 }
 

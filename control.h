@@ -396,10 +396,44 @@ static void run(U cmd, U arg) {
         SetFocus(edit);
         break;
     case CMD_FILTER_KIND:
+        if (!testing) {
+            findTypeMenu(boxOf(KEY(K_CMD, cmd)));
+            break;
+        }
+        // Test windows keep exercising the original browse filters.
+        __attribute__((fallthrough));
     case CMD_FILTER_SIZE:
     case CMD_FILTER_AGE:
-        if (!page)
+        if (!page || findActive)
             openFilter((int)cmd, boxOf(KEY(K_CMD, cmd)));
+        break;
+    case CMD_FIND_SCOPE:
+        findStart();
+        findScopeMenu(boxOf(KEY(K_CMD, cmd)));
+        break;
+    case CMD_FIND_SCOPE_SET:
+        findDrive = (int)arg - 1;
+        findQueue(1);
+        SetFocus(edit);
+        break;
+    case CMD_FIND_TYPE_SET:
+        findSetType((int)arg);
+        break;
+    case CMD_FIND_SORT:
+        findReverse = arg && findOrder == (int)arg ? !findReverse : 0;
+        findOrder = (int)arg;
+        findQueue(1);
+        break;
+    case CMD_FIND_PREV:
+    case CMD_FIND_NEXT:
+        findPage(cmd == CMD_FIND_NEXT ? 1 : -1);
+        break;
+    case CMD_FIND_OPEN:
+    case CMD_FIND_EXPLORER:
+    case CMD_FIND_COPY:
+    case CMD_FIND_TREE:
+    case CMD_FIND_RECYCLE:
+        findAction((int)cmd);
         break;
     case CMD_QUICK:
         if (idle && arg < len(quick))
@@ -556,6 +590,10 @@ static void activate(U key) {
     case K_ITEM:
         runItem((int)arg);
         break;
+    case K_FIND_ROW:
+        findSelect((int)arg);
+        findAction(CMD_FIND_OPEN);
+        break;
     case K_ROW:
         if (busy || arg >= db.hits)
             break;
@@ -654,7 +692,6 @@ static void activate(U key) {
 }
 
 // Keyboard ---------------------------------------------------------------------------------
-enum { CTRL = 1, SHIFT = 2, ALT = 4 };
 static void tabTo(int back) {
     if (!zoneCount)
         return;
@@ -772,6 +809,21 @@ static int pressKey(int vk, int mods, int repeat) {
         tabTo(mods & SHIFT);
         return 1;
     }
+    if (ctrl && vk == 'F') {
+        run(CMD_FOCUS_SEARCH, 0);
+        return 1;
+    }
+    if (findActive && !modal()) {
+        if (findKey(vk, mods))
+            return 1;
+        if (vk == VK_RETURN && KIND(focusKey) == K_CMD && GetFocus() != edit) {
+            activate(focusKey);
+            return 1;
+        }
+        return 0;
+    }
+    if (page == 1 && f == edit)
+        return 0;
     if (ctrl && vk == '5') {
         run(CMD_VIEW_CLEAN, 0);
         return 1;
@@ -1083,6 +1135,11 @@ static void mouseDown(POINT p, int mods, int twice) {
     if (z && z->tab)
         focusKey = key;
     switch (KIND(key)) {
+    case K_FIND_ROW:
+        findSelect((int)ARG(key));
+        if (twice)
+            findAction(CMD_FIND_OPEN);
+        break;
     case K_SCROLL:
         grabbed = p.y - slides[ARG(key)].thumb.t;
         if (grabbed < 0 || grabbed > tall(slides[ARG(key)].thumb)) // Beside the thumb: its middle comes here.
@@ -1197,6 +1254,14 @@ static void rightClick(POINT p) {
         return;
     }
     keyboardUsed = 0;
+    if (findActive) {
+        U key = under(p);
+        if (KIND(key) == K_FIND_ROW) {
+            findSelect((int)ARG(key));
+            findMenu(p);
+        }
+        return;
+    }
     if (page || busy)
         return;
     U key = under(p);
@@ -1260,6 +1325,12 @@ static void wheel(POINT p, int delta) {
     }
     if (modal())
         return;
+    if (findActive) {
+        if (findResults)
+            findTop = max(0, min(findResults->count - findFit, findTop + lines * 3));
+        redraw();
+        return;
+    }
     if (page == 1) {
         driveTop += lines;
         int first = driveTop * driveColumns; // Bring the choice along so it stays visible.
