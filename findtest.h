@@ -382,7 +382,7 @@ static unsigned findLogWatch(const WCHAR *folder) {
         if (copy) memcpy(copy, volume.buffer, bytes);
         ok = findArm(&volume);
         if (ok && (!copy || !nativeNotifyFolders(0, copy, bytes, &view, NULL, NULL))) {
-            ok = nativeUpdateFolder(0, 0, findLogRoot, 1, &view);
+            ok = nativeUpdateFolder(0, findLogRoot, 1, &view);
             if (ok) repaired++;
         }
         if (ok) packets++;

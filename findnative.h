@@ -632,26 +632,6 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
     return ok;
 }
 
-static int nativeUpdateFolder(int drive, U id, const WCHAR *path, int deep, PackView *view) {
-    NativeUpdate update = {0};
-    AcquireSRWLockExclusive(nativeWrites + drive);
-    if (!packOpen(drive, view)) {
-        ReleaseSRWLockExclusive(nativeWrites + drive);
-        SetLastError(ERROR_INVALID_DATA);
-        return 0;
-    }
-    nativeChildSpans(view);
-    update.view = *view;
-    int ok = packLogBegin(&update.log, drive, update.view.header->epoch, update.view.header->generation);
-    update.nextId = update.view.header->lastId;
-    for (U i = 0; ok && i < update.log.old.count; i++)
-        update.nextId = max(update.nextId, update.log.old.latest[i]->id + 1);
-    ok = ok && nativeReadChanges(&update, id, path, 0, deep, 0);
-    ok = packLogEnd(&update.log, ok);
-    ReleaseSRWLockExclusive(nativeWrites + drive);
-    return ok;
-}
-
 static U nativeLeafHash(const char *leaf) {
     U hash = 2166136261u;
     while (*leaf) hash = (hash ^ (BYTE)*leaf++) * 16777619u;
@@ -723,18 +703,13 @@ static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, c
     return UINT32_MAX;
 }
 
-static int nativeEnsureFolder(int drive, WCHAR path[CAP], PackView *view, U *id) {
-    PackLogWriter writer = {0};
-    AcquireSRWLockExclusive(nativeWrites + drive);
-    int ok = packOpen(drive, view) && packLogBegin(&writer, drive, view->header->epoch, view->header->generation);
+static int nativeResolveFolder(int drive, WCHAR *path, PackView *view, NativeUpdate *update, U *id) {
+    int ok = 1;
     int pieces[512], count = 0, length = (int)wcslen(path);
     WCHAR rootBuffer[4];
     const WCHAR *root = findRoot(drive, rootBuffer);
     int rootChars = (int)wcslen(root), clipped = length;
-    U next = view->header->lastId;
-    for (U i = 0; ok && i < writer.old.count; i++)
-        next = max(next, writer.old.latest[i]->id + 1);
-    U parent = ok ? nativeFolderId(view, &writer.old, drive, path) : UINT32_MAX;
+    U parent = nativeFolderId(view, &update->log.old, drive, path);
     while (ok && parent == UINT32_MAX) {
         WCHAR *separator = wcsrchr(path, '\\');
         if (!separator || count == len(pieces)) { ok = 0; break; }
@@ -748,7 +723,7 @@ static int nativeEnsureFolder(int drive, WCHAR path[CAP], PackView *view, U *id)
         if (clipped < length) path[clipped] = '\\';
         clipped = at;
         path[at] = 0;
-        parent = nativeFolderId(view, &writer.old, drive, path);
+        parent = nativeFolderId(view, &update->log.old, drive, path);
     }
     if (clipped < length) path[clipped] = '\\';
     for (int i = count - 1; ok && i >= 0; i--) {
@@ -762,14 +737,34 @@ static int nativeEnsureFolder(int drive, WCHAR path[CAP], PackView *view, U *id)
             SetLastError(ERROR_ACCESS_DENIED);
             ok = 0;
         }
-        if (ok) ok = packLogPut(&writer, PACK_LOG_PUT | PACK_LOG_FOLDER, next, parent, 0,
+        if (ok) ok = packLogPut(&update->log, PACK_LOG_PUT | PACK_LOG_FOLDER, update->nextId, parent, 0,
                                  minutesOf(findTicks(attr.ftLastWriteTime)), path + pieces[i]);
         path[end] = terminator;
-        if (ok) parent = next++;
+        if (ok) parent = update->nextId++;
         else if (!GetLastError()) SetLastError(ERROR_ACCESS_DENIED);
     }
     *id = parent;
-    if (writer.file) ok = packLogEnd(&writer, ok);
+    return ok;
+}
+
+static int nativeUpdateFolder(int drive, WCHAR *path, int deep, PackView *view) {
+    NativeUpdate update = {0};
+    AcquireSRWLockExclusive(nativeWrites + drive);
+    if (!packOpen(drive, view)) {
+        ReleaseSRWLockExclusive(nativeWrites + drive);
+        SetLastError(ERROR_INVALID_DATA);
+        return 0;
+    }
+    nativeChildSpans(view);
+    int ok = packLogBegin(&update.log, drive, view->header->epoch, view->header->generation);
+    update.nextId = view->header->lastId;
+    for (U i = 0; ok && i < update.log.old.count; i++)
+        update.nextId = max(update.nextId, update.log.old.latest[i]->id + 1);
+    U id = UINT32_MAX;
+    ok = ok && nativeResolveFolder(drive, path, view, &update, &id);
+    update.view = *view;
+    ok = ok && nativeReadChanges(&update, id, path, 0, deep, 0);
+    ok = packLogEnd(&update.log, ok);
     ReleaseSRWLockExclusive(nativeWrites + drive);
     return ok;
 }
@@ -779,24 +774,26 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
     const WCHAR *root = findRoot(drive, rootBuffer);
     int rootChars = (int)wcslen(root);
     int prefix = rootChars + (root[rootChars - 1] != '\\');
-    NativeFolder *targets = NULL;
-    PackChanges changes = {0};
-    AcquireSRWLockShared(packLiveGate + drive);
-    int ok = packOpen(drive, view) && packLogLoad(drive, view->header->epoch, view->header->generation, &changes);
-    ReleaseSRWLockShared(packLiveGate + drive);
+    NativeFolder *targets[256];
+    int count = 0, complete = 1, capped = 0;
     wcscpy(path, root);
     path[prefix - 1] = '\\';
-    U count = 0;
-    for (DWORD offset = 0; ok && offset < bytes;) {
+    for (DWORD offset = 0; offset < bytes;) {
         const DWORD header = offsetof(FILE_NOTIFY_INFORMATION, FileName);
-        if (bytes - offset < header) { ok = 0; break; }
+        if (bytes - offset < header) { complete = 0; break; }
         const FILE_NOTIFY_INFORMATION *event = (const void *)(packet + offset);
         DWORD n = event->FileNameLength / sizeof(WCHAR), next = event->NextEntryOffset;
-        if (!n || event->FileNameLength % sizeof(WCHAR) || n + prefix >= CAP ||
+        if (!n || event->FileNameLength % sizeof(WCHAR) ||
             event->FileNameLength > bytes - offset - header ||
             (next && (next % sizeof(DWORD) || next < header + event->FileNameLength || next > bytes - offset))) {
-            ok = 0;
+            complete = 0;
             break;
+        }
+        if (n + prefix >= CAP) {
+            if (unread) *unread = 1;
+            if (!next) break;
+            offset += next;
+            continue;
         }
         path[prefix - 1] = '\\';
         wmemcpy(path + prefix, event->FileName, n);
@@ -816,53 +813,53 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
         WCHAR *leaf = wcsrchr(path + prefix, '\\');
         if (leaf) *leaf = 0;
         else path[rootChars] = 0;
-        NativeFolder *previous = targets;
-        while (previous && findCompareName(previous->path, path)) previous = previous->next;
-        if (!previous) {
-            NativeFolder *target = nativeFolder(path, UINT32_MAX, targets);
-            if (!target || ++count > 256) {
-                free(target);
-                ok = 0;
-                break;
+        int at = count;
+        while (at && findCompareName(targets[at - 1]->path, path)) at--;
+        NativeFolder *target;
+        if (at) {
+            target = targets[--at];
+        } else {
+            target = nativeFolder(path, 0, NULL);
+            if (!target) { complete = 0; break; }
+            if (count == len(targets)) {
+                capped = 1;
+                complete = 0;
+                free(targets[0]);
+                memmove(targets, targets + 1, (--count) * sizeof(*targets));
             }
-            targets = target;
+            at = count++;
         }
+        memmove(targets + at, targets + at + 1, (count - at - 1) * sizeof(*targets));
+        targets[count - 1] = target;
         if (!next) break;
         offset += next;
     }
-    for (NativeFolder *at = targets; ok && at; at = at->next) {
-        at->id = nativeFolderId(view, &changes, drive, at->path);
-    }
-    packChangesClose(&changes);
-    if (changed) *changed = targets != NULL;
-    while (targets) {
-        NativeFolder *target = targets;
-        targets = target->next;
-        int duplicate = 0;
-        for (NativeFolder *at = targets; at; at = at->next)
-            if (target->id != UINT32_MAX && at->id == target->id) { duplicate = 1; break; }
-        if (ok && !duplicate) {
-            WCHAR native[CAP + 16];
-            DWORD attrs = nativePath(target->path, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
-            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                if (target->id == UINT32_MAX) ok = nativeEnsureFolder(drive, target->path, view, &target->id);
-                if (ok) ok = nativeUpdateFolder(drive, target->id, target->path, 0, view);
-                if (!ok) {
-                    DWORD error = GetLastError();
-                    if (error == ERROR_ACCESS_DENIED) {
-                        if (unread) *unread = 1;
-                        ok = 1;
-                    } else if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY) {
-                        ok = 1;
-                    } else if (driven) {
-                        fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
-                    }
-                }
+    if (capped && driven) fprintf(stderr, "search %c notification batch exceeded the directory limit; applying the newest directories first\n", 'A' + drive);
+    if (changed) *changed = count != 0;
+    // A whole-volume burst must not discard the most recent directories or hold up the next read.
+    double until = now() + 100;
+    while (count) {
+        NativeFolder *target = targets[--count];
+        if (now() >= until) {
+            complete = 0;
+            free(target);
+            continue;
+        }
+        WCHAR native[CAP + 16];
+        DWORD attrs = nativePath(target->path, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+            !nativeUpdateFolder(drive, target->path, 0, view)) {
+            DWORD error = GetLastError();
+            if (error == ERROR_ACCESS_DENIED) {
+                if (unread) *unread = 1;
+            } else if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND && error != ERROR_DIRECTORY) {
+                complete = 0;
+                if (driven) fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
             }
         }
         free(target);
     }
-    return ok;
+    return complete;
 }
 
 #include "findjournal.h"
@@ -911,8 +908,7 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
         if (!nativePath(path, native, len(native))) continue;
         DWORD attrs = GetFileAttributesW(native);
         if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        U id = UINT32_MAX;
-        if (!nativeEnsureFolder(drive, path, view, &id) || !nativeUpdateFolder(drive, id, path, 0, view)) {
+        if (!nativeUpdateFolder(drive, path, 0, view)) {
             DWORD trouble = GetLastError();
             attrs = GetFileAttributesW(native);
             if (attrs != INVALID_FILE_ATTRIBUTES) {
@@ -1061,7 +1057,8 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         recovering = 0;
     }
     double nextJournal = now() + 30000;
-    double deviceCheck = 0;
+    double deviceCheck = 0, nextNotice = 0;
+    int dirty = 0;
     LONG generation = nativeSwapped[drive];
     while (ok && !findClosing && (GetLogicalDrives() & (1u << drive))) {
         if (build && WaitForSingleObject(build, 0) == WAIT_OBJECT_0) {
@@ -1135,14 +1132,13 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         if (InterlockedExchange(packBad + drive, 0)) recheck |= 1u << drive;
         if (lost || (recheck & (1u << drive))) {
             if (driven) fprintf(stderr, "search %c notification recovery: lost %d, recheck %d\n", 'A' + drive, lost, !!(recheck & (1u << drive)));
-            InterlockedExchange(findRepair + drive, 1);
-            PostMessageW(app, FIND_CHANGED, 1, 0);
+            if (!InterlockedExchange(findRepair + drive, 1))
+                PostMessageW(app, FIND_CHANGED, 1, 0);
             if (scoped) {
                 WCHAR scope[CAP];
-                U id = 0;
                 if (towupper(findTestNativeScope[0]) == 'A' + drive) {
                     wcscpy(scope, findTestNativeScope);
-                    ok = nativeEnsureFolder(drive, scope, &view, &id) && nativeUpdateFolder(drive, id, scope, 1, &view);
+                    ok = nativeUpdateFolder(drive, scope, 1, &view);
                 }
                 if (ok) InterlockedExchange(findRepair + drive, 0);
                 changed = 1;
@@ -1171,7 +1167,10 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             }
             changed = 1;
         }
-        if (ok && changed) {
+        dirty |= changed;
+        if (ok && dirty && now() >= nextNotice) {
+            dirty = 0;
+            nextNotice = now() + 100;
             if (!build && !recovering && replay.unread && findState[drive] == FIND_READY)
                 findStatus(drive, nativeReadyState(drive, &view, &replay));
             else PostMessageW(app, FIND_CHANGED, 0, 0);
