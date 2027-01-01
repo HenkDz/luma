@@ -441,8 +441,10 @@ static int nativeCompact(int drive, int pause) {
         const PackChange *edit = changes.latest[i];
         h.lastId = max(h.lastId, edit->id + 1);
         U pos = packIndexForId(&view, edit->id);
-        changes.directories |= (edit->flags & PACK_LOG_FOLDER) ||
-                               (pos < view.header->count && (view.rows[pos].flags & PACK_DIR));
+        changes.directories |= (edit->flags & PACK_LOG_DELETE) ||
+            (pos < view.header->count && (view.rows[pos].flags & PACK_DIR) &&
+             (!(edit->flags & PACK_LOG_FOLDER) ||
+              edit->parent != packIdForIndex(&view, packParent(view.rows + pos))));
     }
     U blocks = packBlocks(h.lastId);
     Q *ids = calloc((size_t)blocks * PACK_WORDS, sizeof(*ids));
@@ -462,7 +464,7 @@ static int nativeCompact(int drive, int pause) {
         for (U word = block * PACK_WORDS; word < (block + 1) * PACK_WORDS; word++)
             rank += packOnes(ids[word]);
     }
-    PackOutput output = {0};
+    PackOutput output = {.sumFolders = 1};
     ok = ok && h.count && rank == h.count && packOutputOpen(&output, drive, &h, ids, ranks);
     U offset = 0;
     for (U id = 0; ok && id < h.lastId && !findClosing; id++) {
@@ -521,6 +523,7 @@ typedef struct {
     PackView view;
     PackLogWriter log;
     U nextId;
+    int unread;
 } NativeUpdate;
 
 static int nativeSpanOrder(const void *a, const void *b) {
@@ -602,33 +605,75 @@ static int nativeCurrentChildren(NativeUpdate *update, U parent, NativeChild **c
     return 1;
 }
 
-static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int fresh, int deep, int depth) {
+typedef struct NativeRelist {
+    struct NativeRelist *next, *parent;
+    WCHAR *path;
+    Q size, before;
+    U id, changed, oldChanged;
+    int fresh, missing;
+    WCHAR name[];
+} NativeRelist;
+
+static int nativeQueueRelist(NativeRelist **pending, NativeRelist *parent, const WCHAR *path, const WCHAR *name,
+                             U id, U changed, const NativeChild *old) {
+    size_t chars = wcslen(name) + 1;
+    NativeRelist *folder = malloc(sizeof(*folder) + chars * sizeof(WCHAR));
+    if (folder) {
+        *folder = (NativeRelist){.next = *pending, .parent = parent, .path = _wcsdup(path),
+            .before = old ? old->size : 0, .id = id, .changed = changed, .oldChanged = old ? old->changed : 0,
+            .fresh = parent && !old};
+        if (folder->path) {
+            wmemcpy(folder->name, name, chars);
+            *pending = folder;
+            return 1;
+        }
+        free(folder);
+    }
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
+}
+
+static int nativeReadDirectory(NativeUpdate *update, NativeRelist *folder, NativeRelist **pending,
+                               int deep, BYTE *buffer) {
     WCHAR native[CAP + 16], child[CAP];
+    const WCHAR *path = folder->path;
     size_t prefix = wcslen(path);
-    if (depth >= 512 || !nativePath(path, native, len(native))) return 0;
+    if (findClosing) { SetLastError(ERROR_OPERATION_ABORTED); return 0; }
+    if (!nativePath(path, native, len(native))) { SetLastError(ERROR_FILENAME_EXCED_RANGE); return 0; }
     HANDLE file = CreateFileW(native, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
+    int denied = 0;
+    if (file != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(file, &info)) {
+            DWORD error = GetLastError();
+            CloseHandle(file);
+            SetLastError(error);
+            return 0;
+        }
+        folder->missing =
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY ||
+            info.dwVolumeSerialNumber != update->view.header->volume;
+    } else {
         DWORD error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_ACCESS_DENIED;
+        folder->missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY;
+        denied = error == ERROR_ACCESS_DENIED;
+        if (!folder->missing && !denied) return 0;
+        update->unread |= denied;
     }
-    FILE_ATTRIBUTE_TAG_INFO tag;
-    BY_HANDLE_FILE_INFORMATION info;
     NativeChild *children = NULL;
     U count = 0;
-    int ok = GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) &&
-             GetFileInformationByHandle(file, &info);
-    if (ok && ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || info.dwVolumeSerialNumber != update->view.header->volume)) {
-        CloseHandle(file);
-        return 1;
+    int ok = 1;
+    if (folder->missing && !folder->id) {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return 0;
     }
-    if (ok && !fresh && !nativeCurrentChildren(update, id, &children, &count)) {
+    if (!folder->missing && !folder->fresh && !nativeCurrentChildren(update, folder->id, &children, &count)) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         ok = 0;
     }
-    BYTE *buffer = malloc(65536);
-    if (ok && !buffer) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); ok = 0; }
-    while (ok) {
+    while (ok && !denied && !folder->missing) {
         if (!GetFileInformationByHandleEx(file, FileFullDirectoryInfo, buffer, 65536)) {
             DWORD error = GetLastError();
             ok = error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND;
@@ -652,13 +697,18 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
                     NativeChild key = {.name = utf8};
                     NativeChild *old = bytes && count ? bsearch(&key, children, count, sizeof(*children), nativeChildOrder) : NULL;
                     int dir = !!(item->FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-                    U changed = minutesOf(item->LastWriteTime.QuadPart), row = old ? old->id : update->nextId++;
-                    Q size = dir ? (old && old->dir ? old->size : 0) : item->EndOfFile.QuadPart;
+                    if (old && old->dir != dir) old = NULL;
                     if (old) old->seen = 1;
-                    if (!old || old->size != size || old->changed != changed || old->dir != dir)
-                        ok = bytes && packLogPut(&update->log, PACK_LOG_PUT | (dir ? PACK_LOG_FOLDER : 0), row, id, size, changed, child + at);
-                    if (ok && dir && (deep || !old || !old->dir))
-                        ok = nativeReadChanges(update, row, child, !old || !old->dir, deep, depth + 1);
+                    U changed = minutesOf(item->LastWriteTime.QuadPart), row = old ? old->id : update->nextId++;
+                    if (dir && (deep || !old)) {
+                        ok = bytes && nativeQueueRelist(pending, folder, child, child + at, row, changed, old);
+                    } else {
+                        Q size = dir ? old->size : item->EndOfFile.QuadPart;
+                        folder->size += size;
+                        if (!old || old->size != size || old->changed != changed)
+                            ok = bytes && packLogPut(&update->log, PACK_LOG_PUT | (dir ? PACK_LOG_FOLDER : 0),
+                                                     row, folder->id, size, changed, child + at);
+                    }
                 }
             }
             if (!item->NextEntryOffset) break;
@@ -666,8 +716,7 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
         }
     }
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(file);
-    free(buffer);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     for (U i = 0; ok && i < count; i++)
         if (!children[i].seen)
             ok = packLogPut(&update->log, PACK_LOG_DELETE, children[i].id, 0, 0, 0, NULL);
@@ -675,6 +724,81 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
         if (children[i].ownsName) free((char *)children[i].name);
     free(children);
     if (!ok && error) SetLastError(error);
+    return ok;
+}
+
+static int nativeResizeParents(NativeUpdate *update, U id, Q size, int missing) {
+    const PackView *view = &update->view;
+    const PackChanges *changes = &update->log.old;
+    Q delta = 0;
+    int first = 1;
+    for (U depth = 0; id && depth < CAP / 2; depth++) {
+        const PackChange *edit = packChangesFind(changes, id);
+        U pos = packIndexForId(view, id), parent = nativeMergedParent(view, changes, id);
+        if (parent == UINT32_MAX ||
+            (edit ? !(edit->flags & PACK_LOG_FOLDER) : pos >= view->header->count || !(view->rows[pos].flags & PACK_DIR)))
+            break;
+        Q before = edit ? edit->size : view->rows[pos].size;
+        if (first) delta = size - before;
+        if (first && missing) {
+            if (!packLogPut(&update->log, PACK_LOG_DELETE, id, 0, 0, 0, NULL)) return 0;
+        } else if (delta) {
+            char original[1200];
+            WCHAR name[300];
+            const char *leaf = edit ? packChangeName(edit) : packName(view, pos, original);
+            U changed = edit ? edit->changed : view->rows[pos].changed;
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, leaf, -1, name, len(name)) ||
+                !packLogPut(&update->log, PACK_LOG_PUT | PACK_LOG_FOLDER, id, parent, before + delta, changed, name))
+                return 0;
+        }
+        if (!delta) return 1;
+        first = 0;
+        id = parent;
+    }
+    if (!id) return 1;
+    SetLastError(ERROR_INVALID_DATA);
+    return 0;
+}
+
+static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int deep) {
+    BYTE *buffer = malloc(65536);
+    if (!buffer) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    NativeRelist *pending = NULL, *listed = NULL;
+    int ok = nativeQueueRelist(&pending, NULL, path, L"", id, 0, NULL);
+    while (ok && pending) {
+        NativeRelist *folder = pending;
+        pending = folder->next;
+        ok = nativeReadDirectory(update, folder, &pending, deep, buffer);
+        free(folder->path);
+        folder->next = listed;
+        listed = folder;
+    }
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    while (pending) {
+        NativeRelist *folder = pending;
+        pending = folder->next;
+        free(folder->path);
+        free(folder);
+    }
+    // Children are listed after their parents, so accumulate their final sizes in reverse order.
+    while (listed) {
+        NativeRelist *folder = listed;
+        listed = folder->next;
+        if (ok && !folder->parent)
+            ok = nativeResizeParents(update, folder->id, folder->size, folder->missing);
+        else if (ok && folder->missing && !folder->fresh)
+            ok = packLogPut(&update->log, PACK_LOG_DELETE, folder->id, 0, 0, 0, NULL);
+        else if (ok && !folder->missing) {
+            folder->parent->size += folder->size;
+            if (folder->fresh || folder->size != folder->before || folder->changed != folder->oldChanged)
+                ok = packLogPut(&update->log, PACK_LOG_PUT | PACK_LOG_FOLDER, folder->id, folder->parent->id,
+                                folder->size, folder->changed, folder->name);
+        }
+        if (!ok && !error) error = GetLastError();
+        free(folder);
+    }
+    free(buffer);
+    if (!ok) SetLastError(error);
     return ok;
 }
 
@@ -699,7 +823,7 @@ static int nativeKeys(PackView *view) {
     return 1;
 }
 static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, const WCHAR *path) {
-    WCHAR rootBuffer[4], part[CAP], found[CAP];
+    WCHAR rootBuffer[4], part[300], found[CAP];
     const WCHAR *root = findRoot(drive, rootBuffer);
     if (!findCompareName(root, path)) return 0;
     const WCHAR *separator = wcsrchr(path, '\\');
@@ -709,12 +833,12 @@ static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, c
         const PackChange *edit = changes->latest[i];
         if (!(edit->flags & PACK_LOG_FOLDER) ||
             !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packChangeName(edit), -1, part, len(part)) ||
-            findCompareName(part, separator + 1)) continue;
+            wcscmp(part, separator + 1)) continue;
         WCHAR *parent = packFolder(view, edit->parent, drive, found, changes);
         if (!parent) continue;
         int chars = (int)wcslen(parent);
         if (chars && parent[chars - 1] == '\\') chars--;
-        if (chars == folderChars && CompareStringOrdinal(parent, chars, path, folderChars, TRUE) == CSTR_EQUAL)
+        if (chars == folderChars && CompareStringOrdinal(parent, chars, path, folderChars, FALSE) == CSTR_EQUAL)
             return edit->id;
     }
     WCHAR folded[300];
@@ -736,68 +860,53 @@ static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, c
         char original[1200];
         if (!(view->rows[i].flags & PACK_DIR) ||
             !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i, original), -1, part, len(part)) ||
-            findCompareName(part, separator + 1)) continue;
+            wcscmp(part, separator + 1)) continue;
         U id = packIdForIndex(view, i);
         if (packChangesFind(changes, id)) continue;
         WCHAR *parent = packFolder(view, packIdForIndex(view, packParent(view->rows + i)), drive, found, changes);
         if (!parent) continue;
         int chars = (int)wcslen(parent);
         if (chars && parent[chars - 1] == '\\') chars--;
-        if (chars == folderChars && CompareStringOrdinal(parent, chars, path, folderChars, TRUE) == CSTR_EQUAL)
+        if (chars == folderChars && CompareStringOrdinal(parent, chars, path, folderChars, FALSE) == CSTR_EQUAL)
             return id;
     }
     return UINT32_MAX;
 }
 
-static int nativeResolveFolder(int drive, WCHAR *path, PackView *view, NativeUpdate *update, U *id) {
-    int ok = 1;
-    int pieces[512], count = 0, length = (int)wcslen(path);
+static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, const PackChanges *changes) {
     WCHAR rootBuffer[4];
     const WCHAR *root = findRoot(drive, rootBuffer);
-    int rootChars = (int)wcslen(root), clipped = length;
-    U parent = nativeFolderId(view, &update->log.old, drive, path);
-    while (ok && parent == UINT32_MAX) {
+    size_t rootChars = wcslen(root);
+    if (_wcsnicmp(path, root, rootChars) ||
+        (root[rootChars - 1] != '\\' && path[rootChars] && path[rootChars] != '\\')) {
+        SetLastError(ERROR_DIRECTORY);
+        return UINT32_MAX;
+    }
+    if (rootChars == 3 && root[1] == L':') path[0] = root[0];
+    // The nearest indexed ancestor enumerates every missing branch before exposing it.
+    U parent = nativeFolderId(view, changes, drive, path);
+    while (parent == UINT32_MAX) {
         WCHAR *separator = wcsrchr(path, '\\');
-        if (!separator || count == len(pieces)) { ok = 0; break; }
-        int at = (int)(separator - path);
-        if (at < rootChars) {
-            pieces[count++] = rootChars;
-            parent = 0;
-            break;
+        if (!separator || (size_t)(separator - path) < rootChars) {
+            path[rootChars] = 0;
+            return 0;
         }
-        pieces[count++] = at + 1;
-        if (clipped < length) path[clipped] = '\\';
-        clipped = at;
-        path[at] = 0;
-        parent = nativeFolderId(view, &update->log.old, drive, path);
+        *separator = 0;
+        parent = nativeFolderId(view, changes, drive, path);
     }
-    if (clipped < length) path[clipped] = '\\';
-    for (int i = count - 1; ok && i >= 0; i--) {
-        int end = i ? pieces[i - 1] - 1 : length;
-        WCHAR native[CAP + 16];
-        WIN32_FILE_ATTRIBUTE_DATA attr;
-        WCHAR terminator = path[end];
-        path[end] = 0;
-        ok = nativePath(path, native, len(native)) && GetFileAttributesExW(native, GetFileExInfoStandard, &attr);
-        if (ok && (attr.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
-            SetLastError(ERROR_ACCESS_DENIED);
-            ok = 0;
-        }
-        if (ok) ok = packLogPut(&update->log, PACK_LOG_PUT | PACK_LOG_FOLDER, update->nextId, parent, 0,
-                                 minutesOf(findTicks(attr.ftLastWriteTime)), path + pieces[i]);
-        path[end] = terminator;
-        if (ok) parent = update->nextId++;
-        else if (!GetLastError()) SetLastError(ERROR_ACCESS_DENIED);
-    }
-    *id = parent;
-    return ok;
+    return parent;
 }
 
-static int nativeUpdateFolder(int drive, WCHAR *path, int deep, PackView *view) {
+enum { NATIVE_UPDATED = 1, NATIVE_UPDATED_UNREADABLE };
+
+static int nativeUpdateFolder(int drive, const WCHAR *path, int deep, PackView *view) {
+    WCHAR *target = _wcsdup(path);
+    if (!target) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     NativeUpdate update = {0};
     AcquireSRWLockExclusive(nativeWrites + drive);
     if (!packOpen(drive, view)) {
         ReleaseSRWLockExclusive(nativeWrites + drive);
+        free(target);
         SetLastError(ERROR_INVALID_DATA);
         return 0;
     }
@@ -806,22 +915,56 @@ static int nativeUpdateFolder(int drive, WCHAR *path, int deep, PackView *view) 
     update.nextId = view->header->lastId;
     for (U i = 0; ok && i < update.log.old.count; i++)
         update.nextId = max(update.nextId, update.log.old.latest[i]->id + 1);
-    U id = UINT32_MAX;
-    ok = ok && nativeResolveFolder(drive, path, view, &update, &id);
+    size_t requested = wcslen(target);
+    U id = ok ? nativeResolveFolder(drive, target, view, &update.log.old) : UINT32_MAX;
     update.view = *view;
-    ok = ok && nativeReadChanges(&update, id, path, 0, deep, 0);
+    // A deep target under an unresolved path is covered by walking that new branch only.
+    ok = ok && id != UINT32_MAX && nativeReadChanges(&update, id, target, deep && requested == wcslen(target));
     ok = packLogEnd(&update.log, ok);
+    free(target);
     ReleaseSRWLockExclusive(nativeWrites + drive);
-    return ok;
+    return ok ? (update.unread ? NATIVE_UPDATED_UNREADABLE : NATIVE_UPDATED) : 0;
+}
+
+typedef struct {
+    NativeFolder *folder;
+    int deep;
+} NativeNotice;
+
+typedef struct {
+    NativeNotice targets[256];
+    int count, capped;
+} NativeNotices;
+
+static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int deep) {
+    int at = list->count;
+    while (at && wcscmp(list->targets[at - 1].folder->path, path)) at--;
+    NativeNotice target;
+    if (at) {
+        target = list->targets[--at];
+        target.deep |= deep;
+    } else {
+        target = (NativeNotice){nativeFolder(path, 0, NULL), deep};
+        if (!target.folder) return 0;
+        if (list->count == len(list->targets)) {
+            list->capped = 1;
+            free(list->targets[0].folder);
+            memmove(list->targets, list->targets + 1, (--list->count) * sizeof(*list->targets));
+        }
+        at = list->count++;
+    }
+    memmove(list->targets + at, list->targets + at + 1, (list->count - at - 1) * sizeof(*list->targets));
+    list->targets[list->count - 1] = target;
+    return 1;
 }
 
 static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackView *view, int *changed, int *unread) {
-    WCHAR rootBuffer[4], path[CAP];
+    WCHAR rootBuffer[4], path[CAP], native[CAP + 16];
     const WCHAR *root = findRoot(drive, rootBuffer);
     int rootChars = (int)wcslen(root);
     int prefix = rootChars + (root[rootChars - 1] != '\\');
-    NativeFolder *targets[256];
-    int count = 0, complete = 1, capped = 0;
+    NativeNotices list = {0};
+    int complete = 1;
     wcscpy(path, root);
     path[prefix - 1] = '\\';
     for (DWORD offset = 0; offset < bytes;) {
@@ -857,44 +1000,41 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
             continue;
         }
         WCHAR *leaf = wcsrchr(path + prefix, '\\');
-        if (leaf) *leaf = 0;
-        else path[rootChars] = 0;
-        int at = count;
-        while (at && findCompareName(targets[at - 1]->path, path)) at--;
-        NativeFolder *target;
-        if (at) {
-            target = targets[--at];
-        } else {
-            target = nativeFolder(path, 0, NULL);
-            if (!target) { complete = 0; break; }
-            if (count == len(targets)) {
-                capped = 1;
-                complete = 0;
-                free(targets[0]);
-                memmove(targets, targets + 1, (--count) * sizeof(*targets));
-            }
-            at = count++;
+        if (!leaf) leaf = path + rootChars;
+        WCHAR separator = *leaf;
+        *leaf = 0;
+        int added = nativeNotifyPush(&list, path, 0);
+        *leaf = separator;
+        int deep = event->Action == FILE_ACTION_ADDED || event->Action == FILE_ACTION_RENAMED_NEW_NAME;
+        if (added && (deep || event->Action == FILE_ACTION_MODIFIED) &&
+            nativePath(path, native, len(native))) {
+            DWORD attrs = GetFileAttributesW(native);
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY)
+                added = nativeNotifyPush(&list, path, deep);
         }
-        memmove(targets + at, targets + at + 1, (count - at - 1) * sizeof(*targets));
-        targets[count - 1] = target;
+        if (!added) { complete = 0; break; }
         if (!next) break;
         offset += next;
     }
-    if (capped && driven) fprintf(stderr, "search %c notification batch exceeded the directory limit; applying the newest directories first\n", 'A' + drive);
-    if (changed) *changed = count != 0;
+    if (list.capped && driven) fprintf(stderr, "search %c notification batch exceeded the directory limit; applying the newest directories first\n", 'A' + drive);
+    if (changed) *changed = list.count != 0;
     // A whole-volume burst must not discard the most recent directories or hold up the next read.
     double until = now() + 100;
-    while (count) {
-        NativeFolder *target = targets[--count];
+    while (list.count) {
+        NativeNotice target = list.targets[--list.count];
         if (now() >= until) {
             complete = 0;
-            free(target);
+            free(target.folder);
             continue;
         }
-        WCHAR native[CAP + 16];
-        DWORD attrs = nativePath(target->path, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-            !nativeUpdateFolder(drive, target->path, 0, view)) {
+        const WCHAR *folder = target.folder->path;
+        DWORD attrs = nativePath(folder, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
+        int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
+            nativeUpdateFolder(drive, folder, target.deep, view) : NATIVE_UPDATED;
+        if (result == NATIVE_UPDATED_UNREADABLE) {
+            if (unread) *unread = 1;
+        } else if (!result) {
             DWORD error = GetLastError();
             if (error == ERROR_ACCESS_DENIED) {
                 if (unread) *unread = 1;
@@ -903,9 +1043,9 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
                 if (driven) fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
             }
         }
-        free(target);
+        free(target.folder);
     }
-    return complete;
+    return complete && !list.capped;
 }
 
 #include "findjournal.h"

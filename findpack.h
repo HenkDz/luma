@@ -351,7 +351,7 @@ static int packPut(FILE *file, const void *data, size_t bytes) {
 typedef struct {
     WCHAR stage[660], target[660];
     FILE *names, *rows;
-    int owns;
+    int owns, sumFolders;
 } PackOutput;
 static FILE *packStream(HANDLE file, int writingOnly) {
     if (file == INVALID_HANDLE_VALUE) return NULL;
@@ -390,6 +390,39 @@ static int packOutputOpen(PackOutput *out, int drive, PackHeader *h, const Q *id
            packPut(out->rows, h, sizeof(*h)) && packPut(out->rows, ids, (size_t)blocks * PACK_WORDS * sizeof(*ids)) &&
            packPut(out->rows, ranks, (size_t)blocks * sizeof(*ranks));
 }
+static int packSumFolders(PackRow *rows, U count) {
+    int ordered = 1;
+    for (U i = 0; i < count; i++) {
+        if (rows[i].flags & PACK_DIR) rows[i].size = 0;
+        if (i) {
+            U parent = packParent(rows + i);
+            if (parent >= count || !(rows[parent].flags & PACK_DIR)) return 0;
+            ordered &= parent < i;
+        }
+    }
+    if (ordered) {
+        for (U i = count - 1; i; i--) rows[packParent(rows + i)].size += rows[i].size;
+        return 1;
+    }
+    // Imported rows can refer to a parent with a later ID.
+    U *children = calloc(count, sizeof(*children));
+    if (!children) return 0;
+    for (U i = 1; i < count; i++) children[packParent(rows + i)]++;
+    U summed = 0;
+    for (U i = 1; i < count; i++) {
+        for (U at = i; at && !children[at];) {
+            U parent = packParent(rows + at);
+            rows[parent].size += rows[at].size;
+            children[at] = UINT32_MAX;
+            children[parent]--;
+            summed++;
+            at = parent;
+        }
+    }
+    free(children);
+    return summed == count - 1;
+}
+
 static int packOutputFinish(PackOutput *out, PackHeader *h, U offset, int ok) {
     if (ok) {
         BYTE pad[32] = {0};
@@ -398,7 +431,8 @@ static int packOutputFinish(PackOutput *out, PackHeader *h, U offset, int ok) {
         HANDLE file = (HANDLE)_get_osfhandle(_fileno(out->names));
         HANDLE map = ok ? CreateFileMappingW(file, NULL, PAGE_READWRITE, 0, 0, NULL) : NULL;
         BYTE *view = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0) : NULL;
-        ok = view && packSeal(h, view + sizeof(*h), h->seal);
+        ok = view && (!out->sumFolders || packSumFolders((PackRow *)(view + packRowsAt(h->lastId)), h->count)) &&
+             packSeal(h, view + sizeof(*h), h->seal);
         if (ok) {
             PackView checked = {0};
             memcpy(view, h, sizeof(*h));
@@ -786,7 +820,8 @@ static const char *packName(const PackView *view, U id, char buffer[1200]) {
     return buffer;
 }
 static int packFolderAvailable(const PackView *view, U id, const PackChanges *changes) {
-    for (int depth = 0; id && depth < 512; depth++) {
+    U limit = min(view->header->count + changes->count, CAP / 2);
+    for (U depth = 0; id && depth < limit; depth++) {
         const PackChange *edit = packChangesFind(changes, id);
         if (edit) {
             if (!(edit->flags & PACK_LOG_FOLDER)) return 0;
@@ -803,11 +838,12 @@ static WCHAR *packFolder(const PackView *view, U id, int drive, WCHAR buffer[CAP
     WCHAR *at = buffer + CAP - 1;
     *at = 0;
     // Every non-root component is checked again before it can become a Windows path.
-    for (int depth = 0; id && depth < 512; depth++) {
+    while (id) {
         WCHAR part[300];
         const PackChange *edit = changes ? packChangesFind(changes, id) : NULL;
         U position = changes ? packIndexForId(view, id) : id;
-        if (edit ? !(edit->flags & PACK_LOG_FOLDER) : position >= view->header->count)
+        if (edit ? !(edit->flags & PACK_LOG_FOLDER) :
+            (position >= view->header->count || !(view->rows[position].flags & PACK_DIR)))
             return NULL;
         char original[1200];
         const char *leaf = edit ? packChangeName(edit) : packName(view, position, original);
@@ -823,8 +859,6 @@ static WCHAR *packFolder(const PackView *view, U id, int drive, WCHAR buffer[CAP
             if (changes) id = packIdForIndex(view, id);
         }
     }
-    if (id)
-        return NULL;
     WCHAR normal[4];
     const WCHAR *root = findRoot(drive, normal);
     size_t n = wcslen(root);
@@ -910,7 +944,7 @@ static BYTE *packArea(const PackView *view, const char *seed) {
     size_t n = strlen(seed);
     for (U i = 0; i < count; i++) {
         U at = i;
-        for (U depth = 0; at < count && depth < 512; depth++) {
+        for (U depth = 0; at < count && depth < min(count, CAP / 2); depth++) {
             if ((area[at / 8] & (1u << (at % 8))) ||
                 !strncmp(view->names + view->rows[at].offset, seed, n)) {
                 area[i / 8] |= (BYTE)(1u << (i % 8));
@@ -960,7 +994,13 @@ static DWORD WINAPI packScan(void *arg) {
             }
             if (!available) continue;
         }
-        int rank = packRank(fold, q->rank), decoded = 0;
+        if (lane->changes) parent = packIdForIndex(view, parent);
+        if (lastParent != parent) {
+            folder = packFolder(view, parent, lane->drive, folderBuffer, lane->changes);
+            lastParent = parent;
+        }
+        if (!folder) continue;
+        int rank = packRank(fold, q->rank);
         if (!q->complex) {
             lane->total++;
             // Without a page boundary a rejected rank still contributes to the total.
@@ -969,16 +1009,8 @@ static DWORD WINAPI packScan(void *arg) {
                 continue;
             }
         }
-        if (lane->changes) parent = packIdForIndex(view, parent);
-        if (lastParent != parent) {
-            folder = packFolder(view, parent, lane->drive, folderBuffer, lane->changes);
-            lastParent = parent;
-        }
-        if (folder) {
-            char original[1200];
-            decoded = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i, original), -1, name, len(name));
-        }
-        if (!decoded) {
+        char original[1200];
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i, original), -1, name, len(name))) {
             lane->error = 1;
             break;
         }
