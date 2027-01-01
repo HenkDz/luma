@@ -42,9 +42,7 @@ typedef struct {
 } PackView;
 static PackView packViews[26];
 static volatile LONG packBad[26];
-#ifdef LUMA_TEST
 static SRWLOCK packLiveGate[26];
-#endif
 
 static U packBlocks(U lastId) { return lastId / (64 * PACK_WORDS) + 1; }
 static Q packRowsAt(U lastId) {
@@ -203,6 +201,7 @@ static int packOpen(int drive, PackView *view) {
     return 1;
 }
 
+#ifdef LUMA_TEST
 static int packTrack(sqlite3 *s) {
     sqlite3_stmt *version = findPrepare(s, "PRAGMA user_version;");
     int current = sqlite3_step(version) == SQLITE_ROW && sqlite3_column_int(version, 0) == 1;
@@ -243,6 +242,7 @@ static int packClock(sqlite3 *s, Q *seq, Q *floor, U *volume, Q *epoch) {
     sqlite3_finalize(q);
     return ok;
 }
+#endif
 static int packPut(FILE *file, const void *data, size_t bytes) {
     return fwrite(data, 1, bytes, file) == bytes;
 }
@@ -332,8 +332,11 @@ static int packExport(int drive, sqlite3 *s, int legacy) {
         ok = findCoverage(s, &partial) && serial && sqlite3_step(serial) == SQLITE_ROW;
         if (ok) h.volume = (U)sqlite3_column_int64(serial, 0);
         sqlite3_finalize(serial);
-    } else if (ok)
+    }
+#ifdef LUMA_TEST
+    else if (ok)
         ok = packClock(s, &h.generation, &floor, &h.volume, &h.epoch);
+#endif
     sqlite3_stmt *q = findPrepare(s, "SELECT count(*),max(id) FROM entry;");
     if (q && sqlite3_step(q) == SQLITE_ROW) {
         h.count = (U)sqlite3_column_int64(q, 0);
@@ -410,6 +413,7 @@ static int packExport(int drive, sqlite3 *s, int legacy) {
 #endif
     return packOutputSwap(&out, ok);
 }
+#ifdef LUMA_TEST
 static int packPublish(int drive, sqlite3 *s) { return packExport(drive, s, 0); }
 
 static DWORD WINAPI packMaintain(void *unused) {
@@ -456,6 +460,7 @@ static DWORD WINAPI packMaintain(void *unused) {
     }
     return 0;
 }
+#endif
 
 static int packContainsScalar(const char *name, size_t n, const char *word, size_t length) {
     if (n < length)
@@ -896,37 +901,30 @@ static void packMerge(FindPage *page, PackLane *lane) {
 }
 static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int reverse, FindAnchor *anchor) {
     PackView *view = packViews + drive;
-#ifdef LUMA_TEST
-    if (findTestNativeLive) AcquireSRWLockShared(packLiveGate + drive);
-#endif
+    int standalone = findUsesPacked();
+    if (standalone) AcquireSRWLockShared(packLiveGate + drive);
     int opened = packOpen(drive, view);
     if (!opened) {
-#ifdef LUMA_TEST
-        if (findTestNativeLive) ReleaseSRWLockShared(packLiveGate + drive);
-#endif
+        if (standalone) ReleaseSRWLockShared(packLiveGate + drive);
         return 0;
     }
-    sqlite3 *s = findOpen(drive, 0);
-    Q seq = 0, floor = 0, epoch = 0, generation = view->header->generation;
-    U volume = 0, count = view->header->count;
-    int standalone = 0;
+    Q generation = view->header->generation;
+    U count = view->header->count;
+    int ok = 1;
 #ifdef LUMA_TEST
-    standalone = (findTestFrozen || findTestNativeLive) && !s && !view->header->epoch;
-#endif
-    int ok = s && findSQL(s, "BEGIN;") && packClock(s, &seq, &floor, &volume, &epoch) &&
-             seq >= generation && floor <= generation && volume == view->header->volume &&
-             epoch == view->header->epoch;
-    if (!ok && !standalone) {
-#ifdef LUMA_TEST
-        if (findTestNativeLive) ReleaseSRWLockShared(packLiveGate + drive);
-#endif
+    sqlite3 *s = standalone ? NULL : findOpen(drive, 0);
+    Q seq = 0, floor = 0, epoch = 0;
+    U volume = 0;
+    if (!standalone && !(s && findSQL(s, "BEGIN;") && packClock(s, &seq, &floor, &volume, &epoch) &&
+             seq >= generation && floor <= generation && volume == view->header->volume && epoch == view->header->epoch)) {
         InterlockedExchange(packBad + drive, 1);
         sqlite3_close(s);
         return 0;
     }
-    BYTE *skip = NULL;
     U seen = 0;
     int step = SQLITE_DONE;
+#endif
+    BYTE *skip = NULL;
     PackChanges changes = {0};
     if (standalone) {
         ok = !findAbort(&p->serial) && packLogLoad(drive, view->header->epoch, generation, &changes);
@@ -943,7 +941,9 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
             }
             changes.directories |= !!(edit->flags & PACK_LOG_FOLDER);
         }
-    } else {
+    }
+#ifdef LUMA_TEST
+    else {
         sqlite3_progress_handler(s, 512, findAbort, &p->serial);
         sqlite3_stmt *events = findPrepare(s, "SELECT id FROM pack_events WHERE seq>? LIMIT ?;");
         sqlite3_bind_int64(events, 1, generation);
@@ -965,9 +965,8 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
         ok = ok && step == SQLITE_DONE && !findAbort(&p->serial);
         sqlite3_finalize(events);
     }
-#ifdef LUMA_TEST
-    if (findTestNativeLive) ReleaseSRWLockShared(packLiveGate + drive);
 #endif
+    if (standalone) ReleaseSRWLockShared(packLiveGate + drive);
     PackQuery *plan = calloc(1, sizeof(*plan));
     enum { lanes = 4 };
     PackLane *work = calloc(lanes + 1, sizeof(*work));
@@ -1027,6 +1026,7 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
         }
         ok = ok && !delta->error && !findAbort(&p->serial);
     }
+#ifdef LUMA_TEST
     if (ok && seen) {
         delta->query = plan;
         FindFilter filter = *f;
@@ -1053,6 +1053,7 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
         ok = ok && step == SQLITE_DONE && !findAbort(&p->serial);
         sqlite3_finalize(q);
     }
+#endif
     for (int i = 0; work && i <= lanes; i++) {
         if (ok)
             packMerge(p, work + i);
@@ -1067,6 +1068,8 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     free(work);
     free(plan);
     packChangesClose(&changes);
+#ifdef LUMA_TEST
     sqlite3_close(s);
+#endif
     return ok;
 }

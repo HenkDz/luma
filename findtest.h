@@ -1,5 +1,4 @@
 #ifdef LUMA_TEST
-#include "findnative.h"
 static unsigned findPackImport(const WCHAR *source, const WCHAR *target) {
     WCHAR home[600];
     DWORD sourceLength = GetFullPathNameW(source, len(home), home, NULL);

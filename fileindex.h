@@ -1,18 +1,25 @@
-// Search owns its database and never borrows a tree. One writer, one cancellable reader.
+// Search owns its packed list and never borrows the browsing tree.
 #define FIND_DONE (WM_APP + 52)
 #define FIND_CHANGED (WM_APP + 53)
 #define FIND_PAGE 512
 enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTIAL, FIND_ERROR };
 static volatile LONG findState[26], findUnread[26], findUncertain[26], findRepair[26], findSerial, findClosing, findRecheck;
 static WCHAR findHome[600];
+static WCHAR findTestNativeScope[CAP];
 #ifdef LUMA_TEST
 static const WCHAR *findTestRoots[26];
 static const WCHAR *findTestTrace;
 static int findTestFrozen;
 static int findTestQueryTimes;
 static int findTestNativeLive;
-static WCHAR findTestNativeScope[CAP];
 #endif
+static int findUsesPacked(void) {
+#ifdef LUMA_TEST
+    return findTestNativeLive || findTestFrozen;
+#else
+    return 1;
+#endif
+}
 static const WCHAR *findRoot(int drive, WCHAR root[4]) {
 #ifdef LUMA_TEST
     if (findTestRoots[drive])
@@ -25,10 +32,8 @@ static const WCHAR *findRoot(int drive, WCHAR root[4]) {
     return root;
 }
 static HANDLE findWake, findWriter, findReader, findPacker;
-static int packTrack(sqlite3 *s);
 #ifdef LUMA_TEST
-static DWORD WINAPI findNativeMaintain(void *unused);
-static DWORD WINAPI findNativePacker(void *unused);
+static int packTrack(sqlite3 *s);
 #endif
 static int findDrive = -1, findOrder, findReverse;
 static DWORD findMask;
@@ -118,7 +123,9 @@ static sqlite3 *findOpenAt(const WCHAR *directory, int drive, int writing) {
     }
     return s;
 }
+#ifdef LUMA_TEST
 static sqlite3 *findOpen(int drive, int writing) { return findOpenAt(findHome, drive, writing); }
+#endif
 static void findStatus(int drive, int status) {
     LONG previous = InterlockedExchange(findState + drive, status);
     PostMessageW(app, FIND_CHANGED, previous != status, 0);
@@ -134,6 +141,7 @@ static int findGoodName(const WCHAR *name, int n) {
     return 1;
 }
 
+#ifdef LUMA_TEST
 typedef struct {
     sqlite3 *db;
     sqlite3_stmt *put, *since, *list, *pending, *live, *queueChildren, *expired, *erase, *stamp;
@@ -352,7 +360,6 @@ static int findWalkSome(FindBuild *b, sqlite3_stmt *list, sqlite3_int64 *cursor,
     }
     return 0;
 }
-#ifdef LUMA_TEST
 static int findWalk(FindBuild *b, int offline) {
     sqlite3_int64 cursor = 0;
     return findWalkSome(b, offline ? b->list : b->pending, &cursor, 0, 0);
@@ -411,6 +418,7 @@ static int findCoverage(sqlite3 *s, int *partial) {
     sqlite3_finalize(q);
     return complete;
 }
+#ifdef LUMA_TEST
 static int findJournalHead(FindVolume *v, USN_JOURNAL_DATA_V0 *info) {
     DWORD size;
     return v->journal && v->journal != INVALID_HANDLE_VALUE &&
@@ -654,6 +662,7 @@ static int findResetDrive(int drive, FindVolume *v) {
     sqlite3_close(s);
     return ok;
 }
+#endif
 static void findCloseVolume(FindVolume *v) {
     if (v->handle && v->handle != INVALID_HANDLE_VALUE) {
         DWORD bytes;
@@ -669,6 +678,7 @@ static void findCloseVolume(FindVolume *v) {
     free(v->buffer);
     *v = (FindVolume){0};
 }
+#ifdef LUMA_TEST
 static void findWatchFailed(int drive, FindVolume *v) {
     findCloseVolume(v);
     v->retryAt = now() + 2000;
@@ -784,6 +794,7 @@ static DWORD WINAPI findMaintain(void *unused) {
         CloseHandle(lanes[i]);
     return 0;
 }
+#endif
 
 extern Q lens_search_amount(const char *, size_t);
 extern Q lens_search_age(const char *, size_t);
@@ -1062,12 +1073,14 @@ static int findMatchFields(FindFilter *f, const WCHAR *name, const WCHAR *folder
         ok = folder && actual && findShared(folder, actual);
     return ok;
 }
+#ifdef LUMA_TEST
 static void findMatch(sqlite3_context *ctx, int argc, sqlite3_value **v) {
     FindFilter *f = sqlite3_user_data(ctx);
     sqlite3_result_int(ctx, findMatchFields(f, sqlite3_value_text16(v[0]), sqlite3_value_text16(v[1]),
                        sqlite3_value_int64(v[2]), sqlite3_value_int64(v[3]), sqlite3_value_int(v[4]),
                        sqlite3_value_text16(v[5]), sqlite3_value_int64(v[6])));
 }
+#endif
 static int findRankName(const FindFilter *f, const WCHAR *name) {
     int rank = 2;
     if (name && *f->rank) {
@@ -1087,9 +1100,11 @@ static int findRankName(const FindFilter *f, const WCHAR *name) {
     }
     return rank;
 }
+#ifdef LUMA_TEST
 static void findRank(sqlite3_context *ctx, int argc, sqlite3_value **v) {
     sqlite3_result_int(ctx, findRankName(sqlite3_user_data(ctx), sqlite3_value_text16(v[0])));
 }
+#endif
 static int findCompareName(const WCHAR *a, const WCHAR *b) {
     return CompareStringOrdinal(a, -1, b, -1, TRUE) - CSTR_EQUAL;
 }
@@ -1109,6 +1124,7 @@ static int findCompare(const FindRow *a, const FindRow *b, int order, int revers
     cmp = wcscmp(a->name, b->name);
     return cmp ? cmp : wcscmp(a->folder, b->folder);
 }
+#ifdef LUMA_TEST
 static int findCollate(void *unused, int an, const void *a, int bn, const void *b) {
     return CompareStringOrdinal(a, an / (int)sizeof(WCHAR), b, bn / (int)sizeof(WCHAR), TRUE) - CSTR_EQUAL;
 }
@@ -1224,7 +1240,9 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
     sqlite3_finalize(q);
     sqlite3_close(s);
 }
+#endif
 #include "findpack.h"
+#include "findnative.h"
 typedef struct {
     FindPage *page;
     FindFilter filter;
@@ -1235,7 +1253,13 @@ static DWORD WINAPI findQueryDrive(void *arg) {
     FindReadJob *job = arg;
     if (!packReadDrive(job->page, &job->filter, job->drive, job->order, job->reverse, job->anchor)) {
         job->page->totalKnown = 0;
-        findReadDrive(job->page, &job->filter, job->drive, job->order, job->reverse, job->anchor);
+#ifdef LUMA_TEST
+        if (!findUsesPacked()) {
+            findReadDrive(job->page, &job->filter, job->drive, job->order, job->reverse, job->anchor);
+            return 0;
+        }
+#endif
+        job->page->error = findState[job->drive] != FIND_BUILDING;
     }
     return 0;
 }
@@ -1336,8 +1360,13 @@ static void findStart(void) {
     if (findWake)
         return;
     WCHAR home[600];
+#ifdef LUMA_TEST
+    const WCHAR *cache = L"\\file-search-v1";
+#else
+    const WCHAR *cache = L"\\file-search-v2";
+#endif
     if (!homeOf(home, len(home), L"") || !makeFolder(home) ||
-        !homeOf(findHome, len(findHome), L"\\file-search-v1") || !makeFolder(findHome))
+        !homeOf(findHome, len(findHome), cache) || !makeFolder(findHome))
         return;
     DWORD connected = GetLogicalDrives();
     for (int i = 0; i < 26; i++) {
@@ -1360,15 +1389,15 @@ static void findStart(void) {
 #ifdef LUMA_TEST
         if (findTestFrozen)
             return;
-        if (findTestNativeLive) {
+        if (!findUsesPacked()) {
+            findWriter = CreateThread(NULL, 0, findMaintain, NULL, 0, NULL);
+            findPacker = CreateThread(NULL, 0, packMaintain, NULL, 0, NULL);
+        } else
+#endif
+        {
             findWriter = CreateThread(NULL, 0, findNativeMaintain, NULL, 0, NULL);
             findPacker = CreateThread(NULL, 0, findNativePacker, NULL, 0, NULL);
-            if (findPacker) SetThreadPriority(findPacker, THREAD_PRIORITY_BELOW_NORMAL);
-            return;
         }
-#endif
-        findWriter = CreateThread(NULL, 0, findMaintain, NULL, 0, NULL);
-        findPacker = CreateThread(NULL, 0, packMaintain, NULL, 0, NULL);
         if (findPacker)
             SetThreadPriority(findPacker, THREAD_PRIORITY_BELOW_NORMAL);
         if (findWriter)
