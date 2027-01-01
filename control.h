@@ -428,6 +428,9 @@ static void run(U cmd, U arg) {
     case CMD_FIND_NEXT:
         findPage(cmd == CMD_FIND_NEXT ? 1 : -1);
         break;
+    case CMD_FIND_RECHECK:
+        findRecheckNow();
+        break;
     case CMD_FIND_OPEN:
     case CMD_FIND_EXPLORER:
     case CMD_FIND_COPY:
@@ -1076,7 +1079,7 @@ static void setHot(U key) {
     hot = key;
     hotGlide = (Glide){.from = 0, .to = 1, .start = now(), .ms = 110};
     tipAt = now();
-    if (KIND(key) == K_CMD || KIND(key) == K_TILE || KIND(key) == K_BAR)
+    if (KIND(key) == K_CMD || KIND(key) == K_TILE || KIND(key) == K_BAR || KIND(key) == K_FIND_ROW)
         SetTimer(app, 5, KIND(key) == K_TILE ? 260 : 500, NULL);
     if (KIND(key) == K_ITEM && pop.kind && usable((int)ARG(key)))
         pop.cur = (int)ARG(key);

@@ -3,7 +3,7 @@
 #define FIND_CHANGED (WM_APP + 53)
 #define FIND_PAGE 512
 enum { FIND_NONE, FIND_QUEUED, FIND_BUILDING, FIND_SAVED, FIND_READY, FIND_PARTIAL, FIND_ERROR };
-static volatile LONG findState[26], findSerial, findClosing;
+static volatile LONG findState[26], findUnread[26], findUncertain[26], findSerial, findClosing, findRecheck;
 static WCHAR findHome[600];
 static HANDLE findWake, findWriter, findReader;
 static int findDrive = -1, findOrder, findReverse;
@@ -14,6 +14,7 @@ typedef struct {
     Q size;
     U changed;
     int dir, rank;
+    int mark;
 } FindRow;
 typedef struct {
     WCHAR name[300], folder[CAP];
@@ -90,6 +91,15 @@ static void findStatus(int drive, int status) {
     PostMessageW(app, FIND_CHANGED, previous != status, 0);
 }
 static Q findTicks(FILETIME t) { return ((Q)t.dwHighDateTime << 32) | t.dwLowDateTime; }
+static int findGoodName(const WCHAR *name, int n) {
+    for (int i = 0; i < n; i++)
+        if (name[i] >= 0xd800 && name[i] <= 0xdfff) {
+            if (name[i] >= 0xdc00 || i + 1 == n || name[i + 1] < 0xdc00 || name[i + 1] > 0xdfff)
+                return 0;
+            i++;
+        }
+    return 1;
+}
 
 typedef struct {
     sqlite3 *db;
@@ -195,6 +205,8 @@ static int findFolder(FindBuild *b, sqlite3_int64 id, const WCHAR *path, Q stamp
             int n = item->FileNameLength / sizeof(WCHAR);
             const WCHAR *name = item->FileName;
             int dir = !!(item->FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+            if (item->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                b->partial = 1;
             if (n && n < 300 && prefix + n + 2 < CAP &&
                 !(n <= 2 && name[0] == '.' && (n == 1 || name[1] == '.')) &&
                 !(item->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -204,7 +216,9 @@ static int findFolder(FindBuild *b, sqlite3_int64 id, const WCHAR *path, Q stamp
                     child[at++] = '\\';
                 wmemcpy(child + at, name, n);
                 child[at + n] = 0;
-                if (CompareStringOrdinal(child, -1, findHome, -1, TRUE) != CSTR_EQUAL)
+                if (!findGoodName(name, n))
+                    b->partial = 1;
+                else if (CompareStringOrdinal(child, -1, findHome, -1, TRUE) != CSTR_EQUAL)
                     ok = findSaveItem(b, id, child + at, child, dir, dir ? 0 : item->EndOfFile.QuadPart,
                                       item->LastWriteTime.QuadPart);
             }
@@ -426,6 +440,14 @@ static int findSync(int drive, FindVolume *v) {
     }
     double deadline = cold ? now() + 420 : 0;
     int done = ok ? findWalkSome(&b, !cold && !replayed, deadline) : 0;
+    if (done == 1) {
+        // Folder timestamps can miss changes made while notifications were unavailable.
+        InterlockedExchange(findUncertain + drive, !cold && !replayed);
+        sqlite3_stmt *unread = findPrepare(s, "SELECT count(*) FROM entry WHERE path IS NOT NULL AND stamp=-2;");
+        if (sqlite3_step(unread) == SQLITE_ROW)
+            InterlockedExchange(findUnread + drive, sqlite3_column_int(unread, 0));
+        sqlite3_finalize(unread);
+    }
     ok = done && findSQL(s, "DELETE FROM coverage;");
     sqlite3_stmt *coverage = findPrepare(s, "INSERT INTO coverage VALUES(?,?);");
     sqlite3_bind_int(coverage, 1, done == 1);
@@ -492,6 +514,17 @@ static int findApply(int drive, FindVolume *v, const BYTE *data, DWORD size) {
         InterlockedExchange(findState + drive, FIND_PARTIAL);
     return ok ? touched ? 1 : 2 : 0;
 }
+static int findResetDrive(int drive, FindVolume *v) {
+    sqlite3 *s = findOpen(drive, 1);
+    if (!s)
+        return 0;
+    sqlite3_progress_handler(s, 4096, findAbort, NULL);
+    int ok = findVolumeCurrent(s, v->volume) &&
+             findSQL(s, "BEGIN; UPDATE entry SET stamp=-1 WHERE path IS NOT NULL;"
+                         " UPDATE coverage SET complete=0,partial=0; COMMIT;");
+    sqlite3_close(s);
+    return ok;
+}
 static DWORD WINAPI findMaintain(void *unused) {
     FindVolume volumes[26] = {0};
     BYTE *batch = malloc(FIND_WATCH_BYTES);
@@ -521,8 +554,14 @@ static DWORD WINAPI findMaintain(void *unused) {
             findStatus(i, state);
         }
     while (batch && !findClosing) {
+        DWORD recheck = InterlockedExchange(&findRecheck, 0);
         for (int i = 0; i < 26 && !findClosing; i++) {
             FindVolume *v = volumes + i;
+            if (v->ready && (recheck & (1u << i))) {
+                int reset_ = findResetDrive(i, v);
+                v->ready = v->cold = reset_;
+                findStatus(i, reset_ ? FIND_BUILDING : FIND_ERROR);
+            }
             DWORD size = 0;
             if (!v->ready || WaitForSingleObject(v->watch.hEvent, 0) != WAIT_OBJECT_0)
                 continue;
@@ -611,6 +650,24 @@ static const struct {
 static int findPrefix(const WCHAR *s, const WCHAR *prefix) {
     return !wcsncmp(s, prefix, wcslen(prefix));
 }
+static const WCHAR *findLetter(const WCHAR *p) {
+    return p + (p[0] >= 0xd800 && p[0] <= 0xdbff && p[1] >= 0xdc00 && p[1] <= 0xdfff ? 2 : 1);
+}
+static int findRankGap(WCHAR c) { return c == ' ' || c == '-' || c == '_' || c == '.'; }
+static int findGram(const WCHAR *word, int wild, WCHAR *gram) {
+    const WCHAR *p = word;
+    for (int i = 0; i < 3; i++) {
+        if (!*p || *p < 32 || *p == '"' || (wild && (*p == '*' || *p == '?')))
+            return 0;
+        p = findLetter(p);
+    }
+    int n = (int)(p - word);
+    gram[0] = '"';
+    wmemcpy(gram + 1, word, n);
+    gram[n + 1] = '"';
+    gram[n + 2] = 0;
+    return 1;
+}
 static void findParse(FindFilter *f, const WCHAR *query) {
     WCHAR *out = f->words;
     const WCHAR *at = query;
@@ -694,19 +751,26 @@ static void findParse(FindFilter *f, const WCHAR *query) {
         if (k == FIND_WORD) {
             if (!f->firstWord)
                 f->firstWord = s;
-            if (*f->rank)
-                wcscat(f->rank, L" ");
-            wcscat(f->rank, s);
+            WCHAR *rank = f->rank + wcslen(f->rank);
+            for (const WCHAR *p = s; *p; p++)
+                if (!findRankGap(*p))
+                    *rank++ = *p;
+            *rank = 0;
         }
         if (k == FIND_WORD || k == FIND_PATTERN) {
             // Every required literal contributes trigrams. Quoting avoids FTS query operators.
-            for (const WCHAR *t = s; t[0] && t[1] && t[2] && wcslen(f->fts) < len(f->fts) - 13; t++) {
-                if (t[0] < 32 || t[0] > 126 || t[1] < 32 || t[1] > 126 || t[2] < 32 || t[2] > 126 ||
-                    wcschr(L"*?\"", t[0]) || wcschr(L"*?\"", t[1]) || wcschr(L"*?\"", t[2]))
+            for (const WCHAR *t = s; *t && wcslen(f->fts) < len(f->fts) - 14; t = findLetter(t)) {
+                WCHAR gram[9];
+                if (!findGram(t, k == FIND_PATTERN, gram) || wcsstr(f->fts, gram))
                     continue;
-                WCHAR gram[] = {'"', t[0], t[1], t[2], '"', 0};
-                if (wcsstr(f->fts, gram))
-                    continue;
+                if (*f->fts)
+                    wcscat(f->fts, L" AND ");
+                wcscat(f->fts, gram);
+            }
+        } else if (k == FIND_EXT && *s && !wcspbrk(s, L",;") && wcslen(f->fts) < len(f->fts) - 14) {
+            WCHAR ending[1101], gram[9];
+            swprintf(ending, len(ending), L".%ls", s);
+            if (findGram(ending, 0, gram)) {
                 if (*f->fts)
                     wcscat(f->fts, L" AND ");
                 wcscat(f->fts, gram);
@@ -719,9 +783,6 @@ static void findParse(FindFilter *f, const WCHAR *query) {
             f->directory = 1;
         else if (f->terms[i].kind == FIND_TYPE && !wcscmp(f->terms[i].text, L"file"))
             f->directory = 0;
-}
-static const WCHAR *findLetter(const WCHAR *p) {
-    return p + (p[0] >= 0xd800 && p[0] <= 0xdbff && p[1] >= 0xdc00 && p[1] <= 0xdfff ? 2 : 1);
 }
 static int findGlob(const WCHAR *text, const WCHAR *pattern) {
     const WCHAR *star = NULL, *known = NULL;
@@ -846,8 +907,21 @@ static void findRank(sqlite3_context *ctx, int argc, sqlite3_value **v) {
     FindFilter *f = sqlite3_user_data(ctx);
     const WCHAR *name = sqlite3_value_text16(v[0]);
     int rank = 2;
-    if (name && *f->rank)
-        rank = !wcscmp(name, f->rank) ? 0 : findPrefix(name, f->rank) ? 1 : 2;
+    if (name && *f->rank) {
+        const WCHAR *wanted = f->rank;
+        while (*wanted) {
+            while (findRankGap(*name))
+                name++;
+            if (*name != *wanted)
+                break;
+            name++, wanted++;
+        }
+        if (!*wanted) {
+            while (findRankGap(*name))
+                name++;
+            rank = *name ? 1 : 0;
+        }
+    }
     sqlite3_result_int(ctx, rank);
 }
 static int findCompareName(const WCHAR *a, const WCHAR *b) {
@@ -902,13 +976,8 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
     static const char *const orders[] = {"7", "e.name COLLATE filename", "d.path COLLATE filename", "e.size", "e.changed"};
     sqlite3_stmt *q = NULL;
     char sql[1300], area[420];
-    WCHAR seedGram[6] = L"";
-    if (wcslen(f->pathSeed) >= 3) {
-        const WCHAR *p = f->pathSeed;
-        if (p[0] >= 32 && p[0] <= 126 && p[1] >= 32 && p[1] <= 126 && p[2] >= 32 && p[2] <= 126 &&
-            p[0] != '"' && p[1] != '"' && p[2] != '"')
-            swprintf(seedGram, len(seedGram), L"\"%.3ls\"", p);
-    }
+    WCHAR seedGram[9] = L"";
+    findGram(f->pathSeed, 0, seedGram);
     for (int fts = *f->fts || *seedGram; fts >= 0 && !q; fts--) {
         *area = 0;
         if (*f->pathSeed)
@@ -969,6 +1038,7 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
             p->error = 1;
             break;
         }
+        row.mark = fileNameMark(row.name, row.dir);
         int at = p->count;
         if (at == FIND_PAGE) {
             at--;

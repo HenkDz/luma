@@ -438,11 +438,13 @@ static void drawTip(Box win) {
         FindRow *row = findResults->row + ARG(hot);
         float w = min(win.r - F(24), max(F(300), gfxWidth(row->name, -1, type.body) + F(24)));
         float x = max(F(12), min(win.r - w - F(12), mouse.x));
-        float y = z->box.b + F(63) < win.b ? z->box.b + F(4) : z->box.t - F(58);
-        Box b = {x, y, x + w, y + F(54)};
+        float lines = gfxWrap(row->name, -1, (Box){0, 0, w - F(24), 0}, type.body, 0, 0);
+        float h = lines + F(33);
+        float y = z->box.b + h + F(8) < win.b ? z->box.b + F(4) : max(F(4), z->box.t - h - F(4));
+        Box b = {x, y, x + w, y + h};
         sheet(b, F(7));
-        text((Box){x + F(12), y + F(3), b.r - F(12), y + F(29)}, row->name, type.body, ink.text, TEXT_LEFT);
-        text((Box){x + F(12), y + F(28), b.r - F(12), b.b - F(3)}, row->folder, type.fine, ink.soft, TEXT_LEFT);
+        gfxWrap(row->name, -1, (Box){x + F(12), y + F(6), b.r - F(12), b.b}, type.body, ink.text, 1);
+        text((Box){x + F(12), y + lines + F(8), b.r - F(12), b.b - F(3)}, row->folder, type.fine, ink.soft, TEXT_LEFT);
         return;
     }
     if (KIND(hot) == K_CMD || KIND(hot) == K_BAR) {

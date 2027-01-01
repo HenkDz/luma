@@ -1,4 +1,4 @@
-# Luma for Windows x64 - 0.11.0
+# Luma for Windows x64 - 0.12.0
 
 See what fills a disk, find files at once, see what changed, and clean up what can be made again and Git worktrees that are no longer needed. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
 
@@ -99,7 +99,7 @@ Repositories are treated as untrusted: Luma switches off their hooks, file monit
 Limits: Luma cannot see which files a program of another Windows account, or one with admin rights, has open. Because filters are off, a file that uses one, such as Git LFS, can appear as changed. Commits that only the reflog of a detached worktree knows are not counted. Worktrees on network paths, and worktrees that hold another worktree, cannot be removed here. Up to 80 worktrees can be force deleted at once. Lists stop at 200 commits, and differences at 2 MB or 20,000 lines.
 
 ## Search
-Type in the search box to open a flat list across local fixed drives. The drive menu limits the list to one drive. Each result shows its name, folder, logical size and date changed. Click any column to sort and click again to reverse. Best match puts exact names first, then names that start with the search. Clear the search to return to browsing. Use **Show in tree** from a result's menu to locate it in the tree.
+Type in the search box to open a flat list across local fixed drives. The drive menu limits the list to one drive. Each result shows a file type icon, its name, folder, logical size and date changed. Click any column to sort and click again to reverse. Best match puts exact names first, then names that start with the search. Spaces, dashes, underscores and dots are ignored for that order. A long name keeps the match in view. Rest the pointer on it to read the full name. Clear the search to return to browsing. Use **Show in tree** from a result's menu to locate it in the tree.
 
 The **Everything** picker filters by file type and works with an empty search box. The choice lasts until you close Luma. Use the clear button next to the picker to reset it. Size and Date filters write editable terms into the box.
 
@@ -126,7 +126,7 @@ The **Everything** picker filters by file type and works with an empty search bo
 
 Search folds case using Windows Unicode rules. Enter opens the selected result, Ctrl+Enter shows it in Explorer, and Ctrl+C copies its path. The menu also lets you recycle an item after confirmation.
 
-The first search builds a separate local cache in `%LOCALAPPDATA%\Luma\file-search-v1`. This cache holds names and metadata, and works independently of the option to save browsing scans. Later searches can use the cache while drives catch up. The status line shows each drive's coverage. Fixed local NTFS, ReFS and exFAT drives use the same reader. Protected folders, junctions and other reparse points, removable drives and network drives are outside the index. Restart Luma after attaching a new drive.
+The first search builds a separate local cache in `%LOCALAPPDATA%\Luma\file-search-v1`. This cache holds names and metadata, and works independently of the option to save browsing scans. Later searches can use the cache while drives catch up. Open the drive menu to check coverage. Fixed local NTFS, ReFS and exFAT drives use the same reader. Search skips protected folders, junctions, cloud placeholders and names Windows cannot convert to Unicode. Removable and network drives are excluded. Press F5 in search to recheck the current scope if permissions changed or a file is missing. Restart Luma after attaching a new drive.
 
 ## Keyboard
 Ctrl+K opens the command palette. It runs every view, filter and tool by name, except permanent delete.

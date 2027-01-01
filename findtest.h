@@ -39,6 +39,12 @@ static unsigned findCheck(const WCHAR *folder) {
         }
         CloseHandle(h);
     }
+    static const WCHAR *const ranked[] = {L"studio-plan", L"StudioPlan", L"Studio.plan.notes", L"archived studio plan"};
+    for (int i = 0; i < len(ranked); i++) {
+        swprintf(path, len(path), L"%ls\\%ls", photos, ranked[i]);
+        if (!CreateDirectoryW(path, NULL))
+            return 83;
+    }
     sqlite3 *s = findOpen(0, 1);
     FindBuild b = {0};
     int ok = s && findBeginBuild(&b, s) && findSQL(s, "BEGIN") &&
@@ -56,8 +62,16 @@ static unsigned findCheck(const WCHAR *folder) {
         !findCheckQuery(0, L">3b newer:1d doc:", 1, 5, NULL) ||
         !findCheckQuery(0, L"path:photos jpg tabby", 0, 1, L"tabby-cat.jpg") ||
         !findCheckQuery(0, L"\\photos\\cat", 0, 2, L"cat.pdf") ||
-        !findCheckQuery(0, L"\\photos\\", 0, 7, NULL) ||
+        !findCheckQuery(0, L"\\photos\\", 0, 11, NULL) ||
+        !findCheckQuery(0, L"folder: studio plan", 0, 4, L"studio-plan") ||
+        !findCheckQuery(0, L"folder: studio plan -studio-plan", 0, 3, L"StudioPlan") ||
+        !findCheckQuery(0, L"ext:pdf", 0, 1, L"cat.pdf") ||
         !findCheckQuery(0, L"nonesuch-97ZZ45", 0, 0, NULL))
+        return 84;
+    if (fileNameMark(L"sheet.xlsx", 0) != FILE_MARK_SHEET ||
+        fileNameMark(L"sample.docx", 0) != FILE_MARK_WORD ||
+        fileNameMark(L"picture.png", 0) != FILE_MARK_PICTURE ||
+        fileNameMark(L"sample.pdf", 1) != FILE_MARK_FOLDER)
         return 84;
     swprintf(path, len(path), L"%ls\\before.txt", photos);
     WCHAR next[660];

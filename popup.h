@@ -372,7 +372,9 @@ static void drawItem(int i, Box b) {
     if (it->icon)
         glyph(x + F(8), y, it->icon, type.icon,
               it->danger ? c : it->off ? ink.dim
-              : pop.kind == P_FILTER && it->arg < FAMILIES ? on(familyInk[it->arg], lit) : on(ink.violet, lit));
+              : it->cmd == CMD_FIND_TYPE_SET ? on(contrast ? ink.text : fileGlyphColor(it->icon), lit)
+              : pop.kind == P_FILTER && it->cmd == CMD_TOKEN && it->arg < FAMILIES ? on(familyInk[it->arg], lit)
+              : on(contrast ? ink.text : ink.violet, lit));
     if (slot || it->icon)
         x += F(28);
     float w = *it->hint ? gfxWidth(it->hint, -1, type.fine) : 0;

@@ -9,6 +9,10 @@ static const WCHAR *const findTypeTokens[] = {
     L"", L"type:file", L"type:dir", L"kind:audio", L"kind:archive", L"kind:document", L"kind:app",
     L"kind:image", L"kind:video", L"kind:code", L"kind:data", L"kind:other", L"type:shared"
 };
+static const int findTypeMarks[] = {
+    FILE_MARK_UNKNOWN, FILE_MARK_UNKNOWN, FILE_MARK_FOLDER, FILE_MARK_AUDIO, FILE_MARK_ARCHIVE, FILE_MARK_DOC,
+    FILE_MARK_PROGRAM, FILE_MARK_PICTURE, FILE_MARK_VIDEO, FILE_MARK_CODE, FILE_MARK_DATA, FILE_MARK_UNKNOWN, FILE_MARK_LINK
+};
 static int findType, findActive, findAt, findTop, findFit, findWorking;
 static WCHAR findText[1024], findReveal[CAP];
 static FindPage *findResults;
@@ -121,17 +125,17 @@ static void findQuit(void) {
 static const WCHAR *findStateText(int state) {
     switch (state) {
     case FIND_QUEUED: return L"Indexing";
-    case FIND_BUILDING: return L"Indexing";
-    case FIND_SAVED: return L"Catching up";
+    case FIND_BUILDING: return L"Indexing files";
+    case FIND_SAVED: return L"Checking changes";
     case FIND_READY: return L"Ready";
-    case FIND_PARTIAL: return L"Partial";
-    default: return L"Unavailable";
+    case FIND_PARTIAL: return L"Some items skipped";
+    default: return L"Could not read";
     }
 }
 static void findTypeMenu(Box anchor) {
     openPopup(P_FILTER, anchor);
     for (int i = 0; i < len(findTypes); i++)
-        addItem(CMD_FIND_TYPE_SET, i, NULL, findTypes[i], NULL)->check = findType == i;
+        addItem(CMD_FIND_TYPE_SET, i, fileMarks[findTypeMarks[i]].glyph, findTypes[i], NULL)->check = findType == i;
 }
 static void findScopeMenu(Box anchor) {
     openPopup(P_FILTER, anchor);
@@ -145,10 +149,24 @@ static void findScopeMenu(Box anchor) {
                 continue;
             swprintf(label, len(label), L"%c:  %ls", 'A' + i,
                      type_ == DRIVE_REMOVABLE ? L"Removable, excluded" : findStateText(findState[i]));
+            if (findState[i] == FIND_PARTIAL && findUnread[i] > 0)
+                swprintf(label, len(label), L"%c:  %ld folders unreadable", 'A' + i, findUnread[i]);
+            else if (findState[i] == FIND_READY && findUncertain[i])
+                swprintf(label, len(label), L"%c:  Saved details may be old", 'A' + i);
             Item *it = addItem(CMD_FIND_SCOPE_SET, i + 1, NULL, label, NULL);
             it->off = type_ != DRIVE_FIXED;
             it->check = findDrive == i;
         }
+    addLine();
+    addItem(CMD_FIND_RECHECK, 0, L"\xe72c", L"Recheck files", L"F5");
+    addHead(L"Windows can block some folders");
+    addHead(L"Links and placeholders are skipped");
+    addHead(L"Recheck if saved results miss changes");
+}
+static void findRecheckNow(void) {
+    findStart();
+    InterlockedOr(&findRecheck, findDrive < 0 ? findMask : 1u << findDrive);
+    say(L"Recheck requested. You can keep using the saved results.");
 }
 static void findSetType(int to) {
     findType = to;
@@ -267,6 +285,10 @@ static void findMenu(POINT p) {
     addItem(CMD_FIND_RECYCLE, 0, L"\xe74d", L"Recycle…", NULL);
 }
 static int findKey(int vk, int mods) {
+    if (vk == VK_F5) {
+        findRecheckNow();
+        return 1;
+    }
     if (vk == VK_ESCAPE) {
         if (!*findText)
             findType = FIND_ALL;
@@ -299,21 +321,55 @@ static int findKey(int vk, int mods) {
         return 0;
     return 1;
 }
+static const WCHAR *findVisibleName(const WCHAR *name, float room, WCHAR *out, int cap) {
+    const WCHAR *hit = NULL;
+    int n = 0;
+    for (int i = 0; i < needleCount; i++) {
+        const WCHAR *p = StrStrIW(name, needles[i]);
+        if (p && (!hit || p < hit))
+            hit = p, n = (int)wcslen(needles[i]);
+    }
+    if (!hit || gfxWidth(name, (int)(hit - name) + n, type.body) + F(16) <= room ||
+        gfxWidth(name, -1, type.body) <= room)
+        return name;
+    const WCHAR *start = hit - min(14, hit - name);
+    if (gfxWidth(start, (int)(hit - start) + n, type.body) + F(18) > room)
+        start = hit;
+    if (*start >= 0xdc00 && *start <= 0xdfff)
+        start--;
+    swprintf(out, cap, L"…%ls", start);
+    return out;
+}
 static void drawFindRows(Box b) {
     float label = b.l + F(14), y = b.t + F(30), right = b.r - F(14);
     WCHAR status[300] = L"", s[180], count[40];
-    int ready = 0, indexing = 0;
+    int ready = 0, indexing = 0, blocked = 0, checking = 0, uncertain = 0;
     for (int i = 0; i < 26; i++)
-        if (findMask & (1u << i)) {
-            if (findDrive < 0 || findDrive == i) {
-                ready |= findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL;
-                indexing |= findState[i] == FIND_QUEUED || findState[i] == FIND_BUILDING;
-            }
-            swprintf(s, len(s), L"%ls%c: %ls", *status ? L"  ·  " : L"", 'A' + i, findStateText(findState[i]));
-            if (wcslen(status) + wcslen(s) < len(status))
-                wcscat(status, s);
+        if ((findMask & (1u << i)) && (findDrive < 0 || findDrive == i)) {
+            int state = findState[i];
+            ready |= state >= FIND_BUILDING && state <= FIND_PARTIAL;
+            indexing |= state == FIND_QUEUED || state == FIND_BUILDING;
+            checking |= state == FIND_SAVED;
+            blocked |= state == FIND_PARTIAL || state == FIND_ERROR;
+            uncertain |= findUncertain[i];
         }
-    text((Box){label, b.t, right, y}, *status ? status : L"Search index could not open", type.fine, ink.soft, TEXT_LEFT);
+    if (indexing || checking)
+        wcscpy(status, indexing ? L"Indexing drives. More results will appear." : L"Checking for changes. Saved results are available.");
+    if (blocked && uncertain && !*status)
+        wcscpy(status, L"Some items were skipped. Saved results may miss changes. F5 rechecks files.");
+    else if (blocked)
+        wcscat(status, *status ? L"  Some items were skipped. See the drive menu."
+                               : L"Some items were skipped. Open the drive menu for details or press F5 to recheck.");
+    else if (uncertain && !*status)
+        wcscpy(status, L"Saved results may miss changes. Press F5 to recheck files.");
+    if (!findMask)
+        wcscpy(status, L"Search could not open a local drive index.");
+    if (*status) {
+        Box line = {label, b.t, right, y};
+        zone(KEY(K_FACT, 13), line, keep(status), AS_TEXT);
+        text(line, status, type.fine, ink.soft, TEXT_LEFT);
+    } else
+        y = b.t;
     int n = findResults ? findResults->count : 0;
     if (!ready && indexing)
         wcscpy(s, L"Waiting for the first drive index");
@@ -364,10 +420,12 @@ static void drawFindRows(Box b) {
         if (i == findAt || warmth(key) > 0)
             gfxRound(row, F(6), i == findAt ? ink.select : ink.raised);
         int lit = i == findAt;
-        glyph(label + F(8), top + height / 2, r->dir ? L"\xe8b7" : L"\xe7c3", type.icon, on(ink.violet, lit));
+        drawFileMark(r->mark, label + F(8), top + height / 2, lit);
         Box name = {label + F(26), top, folder - F(10), row.b};
-        glowMatches(name, r->name, type.body);
-        text(name, r->name, type.body, on(ink.text, lit), TEXT_LEFT);
+        WCHAR brief[304];
+        const WCHAR *visible = findVisibleName(r->name, wide(name), brief, len(brief));
+        glowMatches(name, visible, type.body);
+        text(name, visible, type.body, on(ink.text, lit), TEXT_LEFT);
         text((Box){folder, top, size - F(10), row.b}, r->folder, type.fine, on(ink.soft, lit), TEXT_LEFT);
         text((Box){size, top, changed - F(10), row.b}, amount, type.fine, on(ink.text, lit), TEXT_LEFT);
         text((Box){changed, top, right, row.b}, date, type.fine, on(ink.soft, lit), TEXT_LEFT);
