@@ -1,5 +1,8 @@
 // One writer appends these frames. The snapshot's generation is its replay watermark.
 #define PACK_LOG_LIMIT (8u * 1024 * 1024)
+#ifdef LUMA_TEST
+static U packTestLogLimit = PACK_LOG_LIMIT;
+#endif
 #define PACK_LOG_MAGIC 0x314c504cu
 enum { PACK_LOG_PUT = 1, PACK_LOG_DELETE = 2, PACK_LOG_FOLDER = 4, PACK_LOG_CURSOR = 8,
        PACK_LOG_BEGIN = 16, PACK_LOG_COMMIT = 32 };
@@ -232,7 +235,11 @@ static int packLogFrame(PackLogWriter *writer, U flags, U id, U parent, Q size, 
     frame->seal = packChangeSeal(frame);
     DWORD written = 0;
     if (!packChangeValid(frame)) { SetLastError(ERROR_INVALID_DATA); return 0; }
-    if (frame->bytes > PACK_LOG_LIMIT - writer->bytes) {
+    U limit = PACK_LOG_LIMIT;
+#ifdef LUMA_TEST
+    limit = packTestLogLimit;
+#endif
+    if (writer->bytes >= limit || frame->bytes > limit - writer->bytes) {
         SetLastError(writer->old.valid ? ERROR_BUFFER_OVERFLOW : ERROR_FILE_TOO_LARGE);
         return 0;
     }

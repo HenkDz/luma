@@ -1086,6 +1086,7 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
             if (error == ERROR_ACCESS_DENIED) {
                 if (unread) *unread = 1;
             } else if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND && error != ERROR_DIRECTORY) {
+                if (error == ERROR_FILE_TOO_LARGE) InterlockedOr(&findRecheck, 1u << drive);
                 complete = 0;
                 if (driven) fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
             }

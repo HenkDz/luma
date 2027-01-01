@@ -340,6 +340,39 @@ static void unreadableFolder(void) {
     hit(L"old.txt", 1, L"\\protected-later", 8);
 }
 
+static void logCapacity(void) {
+    directory(L"changes");
+    seed();
+    assert(packOpen(0, &fixtureView));
+    for (int i = 0; i < 8; i++)
+        assert(packLogAppend(0, fixtureView.header, PACK_LOG_DELETE, 200, 0, 0, 0, NULL));
+    packTestLogLimit = 512;
+    fileSize(L"changes\\small.txt", 4);
+    assert(!updateFolder(L"changes", 0) && GetLastError() == ERROR_BUFFER_OVERFLOW);
+    hit(L"small.txt", 0, NULL, UINT64_MAX);
+    assert(nativeCompact(0, 0) && updateFolder(L"changes", 0));
+    hit(L"small.txt", 1, L"\\changes", 4);
+    assert(nativeCompact(0, 0));
+
+    for (int i = 0; i < 16; i++) {
+        WCHAR name[64];
+        swprintf(name, len(name), L"changes\\large-%02d.txt", i);
+        fileSize(name, i + 1);
+    }
+    assert(!updateFolder(L"changes", 0) && GetLastError() == ERROR_FILE_TOO_LARGE);
+    hit(L"large-", 0, NULL, UINT64_MAX);
+    WCHAR folder[CAP];
+    fixturePath(L"changes", folder);
+    NativeNotices list = {0};
+    assert(nativeNotifyPush(&list, folder, 0));
+    assert(!nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL) && !list.count && (findRecheck & 1));
+    NativeReplay replay = {0};
+    FindVolume volume = {0};
+    assert(nativeRebuild(0, &volume, &fixtureView, &replay, 1));
+    hit(L"large-15.txt", 1, L"\\changes", 16);
+    hit(L"small.txt", 1, L"\\changes", 4);
+}
+
 int wmain(int argc, WCHAR **argv) {
     assert(argc == 3);
     assert(QueryPerformanceFrequency(&hz));
@@ -354,6 +387,7 @@ int wmain(int argc, WCHAR **argv) {
     else if (!wcscmp(argv[2], L"case-siblings")) {
         if (!caseSiblings()) return 77;
     } else if (!wcscmp(argv[2], L"unreadable")) unreadableFolder();
+    else if (!wcscmp(argv[2], L"log-capacity")) logCapacity();
     else assert(!"unknown case");
     packClose(&fixtureView);
     packClose(packViews);
