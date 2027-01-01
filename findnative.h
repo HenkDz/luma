@@ -762,7 +762,7 @@ static int nativeEnsureFolder(int drive, WCHAR path[CAP], PackView *view, U *id)
     return ok;
 }
 
-static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackView *view, int *changed) {
+static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackView *view, int *changed, int *unread) {
     WCHAR rootBuffer[4], path[CAP];
     const WCHAR *root = findRoot(drive, rootBuffer);
     int rootChars = (int)wcslen(root);
@@ -835,6 +835,17 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
             if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
                 if (target->id == UINT32_MAX) ok = nativeEnsureFolder(drive, target->path, view, &target->id);
                 if (ok) ok = nativeUpdateFolder(drive, target->id, target->path, 0, view);
+                if (!ok) {
+                    DWORD error = GetLastError();
+                    if (error == ERROR_ACCESS_DENIED) {
+                        *unread = 1;
+                        ok = 1;
+                    } else if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY) {
+                        ok = 1;
+                    } else if (driven) {
+                        fprintf(stderr, "search %c notification relist failed (%lu)\n", 'A' + drive, error);
+                    }
+                }
             }
         }
         free(target);
@@ -1038,7 +1049,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
                 NativePacket *packet = pending;
                 pending = packet->next;
                 if (!recovering && !pendingLost)
-                    pendingLost = !nativeNotifyFolders(drive, packet->body, packet->bytes, &view, &replayed);
+                    pendingLost = !nativeNotifyFolders(drive, packet->body, packet->bytes, &view, &replayed, &replay.unread);
                 free(packet);
             }
             pendingEnd = &pending;
@@ -1073,7 +1084,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
             if (copy) memcpy(copy, volume.buffer, bytes);
             ok = findArm(&volume);
-            lost = !copy || (ok && !nativeNotifyFolders(drive, copy, bytes, &view, &changed));
+            lost = !copy || (ok && !nativeNotifyFolders(drive, copy, bytes, &view, &changed, &replay.unread));
             if (build && !listing.journal) {
                 if (!copy || pendingBytes + bytes + sizeof(NativePacket) > FIND_WATCH_BYTES) pendingLost = 1;
                 if (!pendingLost) {
@@ -1132,7 +1143,9 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             changed = 1;
         }
         if (ok && changed) {
-            PostMessageW(app, FIND_CHANGED, 0, 0);
+            if (!build && !recovering && replay.unread && findState[drive] == FIND_READY)
+                findStatus(drive, nativeReadyState(drive, &view, &replay));
+            else PostMessageW(app, FIND_CHANGED, 0, 0);
             WCHAR path[660];
             WIN32_FILE_ATTRIBUTE_DATA log;
             packPath(drive, path, len(path), L".changes");
