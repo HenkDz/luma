@@ -415,7 +415,7 @@ static int getInto(WCHAR *target, WCHAR *file, const Release *r) {
 }
 static DWORD WINAPI getWork(void *unused) {
     WCHAR *target = malloc((CAP + 16) * sizeof(WCHAR)), *file = calloc(CAP + 16, sizeof(WCHAR));
-    HANDLE m = lockUpdate(0);
+    HANDLE m = lockUpdate(2000); // Housekeeping and a saved answer hold it for a moment.
     int fail = !m ? F_TWO : target && file ? getInto(target, file, &up.offer) : F_FOLDER;
     if (fail && m && isUpdateName(file)) {
         int gone = 0;

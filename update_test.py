@@ -326,6 +326,20 @@ def update():
     h.run(IDLE)
     assert 'watched' in h.log()
 @case
+def update_lock_busy():
+    """Luma takes the update lock for a moment of its own after a start. An update asked for right then waits for it."""
+    h = Home('update_lock_busy', Release())
+    k.CreateMutexW.restype = w.HANDLE
+    lock = w.HANDLE(k.CreateMutexW(None, True, f'Local\\Luma-update-{h.release.port}'))
+    p = h.start(UPDATE)
+    try:
+        h.wait('offer 1.1.0')
+        time.sleep(.4)
+    finally:
+        k.ReleaseMutex(lock); k.CloseHandle(lock)
+    h.wait('homeless=0')
+    assert h.now() == 'new' and p.wait(30) == 0
+@case
 def update_with_folder():
     h = Home('update_with_folder', Release()); updates(h, h.tree)
 @case
