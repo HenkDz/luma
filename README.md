@@ -134,6 +134,7 @@ Ctrl+K opens the command palette. It runs every view, filter and tool by name, e
 | Key | Action |
 | --- | --- |
 | Ctrl+F, Ctrl+L | Search, choose a location |
+| Ctrl+, | Open Settings |
 | Up, Down, Enter in search | Select or open a result |
 | Tab, Shift+Tab, arrows | Reach and use every control, including the map |
 | Shift or Ctrl with arrows or clicks, Ctrl+A | Select several items |
@@ -156,7 +157,7 @@ The sun rises with the share of discovered folders that have been read. The bar 
 The Size on disk button changes the measure for sorting, size filters, shares and the map. The details show both. Removing one of several names frees nothing. Luma says so before you confirm, and moves the space to the next name. Space you recover may still differ because of resident data, file system metadata, compression and shared blocks. Values use binary units.
 
 ## Updates
-Press **Check for updates** on the start screen, or press Ctrl+K and type "updates". Luma can also check by itself, at most once a day after a start. It asks before the first time, once, and separately from the question about saved scans. Until you say yes, it does not check by itself.
+Select the version beside **Luma** to open Updates in Settings. **Check for updates** shows the result there. The start screen and Ctrl+K also offer the check. Luma can check by itself at most once a day after a start. It asks before the first time, once, and separately from the question about saved scans. Until you say yes, it does not check by itself.
 
 ![A new version: its size, its notes, and three choices](docs/images/update.png)
 
@@ -167,7 +168,7 @@ When there is a newer version, a button at the top says so. It opens the size an
 | Who is contacted | Only GitHub: `api.github.com` for the latest release, and, after Update now, `github.com` and GitHub's download servers under `githubusercontent.com`. Always over HTTPS, with the certificate check and proxy settings of Windows |
 | What GitHub learns | Your IP address, as with any download, and that a program called "Luma" asks. Not your version, no identifier, nothing about your files or your PC |
 | If you say no | Luma contacts nobody, unless you press Check for updates. Closing the question counts as no |
-| Change it later | Ctrl+K, "Updates: turn the daily check on or off". The answer is in `update.txt` in `%LOCALAPPDATA%\Luma`. If it cannot be read or saved, the daily check is off |
+| Change it later | Open Settings and choose Updates. The answer is in `update.txt` in `%LOCALAPPDATA%\Luma`. If it cannot be read or saved, the daily check is off |
 
 **What is checked.** The SHA-256 of the download must match both the checksum file of the release and the value GitHub itself gives for the file. The file must be a 64-bit Windows program that calls itself Luma and has the promised version. Drafts, test releases, and equal or older versions are never offered. This proves that you have the file from the GitHub release. It does not prove who built it: somebody who could change the release could change both checksums too. Luma is not code signed yet.
 
@@ -197,6 +198,8 @@ When several items are selected, the footer shows how many and their real total,
 **Deleting.** Move to Recycle Bin is in the footer, the menu and on Delete. Delete permanently is only in the last, red section of the menu and on Shift+Delete. Each asks once for the whole selection, lists what it will touch, and has No selected. The scan root is protected. Links and unsupported paths are refused, and recycling needs a local fixed drive. Deleting a folder includes everything in it now, even items that are filtered out, were skipped by the scan or are newer than it. Recycle what is inside keeps the folder and recycles its direct children. Windows does the work and may ask again. It can finish a batch only in part; Luma then refreshes.
 
 ## Display and accessibility
+
+The gear at the top of the window opens Settings from any view. Settings brings together Updates, Saved scans, the size measure, Search list drive status and storage, and Worktrees rules.
 The window follows the scaling of each monitor and works from 820 x 535 logical pixels. Animations are short, never block input, and are off when Windows animations are off. Windows high contrast colors are used when that mode is on. Every control has a name, role and state for screen readers through one accessibility tree, and visible focus on the keyboard.
 
 Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `Luma.exe C:\Some\folder` scans that folder at once; both can be combined. When a Luma window is already open, starting Luma again brings it to the front, and with `--list` it changes to the list. For checks without changing Windows settings, `--scale 200` sets a scale in percent, `--contrast` uses the high contrast drawing with the current system colors, and `--still` turns motion off.

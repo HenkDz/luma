@@ -82,7 +82,10 @@ static void checkForUpdates(int quiet) {
     if (!quiet) {
         up.quiet = up.later = 0;
         if (up.state == UP_CHECKS && updateRuns()) { // The daily check is under way. Show it instead of asking twice.
-            showUpdate();
+            if (!settingsOpen)
+                showUpdate();
+            else
+                redraw();
             return;
         }
         if (updateRuns() && WaitForSingleObject(up.thread, 2000)) // A cancelled one is about to end.
@@ -95,8 +98,10 @@ static void checkForUpdates(int quiet) {
         up.state = UP_FAILED;
         up.fail = F_OFFLINE;
     }
-    if (!quiet)
+    if (!quiet && (!settingsOpen || pop.kind == P_UPDATE))
         showUpdate();
+    else
+        redraw();
 }
 static void getUpdate(void) {
     if (up.state != UP_OFFER || (updateRuns() && WaitForSingleObject(up.thread, 2000)))
@@ -152,6 +157,8 @@ static void updated(int to, int fail) {
             to = UP_IDLE;
         up.fail = fail;
         setUpdate(to);
+        if (settingsOpen && settingsSection == SET_UPDATES && pop.kind != P_UPDATE)
+            announce(KEY(K_FACT, 20));
         if (to == UP_OFFER && pop.kind != P_UPDATE)
             announce(KEY(K_CMD, CMD_UPDATE_SHOW));
         return;
@@ -223,32 +230,13 @@ static void skipUpdate(void) {
     say(ok ? L"Skipped. Luma mentions the next version again." : L"This could not be stored, so Luma may mention this version again.");
 }
 static const WCHAR contacts[] = L"It asks GitHub, where Luma is published. GitHub sees your IP address, as with any download. Luma sends nothing about your files or this PC.";
-static void openUpdates(void) {
-    Choice c;
-    WCHAR v[24];
-    readChoice(&c);
-    int on_ = c.check == KEEP_ON;
-    if (updateBusy())
-        return;
-    openPopup(P_NOTICE, (Box){0});
-    wcscpy(pop.title, on_ ? L"Luma looks for updates once a day" : L"Luma looks for updates only when you ask");
-    swprintf(pop.body, len(pop.body), L"You have version %ls. %ls\n\n%ls", versionText(up.own, v),
-             on_ ? L"After a start, at most once a day, Luma checks for a new version. It never downloads or installs anything without your click."
-                 : L"Without your click Luma contacts nobody.", contacts);
-    *pop.note = 0;
-    addItem(CMD_NO, 0, NULL, L"Close", NULL);
-    addItem(CMD_UPDATE_CHECK, 0, NULL, L"Check now", NULL);
-    addItem(on_ ? CMD_UPDATES_OFF : CMD_UPDATES_ON, 0, NULL, on_ ? L"Turn off" : L"Check once a day", NULL);
-    pop.cur = 0;
-    announce(KEY(K_ITEM, 0));
-}
 // Asked once, in a session that asked nothing else, when results are on screen and nothing is going on.
 static void askForUpdates(void) {
     openPopup(P_NOTICE, (Box){0});
     wcscpy(pop.title, L"Look for new versions once a day?");
     swprintf(pop.body, len(pop.body), L"After it starts, Luma can check whether there is a newer version. It never downloads or installs anything without your click.\n\n%ls\n\n"
              L"If you say no, Luma contacts nobody, unless you press \x201c" L"Check for updates\x201d.", contacts);
-    wcscpy(pop.note, L"You can change this at any time: press Ctrl+K and type \x201cupdates\x201d.");
+    wcscpy(pop.note, L"You can change this at any time in Settings.");
     addItem(CMD_UPDATES_ON, 0, NULL, L"Yes, once a day", NULL);
     addItem(CMD_UPDATES_OFF, 0, NULL, L"No", NULL);
     pop.cur = -1; // As with saved scans, a key meant for something else must not answer.
@@ -284,7 +272,7 @@ static void housekeeping(void) {
     if (daily == 2) {
         if (savingAsked) // One question per session is enough.
             daily = 1;
-        else if (!page && db.n && !unsettled() && !refreshing && !waiting && !GetWindowTextLengthW(edit) && !updateBusy()) {
+        else if (!settingsOpen && !page && db.n && !unsettled() && !refreshing && !waiting && !GetWindowTextLengthW(edit) && !updateBusy()) {
             if (++settle < 2)
                 return;
             daily = 1;
@@ -437,8 +425,8 @@ static int updateKey(int vk, int mods) {
 // On the start screen: the button that checks. Anywhere: the button that says there is something new. Returns its left edge.
 static float drawOffer(Box win) {
     WCHAR s[60], v[24];
-    float right = win.r - F(150);
-    if (page > 1 || (!offering() && page != 1))
+    float right = win.r - F(194);
+    if (!offering() && (page != 1 || settingsOpen))
         return right;
     if (offering())
         swprintf(s, len(s), L"Update to %ls", versionText(up.offer.is, v));

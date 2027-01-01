@@ -296,6 +296,7 @@ static void fillPalette(void) {
     } else
         OFFER(CMD_STOP, 0, L"\xe71a", L"Stop scan and keep partial results", L"Esc");
     OFFER(CMD_UPDATE_CHECK, 0, L"\xe896", L"Check for updates", NULL);
+    OFFER(CMD_SETTINGS, 0, L"\xe713", L"Settings", L"Ctrl+,");
     OFFER(CMD_UPDATES, 0, L"\xe713", L"Updates: turn the daily check on or off", NULL);
 #undef OFFER
     if (*q && results) {

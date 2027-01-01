@@ -141,6 +141,7 @@ static void runItem(int i);
 #include "shell.h"
 #include "renew.h"
 #include "offer.h"
+#include "settings.h"
 #include "control.h"
 
 static DWORD WINAPI work(void *unused) {

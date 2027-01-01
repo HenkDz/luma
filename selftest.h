@@ -121,6 +121,33 @@ static void dialogSmoke(void) {
     cancelPopup();
     check(!pop.kind && !batch.ids, 93);
 }
+static void settingsSmoke(void) {
+    RECT box;
+    GetWindowRect(app, &box);
+    int oldDpi = dpi, scales[] = {96, 120, 144, 192};
+    for (int i = 0; i < len(scales); i++) {
+        dpi = scales[i];
+        applyScale();
+        SetWindowPos(app, NULL, 0, 0, D(820), D(535), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        check(pressKey(VK_OEM_COMMA, CTRL, 0) && settingsOpen, 101);
+        for (int j = 0; j < SET_SECTIONS; j++) {
+            run(CMD_SETTINGS_SECTION, j);
+            drawNow();
+            checkZones();
+            check(findZone(KEY(K_CMD, CMD_SETTINGS_BACK)) && !IsWindowVisible(edit), 102);
+        }
+        check(pressKey(VK_ESCAPE, 0, 0) && !settingsOpen, 103);
+        run(CMD_UPDATES, 0);
+        check(settingsSection == SET_UPDATES, 104);
+        run(CMD_SETTINGS_BACK, 0);
+    }
+    dpi = oldDpi;
+    applyScale();
+    SetWindowPos(app, NULL, box.left, box.top, box.right - box.left, box.bottom - box.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    layout();
+    drawNow();
+    puts("Settings layout and keyboard OK at 100, 125, 150 and 200 percent");
+}
 static void selectRow(U row, int how) { setCursor(row, how, 0); }
 static U rowOf(U id) {
     for (U i = 0; i < db.hits; i++)
@@ -237,6 +264,7 @@ static void smoke(void) {
         check(!db.errors && db.hits && db.files[0] == 10000, 31);
         check(db.when[0] > 0 && db.when[0] <= clockNow() + 1, 30);
         resizeSmoke();
+        settingsSmoke();
         popupSmoke();
         printf("mode=%s window initial: %u entries, %.2f ms\n", tree ? "tree" : "list", db.n, scanMs);
         check(db.hits == (tree ? 101 : 10100), 39);
