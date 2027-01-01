@@ -83,13 +83,7 @@ static void readChoice(Choice *c) {
         c->result = CHECK_NONE;
 }
 static int writeChoice(const Choice *c) {
-    WCHAR path[700], temp[700];
     char s[200];
-    DWORD n = 0;
-    static volatile LONG serial;
-    if (!homeOf(path, len(path), L"") || !makeFolder(path) || !homeOf(path, len(path), L"\\update.txt"))
-        return 0;
-    swprintf(temp, len(temp), L"%ls.%lu-%ld.tmp", path, GetCurrentProcessId(), InterlockedIncrement(&serial));
     int k = c->check == NOT_ASKED ? 0 : sprintf(s, "check=%d\r\n", c->check == KEEP_ON);
     if (c->last)
         k += sprintf(s + k, "last=%llu\r\n", c->last);
@@ -97,14 +91,7 @@ static int writeChoice(const Choice *c) {
         k += sprintf(s + k, "skip=%u.%u.%u\r\n", c->skip.part[0], c->skip.part[1], c->skip.part[2]);
     if (c->checked && c->result)
         k += sprintf(s + k, "checked=%llu\r\nresult=%u\r\n", c->checked, c->result);
-    HANDLE h = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
-    int ok = h != INVALID_HANDLE_VALUE && WriteFile(h, s, k, &n, NULL) && n == (DWORD)k && FlushFileBuffers(h);
-    if (h != INVALID_HANDLE_VALUE)
-        CloseHandle(h);
-    ok = ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    if (!ok && h != INVALID_HANDLE_VALUE)
-        DeleteFileW(temp);
-    return ok;
+    return writeHomeFile(L"\\update.txt", s, k);
 }
 
 // The downloaded file ------------------------------------------------------------------------

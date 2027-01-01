@@ -993,6 +993,7 @@ unsigned lens_run(void) {
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    logical = readSizeMeasure();
     INITCOMMONCONTROLSEX ic = {sizeof ic, ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&ic);
     if (!gfxStart())

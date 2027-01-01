@@ -308,6 +308,81 @@ static void checkSaving(void) {
     free(bad);
     free(p);
 }
+static void checkCheckpoint(void) {
+    static volatile LONG no;
+    SPARE_INDEX(back);
+    WCHAR path[700], stream[760], *root = malloc(CAP * 4);
+    Place *p = malloc(sizeof *p);
+    MUST(root && p && locate(db.root, p));
+    DWORD flags;
+    if (!GetVolumeInformationW(p->volume, NULL, 0, NULL, NULL, &flags, NULL, 0) || !(flags & FILE_NAMED_STREAMS)) {
+        free(root);
+        free(p);
+        puts("Skipped checkpoint round-trip on a volume without named streams");
+        return;
+    }
+
+    forgetCheckpoint(&db);
+    db.refs = room(db.n * 8ull);
+    db.issues = malloc(sizeof(*db.issues));
+    MUST(db.refs && db.issues);
+    for (U i = 0; i < db.n; i++)
+        db.refs[i] = (db.par[i] & DIR ? i : ownerOf(&db, i)) + 100u;
+    db.journal = 0x2468;
+    db.journalNext = 0x13579;
+    db.issues[0] = (FolderIssue){0, 2, 3};
+    db.issueCount = db.issueCapacity = 1;
+    db.links = 2;
+    db.errors = db.bads + 3;
+    db.born++;
+    MUST(saveIndex(&db, NULL, &no));
+    savedName(path);
+    Header h;
+    HANDLE f = openSaved(path, "LUMASCAN", &h, root, root + CAP);
+    MUST(f && h.version == KEEP_VERSION);
+    CloseHandle(f);
+    wcscpy(back->root, db.root);
+    MUST(readScan(path, p, back) && same(&db, back) && back->journal == db.journal && back->journalNext == db.journalNext &&
+         back->issueCount == 1 && !memcmp(back->issues, db.issues, sizeof(*db.issues)) &&
+         !memcmp(back->refs, db.refs, db.n * 8ull));
+    QuickRefs refs = {0};
+    MUST(prepareQuickRefs(back, &refs) && quickSlot(&refs, db.refs[0])->folder == 1);
+    free(refs.entries);
+    reset(back);
+
+    MUST(swprintf(stream, len(stream), L"%ls" CHECKPOINT_STREAM, path) > 0);
+    DWORD n;
+    BYTE *bytes = readAll(stream, &n);
+    int files;
+    Q withCheckpoint, without;
+    MUST(n > sizeof(Checkpoint) && storedNow(&files, &withCheckpoint) == 1 && files >= 2);
+    // A stream from a different saved generation must not enable quick refresh.
+    ((Checkpoint *)bytes)->scan ^= 1;
+    writeAll(stream, bytes, n);
+    wcscpy(back->root, db.root);
+    MUST(readScan(path, p, back) && same(&db, back) && !back->journal && !back->refs && !back->issueCount);
+    reset(back);
+    ((Checkpoint *)bytes)->scan ^= 1;
+    bytes[n - 1] ^= 1;
+    writeAll(stream, bytes, n);
+    wcscpy(back->root, db.root);
+    MUST(readScan(path, p, back) && same(&db, back) && !back->journal && !back->refs);
+    reset(back);
+    MUST(DeleteFileW(stream) && storedNow(&files, &without) == 1 && withCheckpoint - without == n);
+    wcscpy(back->root, db.root);
+    MUST(readScan(path, p, back) && same(&db, back) && !back->journal && !back->refs);
+    reset(back);
+    // Replacing a checkpoint-bearing save with a plain scan must remove the old checkpoint.
+    db.born++;
+    MUST(saveIndex(&db, NULL, &no) && checkpointBytes(path));
+    scanBed();
+    forgetCheckpoint(&db);
+    MUST(saveIndex(&db, NULL, &no) && !checkpointBytes(path));
+    puts("OK checkpoint: v1 scan, exact refs and cursor, wrong/damaged/missing streams fall back, replacement drops the stream");
+    free(bytes);
+    free(root);
+    free(p);
+}
 
 // Two windows save the same place while a third reads it.
 static volatile LONG racing;
@@ -530,6 +605,7 @@ static int keepTest(const WCHAR *folder) {
     }
     checkLinks();
     checkSaving();
+    checkCheckpoint();
     checkTwo();
     checkHistory();
     checkChanges();

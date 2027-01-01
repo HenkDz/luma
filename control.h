@@ -434,7 +434,10 @@ static void run(U cmd, U arg) {
                 break;
             logical = next;
             mapDirty = typesDirty = 1;
-            say(logical ? L"Showing logical file sizes" : L"Showing space used on disk");
+            if (writeHomeFile(L"\\display.txt", logical ? "logical=1\r\n" : "logical=0\r\n", sizeof "logical=1\r\n" - 1))
+                say(logical ? L"Showing logical file sizes" : L"Showing space used on disk");
+            else
+                notice(L"Size choice could not be stored", L"Luma will use this choice until you close this window. The settings file could not be written.");
             if (!busy && db.n)
                 request(0);
         }
