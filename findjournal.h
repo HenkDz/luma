@@ -163,7 +163,12 @@ static int nativeNotifyAliases(const WCHAR *path, NativeAliasParent addParent, v
     if (!nativePath(path, native, len(native))) return 0;
     HANDLE file = CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) return 0;
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return NATIVE_UPDATED;
+        if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION) return NATIVE_UPDATED_UNREADABLE;
+        return 0;
+    }
     BY_HANDLE_FILE_INFORMATION info;
     int ok = GetFileInformationByHandle(file, &info) &&
         ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
@@ -207,10 +212,15 @@ static int nativeJournalAliases(FindVolume *volume, int drive, NativeJournalTarg
     HANDLE file = nativeJournalOpen(volume, target.ref);
     if (file == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
-        // NTFS can reject the old file reference after the last name was deleted.
-        return !(target.flags & JOURNAL_LINK_CHANGE) &&
-            (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ||
-             ((target.flags & JOURNAL_FILE_DELETE) && error == ERROR_INVALID_PARAMETER));
+        if (target.flags & JOURNAL_LINK_CHANGE) return 0;
+        // The delete record may be in a later packet than the edit of this retired reference.
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_INVALID_PARAMETER)
+            return 1;
+        if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION) {
+            replay->unread = 1;
+            return 1;
+        }
+        return 0;
     }
     BY_HANDLE_FILE_INFORMATION info;
     WCHAR native[CAP + 16];

@@ -1051,7 +1051,9 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
                  (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))) ||
                 (deep && attrs != INVALID_FILE_ATTRIBUTES &&
                  !(attrs & FILE_ATTRIBUTE_DIRECTORY))) {
-                if (!nativeNotifyAliases(path, nativeNotifyAliasParent, list)) complete = 0;
+                int result = nativeNotifyAliases(path, nativeNotifyAliasParent, list);
+                if (!result) complete = 0;
+                if (result == NATIVE_UPDATED_UNREADABLE && unread) *unread = 1;
             }
 #endif
         }

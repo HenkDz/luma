@@ -139,12 +139,22 @@ static unsigned findWalkAlias(const WCHAR *folder, int live) {
             walkApply(&test, survivor.end) && findCheckPack(test.drive, L"one.bin", 0, NULL) &&
             findCheckPack(test.drive, L"two.bin >23B <25B", 1, L"two.bin");
         if (ok) {
+            WCHAR retired[MAX_PATH];
+            ok = walkJoin(retired, a, L"retired.bin") && walkSize(retired, 9, CREATE_NEW);
+            Q retiredRef = ok ? walkFileRef(retired) : 0;
+            journal.records[0].FileReferenceNumber = retiredRef;
+            Q previous = test.replay.cursor;
+            ok = retiredRef && DeleteFileW(retired) && walkReplay(&test, &journal) && test.replay.cursor == previous + 1;
+            if (ok) puts("OK a retired ordinary edit target does not block replay");
+        }
+        if (ok) {
+            Q boundary = test.replay.cursor;
             journal.records[0].FileReferenceNumber = UINT64_MAX;
             journal.records[0].Reason = USN_REASON_HARD_LINK_CHANGE;
             ok = walkCollect(&test, &journal) &&
                 nativeReplayApply(test.drive, &test.volume, &test.view, &test.replay, journal.end) == -1 &&
-                test.replay.cursor == (Q)survivor.end &&
-                nativeRestoreCursor(test.drive, &test.view, &test.replay) && test.replay.cursor == (Q)survivor.end;
+                test.replay.cursor == boundary &&
+                nativeRestoreCursor(test.drive, &test.view, &test.replay) && test.replay.cursor == boundary;
         }
         if (ok) puts("OK V3 sole survivor and unresolved hard-link target preserve replay correctness");
     }
