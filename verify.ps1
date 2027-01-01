@@ -32,13 +32,13 @@ function Wait-Test($t){
   # Left behind, these made-up worktrees would show up in Luma. Links in them are removed as links.
   if($t.name -match '^(grove|trees) '){Remove-Item -LiteralPath $t.bed -Recurse -Force}
 }
-# Worktrees are found, previewed and removed in repositories made for this run, never beside a real one. They need Git.
-# These use folders of their own and run side by side. Only check, renew and history share the lock on saved scans.
-$side=@(Start-Test 'clean';Start-Test 'sweep';Start-Test 'grove';Start-Test 'trees' 1;Start-Test 'trees' 2;Start-Test 'trees' 3)
-Wait-Test (Start-Test 'check')
-Wait-Test (Start-Test 'renew')
-Wait-Test (Start-Test 'history')
-$side|ForEach-Object{Wait-Test $_}
+# Run the file-writing fixtures one at a time on the Windows runner.
+foreach($test in 'check','renew','history','clean','sweep','grove'){
+  Wait-Test (Start-Test $test)
+}
+foreach($part in 1..3){
+  Wait-Test (Start-Test 'trees' $part)
+}
 # Keep the log outside the fixture, or the scan counts it as an extra file.
 $log="$fixture.log"
 foreach($view in '',' --list'){
