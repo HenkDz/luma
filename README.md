@@ -132,7 +132,7 @@ The **Everything** picker filters by file type and works with an empty search bo
 
 Search folds case using Windows Unicode rules. Enter opens the selected result, Ctrl+Enter shows it in Explorer, and Ctrl+C copies its path. The menu also lets you recycle an item after confirmation.
 
-The first search builds a separate local cache in `%LOCALAPPDATA%\Luma\file-search-v1`. This cache holds names and metadata, and works independently of the option to save browsing scans. Later searches can use the cache while drives catch up. Open the drive menu to check coverage. Fixed local NTFS, ReFS and exFAT drives use the same reader. Search skips protected folders, junctions, cloud placeholders and names Windows cannot convert to Unicode. Removable and network drives are excluded. Press F5 in search to recheck the current scope if permissions changed or a file is missing. Restart Luma after attaching a new drive.
+The first search builds a separate local cache in `%LOCALAPPDATA%\Luma\file-search-v2`. This cache holds names and metadata, and works independently of the option to save browsing scans. Later searches can use the cache while drives catch up. Close Luma before deleting the search cache. Luma rebuilds it the next time you search. Open the drive menu to check coverage. Fixed local NTFS, ReFS and exFAT drives use the same reader. Search skips protected folders, junctions, cloud placeholders and names Windows cannot convert to Unicode. Removable and network drives are excluded. Press F5 in search to recheck the current scope if permissions changed or a file is missing. Restart Luma after attaching a new drive.
 
 ## Keyboard
 Ctrl+K opens the command palette. It runs every view, filter and tool by name, except permanent delete.
@@ -183,14 +183,14 @@ When there is a newer version, a button at the top says so. It opens the size an
 **If the folder is protected,** such as Program Files, Luma does not ask for admin rights. It says so and offers the download page. A renamed Luma.exe keeps its name.
 
 ## Saved scans and privacy
-Luma asks before it saves anything. Until you choose Keep scans, and whenever saving is off, it writes nothing about your files. The first question can be answered later; the "Saved scans" button on the start screen and in the command palette turns saving on or off and deletes what is stored. Your answer is kept in a small settings file.
+Luma asks before saving browsing scans. You can answer later or change your answer under **Saved scans** on the start screen or in the command palette. Turning saving off keeps existing scans and stops new browsing saves. Your answer is kept in a small settings file. [File Search](#search) uses its own cache.
 
 | | |
 | --- | --- |
 | What | Names, sizes, dates and folder structure of each complete scan, the location and its volume, and smaller summaries of earlier scans. Never file contents, searches or selections |
-| Where | `%LOCALAPPDATA%\Luma`. The folder is open to your Windows account, administrators and Windows itself. The files are packed, not encrypted. Luma never sends any of it anywhere |
+| Where | `%LOCALAPPDATA%\Luma\Scans`. The folder is open to your Windows account, administrators and Windows itself. The files are packed, not encrypted. Luma never sends any of it anywhere |
 | How much | Full scans of the 8 newest locations, up to 1 GiB together. Up to 12 summaries per location with its 20,000 largest items each, up to 64 MiB together. The oldest full scans are deleted first. Summaries are thinned out with age, so a few of them reach back months. A scan of 1 million items takes about 9 MB, its summary up to a few hundred KB |
-| How to remove it | Saved scans, Delete saved scans. Or close Luma and delete the folder. Turning saving off keeps what is stored until you delete it |
+| How to remove it | Choose **Delete saved scans** under **Saved scans**, or close Luma and delete the `Scans` folder |
 
 A saved scan shows its age and "Refreshing" until the new scan is ready. Then the results change in one step, and your selection, open folders, zoom, scroll position and search stay. Until then treat the list as possibly out of date. Deleting checks the real item first and refuses if it is no longer the one listed.
 
