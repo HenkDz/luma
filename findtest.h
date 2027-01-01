@@ -113,6 +113,25 @@ static unsigned findCheck(const WCHAR *folder) {
                   offsetof(FILE_NOTIFY_INFORMATION, FileName) + event->FileNameLength) != 1 ||
         !findCheckQuery(drive, L"live-create.txt", 0, 1, L"live-create.txt"))
         return 88;
+    WCHAR subtree[660];
+    swprintf(subtree, len(subtree), L"%ls\\new-subtree", photos);
+    if (!CreateDirectoryW(subtree, NULL))
+        return 89;
+    swprintf(path, len(path), L"%ls\\moved-child.txt", subtree);
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return 89;
+    CloseHandle(file);
+    event->FileNameLength = (DWORD)(wcslen(subtree + 3) * sizeof(WCHAR));
+    memcpy(event->FileName, subtree + 3, event->FileNameLength);
+    building.stage = FIND_SYNC_SWEEP;
+    // The sweep has already advanced past the newly discovered subtree.
+    building.cursor = INT64_MAX;
+    if (findApply(drive, &building, (BYTE *)packet,
+                  offsetof(FILE_NOTIFY_INFORMATION, FileName) + event->FileNameLength) != 1 ||
+        findSync(drive, &building) == FIND_ERROR ||
+        !findCheckQuery(drive, L"moved-child.txt", 0, 1, L"moved-child.txt"))
+        return 90;
     puts("OK file search query and refresh");
     return 0;
 }

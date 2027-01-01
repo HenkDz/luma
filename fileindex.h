@@ -118,7 +118,7 @@ static int findGoodName(const WCHAR *name, int n) {
 
 typedef struct {
     sqlite3 *db;
-    sqlite3_stmt *put, *since, *list, *pending, *live, *expired, *erase, *stamp;
+    sqlite3_stmt *put, *since, *list, *pending, *live, *queueChildren, *expired, *erase, *stamp;
     int partial;
 } FindBuild;
 static void findEndBuild(FindBuild *b) {
@@ -127,6 +127,7 @@ static void findEndBuild(FindBuild *b) {
     sqlite3_finalize(b->list);
     sqlite3_finalize(b->pending);
     sqlite3_finalize(b->live);
+    sqlite3_finalize(b->queueChildren);
     sqlite3_finalize(b->expired);
     sqlite3_finalize(b->erase);
     sqlite3_finalize(b->stamp);
@@ -172,8 +173,10 @@ static int findBeginBuild(FindBuild *b, sqlite3 *s) {
     b->pending = findPrepare(s, "SELECT id,path,stamp FROM entry WHERE id>? AND path IS NOT NULL AND stamp=-1 ORDER BY id LIMIT 1");
     b->live = findPrepare(s, "SELECT e.id,e.path,e.stamp FROM search_live l CROSS JOIN entry e"
                             " WHERE l.id>? AND e.id=l.id AND e.stamp=-1 ORDER BY l.id LIMIT 1;");
+    b->queueChildren = findPrepare(s, "INSERT OR IGNORE INTO search_live SELECT id FROM entry"
+                                      " WHERE parent=? AND path IS NOT NULL AND stamp=-1;");
     b->stamp = findPrepare(s, "UPDATE entry SET stamp=? WHERE id=?");
-    return b->put && b->since && b->expired && b->erase && b->list && b->pending && b->live && b->stamp;
+    return b->put && b->since && b->expired && b->erase && b->list && b->pending && b->live && b->queueChildren && b->stamp;
 }
 static int findSaveItem(FindBuild *b, sqlite3_int64 parent, const WCHAR *name, const WCHAR *path,
                         int dir, Q size, Q changed) {
@@ -283,7 +286,7 @@ static int findTotals(FindBuild *b) {
     sqlite3_finalize(size);
     return ok && step == SQLITE_DONE;
 }
-static int findWalkSome(FindBuild *b, sqlite3_stmt *list, sqlite3_int64 *cursor, double until) {
+static int findWalkSome(FindBuild *b, sqlite3_stmt *list, sqlite3_int64 *cursor, double until, int prioritizeChildren) {
     sqlite3_int64 id = *cursor;
     while (!findClosing) {
         sqlite3_bind_int64(list, 1, id);
@@ -314,9 +317,16 @@ static int findWalkSome(FindBuild *b, sqlite3_stmt *list, sqlite3_int64 *cursor,
             findBind(b->erase, 1, folder);
             if (!findWrite(b->erase))
                 return 0;
-        } else if (before != (sqlite3_int64)findTicks(data.ftLastWriteTime) &&
-                   !findFolder(b, id, folder, findTicks(data.ftLastWriteTime)))
-            return 0;
+        } else if (before != (sqlite3_int64)findTicks(data.ftLastWriteTime)) {
+            if (!findFolder(b, id, folder, findTicks(data.ftLastWriteTime)))
+                return 0;
+            if (prioritizeChildren) {
+                // Children of a moved-in or newly created folder are live work too.
+                sqlite3_bind_int64(b->queueChildren, 1, id);
+                if (!findWrite(b->queueChildren))
+                    return 0;
+            }
+        }
         if (until && now() >= until) {
             *cursor = id;
             return findTotals(b) ? 2 : 0;
@@ -327,7 +337,7 @@ static int findWalkSome(FindBuild *b, sqlite3_stmt *list, sqlite3_int64 *cursor,
 #ifdef LUMA_TEST
 static int findWalk(FindBuild *b, int offline) {
     sqlite3_int64 cursor = 0;
-    return findWalkSome(b, offline ? b->list : b->pending, &cursor, 0);
+    return findWalkSome(b, offline ? b->list : b->pending, &cursor, 0, 0);
 }
 #endif
 
@@ -478,13 +488,13 @@ static int findSync(int drive, FindVolume *v) {
     sqlite3_int64 pending = 0;
     int sweep = v->stage == FIND_SYNC_SWEEP;
     double deadline = now() + 145;
-    int done = ok ? findWalkSome(&b, b.live, &pending, deadline) : 0;
+    int done = ok ? findWalkSome(&b, b.live, &pending, deadline, 1) : 0;
     if (done && !findSQL(s, "DELETE FROM search_live WHERE NOT EXISTS"
                            " (SELECT 1 FROM entry WHERE id=search_live.id AND stamp=-1);"))
         done = 0;
     pending = 0;
     if (done == 1)
-        done = findWalkSome(&b, sweep ? b.list : b.pending, sweep ? &v->cursor : &pending, deadline);
+        done = findWalkSome(&b, sweep ? b.list : b.pending, sweep ? &v->cursor : &pending, deadline, 0);
     if (done == 1 && sweep) {
         v->stage = FIND_SYNC_PENDING;
         done = 2;
@@ -593,7 +603,7 @@ static int findApply(int drive, FindVolume *v, const BYTE *data, DWORD size) {
         ok = findSQL(s, "UPDATE entry SET stamp=-1 WHERE id IN changed_folders;");
         sqlite3_stmt *changed = findPrepare(s, "SELECT e.id,e.path,e.stamp FROM changed_folders d CROSS JOIN entry e"
                                              " WHERE d.id>? AND e.id=d.id ORDER BY d.id LIMIT 1;");
-        ok = ok && changed && findWalkSome(&b, changed, &cursor, now() + 145);
+        ok = ok && changed && findWalkSome(&b, changed, &cursor, now() + 145, 1);
         sqlite3_finalize(changed);
         ok = ok && findSQL(s, "INSERT OR IGNORE INTO search_live SELECT e.id FROM changed_folders d"
                               " CROSS JOIN entry e WHERE e.id=d.id AND e.stamp=-1;");
