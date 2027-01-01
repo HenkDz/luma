@@ -890,13 +890,16 @@ static int nativeRebuild(int drive, FindVolume *volume, PackView *view, NativeRe
 }
 
 static volatile LONG nativeMergeMask;
+static volatile LONG nativeSwapped[26];
 static DWORD WINAPI findNativePacker(void *unused) {
     while (!findClosing) {
         DWORD work = InterlockedExchange(&nativeMergeMask, 0);
         for (int drive = 0; work && drive < 26 && !findClosing; drive++) {
             if (!(work & (1u << drive))) continue;
-            if (nativeCompact(drive, 0))
+            if (nativeCompact(drive, 0)) {
+                InterlockedIncrement(nativeSwapped + drive);
                 PostMessageW(app, FIND_CHANGED, 0, 0);
+            }
         }
         Sleep(100);
     }
@@ -932,7 +935,13 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     }
     double nextJournal = now() + 30000;
     double deviceCheck = 0;
+    LONG generation = nativeSwapped[drive];
     while (ok && !findClosing && (GetLogicalDrives() & (1u << drive))) {
+        LONG swapped = nativeSwapped[drive];
+        if (generation != swapped) {
+            generation = swapped;
+            packClose(&view);
+        }
         if (now() >= deviceCheck) {
             WCHAR root[4], mount[CAP];
             DWORD serial = 0;

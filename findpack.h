@@ -33,6 +33,7 @@ static U packExtCode(const char *ext, size_t bytes) {
     return (hash >> PACK_PARENT_BITS) & 63u;
 }
 typedef struct { U hash, position; } PackDirectoryKey;
+typedef struct PackMapping PackMapping;
 typedef struct {
     const PackHeader *header;
     const Q *ids;
@@ -42,7 +43,11 @@ typedef struct {
     BY_HANDLE_FILE_INFORMATION key;
     PackDirectoryKey *keys;
     U keyCount;
+    PackMapping *mapping;
 } PackView;
+struct PackMapping { PackView view; int drive, users; };
+static PackMapping *packMappings[26];
+static SRWLOCK packMapGate[26];
 static PackView packViews[26];
 static volatile LONG packBad[26];
 static SRWLOCK packLiveGate[26];
@@ -112,8 +117,18 @@ static int packSeal(const PackHeader *header, const BYTE *body, BYTE *out) {
     return ok;
 }
 static void packClose(PackView *view) {
-    if (view->header)
-        UnmapViewOfFile(view->header);
+    PackMapping *mapping = view->mapping;
+    if (mapping) {
+        int drive = mapping->drive;
+        AcquireSRWLockExclusive(packMapGate + drive);
+        int last = !--mapping->users;
+        if (last && packMappings[drive] == mapping) packMappings[drive] = NULL;
+        ReleaseSRWLockExclusive(packMapGate + drive);
+        if (last) {
+            UnmapViewOfFile(mapping->view.header);
+            free(mapping);
+        }
+    }
     free(view->keys);
     *view = (PackView){0};
 }
@@ -189,19 +204,37 @@ static int packOpen(int drive, PackView *view) {
         return 1;
     }
     packClose(view);
+    AcquireSRWLockExclusive(packMapGate + drive);
+    PackMapping *shared = packMappings[drive];
+    if (shared && packSameFile(&shared->view.key, &key)) {
+        *view = shared->view;
+        shared->users++;
+        ReleaseSRWLockExclusive(packMapGate + drive);
+        CloseHandle(h);
+        return 1;
+    }
     HANDLE map = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
     const PackHeader *header = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
     CloseHandle(h);
     if (map)
         CloseHandle(map);
     Q bytes = ((Q)key.nFileSizeHigh << 32) | key.nFileSizeLow;
-    if (!header || !packValidate(view, header, bytes)) {
+    shared = header ? calloc(1, sizeof(*shared)) : NULL;
+    if (!shared || !packValidate(&shared->view, header, bytes)) {
         if (header)
             UnmapViewOfFile(header);
+        free(shared);
+        ReleaseSRWLockExclusive(packMapGate + drive);
         InterlockedExchange(packBad + drive, 1);
         return 0;
     }
-    view->key = key;
+    shared->drive = drive;
+    shared->users = 1;
+    shared->view.key = key;
+    shared->view.mapping = shared;
+    *view = shared->view;
+    packMappings[drive] = shared;
+    ReleaseSRWLockExclusive(packMapGate + drive);
     return 1;
 }
 
