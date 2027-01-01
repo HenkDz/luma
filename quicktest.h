@@ -1,7 +1,11 @@
 // Console verification of the saved-scan and changed-folder paths.
 static WCHAR duringQuick[CAP];
+static const WCHAR quickRaceFile[] = L"\\new-file.txt";
 static void changeDuringQuick(void) {
     quickTestAfterBuild = NULL;
+    if (!CreateDirectoryW(duringQuick, NULL))
+        ExitProcess(86);
+    wcscat(duringQuick, quickRaceFile);
     HANDLE h = CreateFileW(duringQuick, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
     if (h == INVALID_HANDLE_VALUE)
         ExitProcess(86);
@@ -74,7 +78,8 @@ static int quickTest(const WCHAR *mode, const WCHAR *path, const WCHAR *data) {
     else if (!wcscmp(mode, L"recreated"))
         db.journal ^= 1;
     else if (!wcscmp(mode, L"race")) {
-        swprintf(duringQuick, len(duringQuick), L"%ls\\during-quick.txt", db.root);
+        if (swprintf(duringQuick, len(duringQuick) - len(quickRaceFile), L"%ls\\during-quick", db.root) < 0)
+            return 86;
         quickTestAfterBuild = changeDuringQuick;
     }
     wcscpy(fresh.root, db.root);
