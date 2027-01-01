@@ -24,13 +24,19 @@ typedef struct {
 } PackChanges;
 
 static U packChangeSeal(const PackChange *frame) {
+    static const U nibble[16] = {
+        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
+    };
     U crc = UINT32_MAX;
     const BYTE *raw = (const BYTE *)frame;
     for (U i = 0; i < frame->bytes; i++) {
         BYTE byte = i >= offsetof(PackChange, seal) && i < offsetof(PackChange, flags) ? 0 : raw[i];
         crc ^= byte;
-        for (int bit = 0; bit < 8; bit++)
-            crc = (crc >> 1) ^ ((0u - (crc & 1)) & 0xedb88320u);
+        crc = (crc >> 4) ^ nibble[crc & 15];
+        crc = (crc >> 4) ^ nibble[crc & 15];
     }
     return ~crc;
 }

@@ -542,7 +542,7 @@ static void nativeChildSpans(PackView *view) {
     for (U first = 1, end; first < view->header->count; first = end) {
         U parent = packParent(view->rows + first);
         for (end = first + 1; end < view->header->count && packParent(view->rows + end) == parent; end++) {}
-        view->spans[view->spanCount++] = (PackDirectorySpan){parent, first, end};
+        view->spans[view->spanCount++] = (PackDirectorySpan){parent, first};
     }
     qsort(view->spans, view->spanCount, sizeof(*view->spans), nativeSpanOrder);
 }
@@ -575,14 +575,17 @@ static int nativeCurrentChildren(NativeUpdate *update, U parent, NativeChild **c
         if (view->spans[mid].parent < dense) lo = mid + 1;
         else hi = mid;
     }
-    PackDirectorySpan whole = {dense, 1, view->header->count};
+    PackDirectorySpan whole = {dense, 1};
     U spans = view->spanCount ? view->spanCount : 1;
     for (U span = lo; dense < view->header->count && span < spans; span++) {
         const PackDirectorySpan *range = view->spanCount ? view->spans + span : &whole;
         if (range->parent != dense) break;
-        for (U at = range->first; at < range->end; at++) {
+        for (U at = range->first; at < view->header->count; at++) {
             const PackRow *row = view->rows + at;
-            if (packParent(row) != dense) continue;
+            if (packParent(row) != dense) {
+                if (view->spanCount) break;
+                continue;
+            }
             U id = packIdForIndex(view, at);
             if (packChangesFind(changes, id)) continue;
             char original[1200];

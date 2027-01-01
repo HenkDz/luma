@@ -51,7 +51,7 @@ static U packExtCode(const char *ext, size_t bytes) {
     return (hash >> PACK_PARENT_BITS) & 63u;
 }
 typedef struct { U hash, position; } PackDirectoryKey;
-typedef struct { U parent, first, end; } PackDirectorySpan;
+typedef struct { U parent, first; } PackDirectorySpan;
 typedef struct PackMapping PackMapping;
 typedef struct {
     const PackHeader *header;
