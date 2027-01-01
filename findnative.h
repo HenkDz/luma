@@ -176,7 +176,7 @@ static int nativeCopyPart(FILE *part, FILE *output, Q expected) {
 }
 
 static SRWLOCK nativeWrites[26], nativeOutputGate;
-static volatile LONG nativeMergeMask;
+static volatile LONG nativeMergeMask, nativeSwapped[26];
 static volatile LONG nativeListing[26];
 #ifdef LUMA_TEST
 static void (*nativeTestAfterRows)(void);
@@ -450,9 +450,16 @@ static int nativeCompact(int drive, int pause) {
     Q *ids = calloc((size_t)blocks * PACK_WORDS, sizeof(*ids));
     U *ranks = calloc(blocks, sizeof(*ranks));
     int ok = ids && ranks;
+    U lastParent = UINT32_MAX;
+    int available = 1;
     for (U id = 0; ok && id < h.lastId && !findClosing; id++) {
         U parent = nativeMergedParent(&view, &changes, id);
-        if (parent != UINT32_MAX && (!changes.directories || packFolderAvailable(&view, parent, &changes))) {
+        if (parent == UINT32_MAX) continue;
+        if (changes.directories && parent != lastParent) {
+            available = packFolderAvailable(&view, parent, &changes);
+            lastParent = parent;
+        }
+        if (available) {
             U bit = id + 1;
             ids[bit / 64] |= 1ull << (bit % 64);
             h.count++;
@@ -959,6 +966,8 @@ typedef struct {
 typedef struct {
     NativeNotice *targets;
     size_t pathBytes;
+    double retryAt;
+    LONG retryGeneration;
     int count, capacity, capped, preferOld;
 } NativeNotices;
 
@@ -1088,7 +1097,11 @@ static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, 
 static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *view, int *changed, int *unread) {
     WCHAR native[CAP + 16];
     int complete = 1;
-    double deadline = now() + 100;
+    double start = now();
+    LONG generation = InterlockedCompareExchange(nativeSwapped + drive, 0, 0);
+    if (list->retryAt && list->retryGeneration == generation && start < list->retryAt) return 1;
+    list->retryAt = 0;
+    double deadline = start + 100;
     while (list->count && !findClosing && now() < deadline) {
         // Publish both sides of a move promptly, alternating with older work.
         int remaining = --list->count;
@@ -1099,7 +1112,8 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
         list->preferOld = !list->preferOld;
         NativeNotice target = list->targets[at];
         memmove(list->targets + at, list->targets + at + 1, (remaining - at) * sizeof(*list->targets));
-        list->pathBytes -= (wcslen(target.path) + 1) * sizeof(WCHAR);
+        size_t pathBytes = (wcslen(target.path) + 1) * sizeof(WCHAR);
+        list->pathBytes -= pathBytes;
         if (changed) *changed = 1;
         const WCHAR *folder = target.path;
         DWORD attrs = nativePath(folder, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
@@ -1111,6 +1125,15 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
             DWORD error = GetLastError();
             if (error == ERROR_ACCESS_DENIED) {
                 if (unread) *unread = 1;
+            } else if (error == ERROR_BUFFER_OVERFLOW) {
+                // Keep the directory pending while compaction makes room for its transaction.
+                list->targets[list->count++] = target;
+                list->pathBytes += pathBytes;
+                list->retryAt = now() + 1000;
+                list->retryGeneration = generation;
+                list->preferOld = 0;
+                InterlockedOr(&nativeMergeMask, 1u << drive);
+                return 0;
             } else if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND && error != ERROR_DIRECTORY) {
                 if (error == ERROR_FILE_TOO_LARGE) InterlockedOr(&findRecheck, 1u << drive);
                 complete = 0;
@@ -1126,7 +1149,7 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
 static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackView *view, int *changed, int *unread) {
     NativeNotices notices = {0};
     int complete = nativeQueueNotifications(drive, packet, bytes, &notices, unread);
-    while (notices.count && !findClosing)
+    while (notices.count && !findClosing && !notices.retryAt)
         if (!nativeApplyNotifications(drive, &notices, view, changed, unread)) complete = 0;
     nativeClearNotices(&notices);
     return complete && !findClosing;
@@ -1281,7 +1304,6 @@ static unsigned nativeRetryDelay(unsigned delay) {
     return min(60000u, max(2000u, delay * 2));
 }
 
-static volatile LONG nativeSwapped[26];
 static DWORD WINAPI findNativePacker(void *unused) {
     while (!findClosing) {
         DWORD work = InterlockedExchange(&nativeMergeMask, 0);
@@ -1405,7 +1427,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             deviceCheck = now() + 2000;
         }
         int changed = 0, lost = 0;
-        if (WaitForSingleObject(volume.watch.hEvent, recovering || notices.count ? 0 : 100) == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(volume.watch.hEvent, recovering || (notices.count && !notices.retryAt) ? 0 : 100) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
             BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
             BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
@@ -1431,7 +1453,9 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         if (!ok) break;
         if (notices.count) {
             double started = now();
+            int retrying = notices.retryAt != 0;
             if (!nativeApplyNotifications(drive, &notices, &view, &changed, &replay.unread)) lost = 1;
+            if (retrying && !notices.retryAt) nextJournal = 0;
             if (driven && now() - started > 250)
                 fprintf(stderr, "search %c notification slice took %.0f ms\n", 'A' + drive, now() - started);
         }
@@ -1472,8 +1496,10 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             recovering = more > 0;
             if (ok && !build && !recovering) {
                 nextJournal = now() + 30000;
-                InterlockedExchange(findRepair + drive, 0);
-                findStatus(drive, nativeReadyState(drive, &view, &replay));
+                if (!notices.retryAt) {
+                    InterlockedExchange(findRepair + drive, 0);
+                    findStatus(drive, nativeReadyState(drive, &view, &replay));
+                }
             }
             changed = 1;
         }

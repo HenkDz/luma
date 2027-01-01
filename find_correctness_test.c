@@ -350,7 +350,14 @@ static void logCapacity(void) {
     fileSize(L"changes\\small.txt", 4);
     assert(!updateFolder(L"changes", 0) && GetLastError() == ERROR_BUFFER_OVERFLOW);
     hit(L"small.txt", 0, NULL, UINT64_MAX);
-    assert(nativeCompact(0, 0) && updateFolder(L"changes", 0));
+    WCHAR folder[CAP];
+    fixturePath(L"changes", folder);
+    NativeNotices list = {0};
+    assert(nativeNotifyPush(&list, folder, NATIVE_NOTICE_RENAME));
+    assert(!nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL) && list.count == 1 && list.retryAt);
+    assert(nativeCompact(0, 0));
+    InterlockedIncrement(nativeSwapped);
+    assert(nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL) && !list.count);
     hit(L"small.txt", 1, L"\\changes", 4);
     assert(nativeCompact(0, 0));
 
@@ -361,11 +368,9 @@ static void logCapacity(void) {
     }
     assert(!updateFolder(L"changes", 0) && GetLastError() == ERROR_FILE_TOO_LARGE);
     hit(L"large-", 0, NULL, UINT64_MAX);
-    WCHAR folder[CAP];
-    fixturePath(L"changes", folder);
-    NativeNotices list = {0};
     assert(nativeNotifyPush(&list, folder, 0));
     assert(!nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL) && !list.count && (findRecheck & 1));
+    nativeClearNotices(&list);
     NativeReplay replay = {0};
     FindVolume volume = {0};
     assert(nativeRebuild(0, &volume, &fixtureView, &replay, 1));
