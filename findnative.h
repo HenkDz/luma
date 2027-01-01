@@ -841,7 +841,7 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
                 if (!ok) {
                     DWORD error = GetLastError();
                     if (error == ERROR_ACCESS_DENIED) {
-                        *unread = 1;
+                        if (unread) *unread = 1;
                         ok = 1;
                     } else if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY) {
                         ok = 1;
