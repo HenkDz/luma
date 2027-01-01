@@ -1,5 +1,5 @@
 // Re-list changed directories, using NTFS references to match them to the saved tree.
-enum { DIRTY = 1, TOUCHED = 2, SUBTREE = 4, TOPOLOGY = 8 };
+enum { DIRTY = 1, TOUCHED = 2, SUBTREE = 4, QUICK_SEEN = 8 };
 typedef struct {
     Q ref;
     U folder; // Old folder number + 1, or 0.
@@ -98,12 +98,7 @@ static int journalChanges(HANDLE volume, const USN_JOURNAL_DATA_V0 *head, USN fr
             U flags = TOUCHED;
             if (reason & (USN_REASON_SECURITY_CHANGE | USN_REASON_REPARSE_POINT_CHANGE) && attrs & FILE_ATTRIBUTE_DIRECTORY)
                 flags |= DIRTY | SUBTREE;
-            if ((reason & USN_REASON_HARD_LINK_CHANGE) ||
-                ((attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-                 (reason & (USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME |
-                            USN_REASON_RENAME_NEW_NAME))))
-                flags |= TOPOLOGY;
-            if (!quickMark(set, ref, flags) || !quickMark(set, parent, DIRTY | (flags & TOPOLOGY)))
+            if (!quickMark(set, ref, flags) || !quickMark(set, parent, DIRTY))
                 return QUICK_READ_FAILED;
         }
         memcpy(&read.StartUsn, buffer, sizeof read.StartUsn);
@@ -170,28 +165,32 @@ static int listQuickFolder(QuickFolder *folder, HANDLE volume) {
                             NULL, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     int ok = 0;
     if (h == INVALID_HANDLE_VALUE) {
-        if (GetLastError() != ERROR_ACCESS_DENIED)
-            return 0;
+        DWORD status = GetLastError();
+        if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND || status == ERROR_DELETE_PENDING)
+            return QUICK_CHANGED;
+        if (status != ERROR_ACCESS_DENIED)
+            return QUICK_READ_FAILED;
     } else {
-        if (handleRef(h) != x->refs[id] || !fullIn(x, id, path) || !nativePath(path, native, len(native))) {
+        if (handleRef(h) != x->refs[id]) {
             CloseHandle(h);
-            return 0;
+            return QUICK_CHANGED;
         }
-        ok = readFolder(h, native, quickBatch, folder, &links, &errors);
+        ok = fullIn(x, id, path) && nativePath(path, native, len(native)) &&
+             readFolder(h, native, quickBatch, folder, &links, &errors);
         CloseHandle(h);
     }
     recordIssue(x, id, links, errors);
     if (ok)
-        return x->journal != 0 && !x->limited;
+        return x->journal && !x->limited ? QUICK_OK : QUICK_READ_FAILED;
     if (!id || x->limited || stop)
-        return 0;
+        return QUICK_READ_FAILED;
     U *bad = realloc(x->bad, (x->bads + 1ull) * sizeof(*bad));
     if (!bad)
-        return 0;
+        return QUICK_READ_FAILED;
     x->bad = bad;
     x->bad[x->bads++] = id;
     x->errors++;
-    return 1;
+    return QUICK_OK;
 }
 static int quickBuild(Index *x, const Index *old, QuickRefs *refs, HANDLE volume,
                       const USN_JOURNAL_DATA_V0 *head, U *listed) {
@@ -208,7 +207,13 @@ static int quickBuild(Index *x, const Index *old, QuickRefs *refs, HANDLE volume
             continue;
         x->folders++;
         folder.parent = id;
-        const QuickRef *slot = quickSlot(refs, x->refs[id]);
+        QuickRef *slot = quickInsert(refs, x->refs[id]);
+        if (!slot)
+            return QUICK_READ_FAILED;
+        // A move between two listings can leave the same directory under both parents.
+        if (slot->flags & QUICK_SEEN)
+            return QUICK_CHANGED;
+        slot->flags |= QUICK_SEEN;
         U prior = slot->folder ? slot->folder - 1 : ALL;
         folder.force = x->files[id] || prior == ALL || (slot->flags & SUBTREE) ||
                        (id && !sameBranch(x, id, old, prior));
@@ -216,9 +221,9 @@ static int quickBuild(Index *x, const Index *old, QuickRefs *refs, HANDLE volume
         if (folder.force || (slot->flags & DIRTY)) {
             if (++*listed > max(64u, old->folders / 3))
                 return QUICK_MANY;
-            if (!listQuickFolder(&folder, volume))
-                return QUICK_READ_FAILED;
-            x->files[id] = DIR; // Cleared before calculating file counts.
+            int result = listQuickFolder(&folder, volume);
+            if (result != QUICK_OK)
+                return result;
         } else if (!copyFolder(&folder, old, prior))
             return QUICK_READ_FAILED;
     }
@@ -257,15 +262,10 @@ static int changesDuringRefresh(HANDLE volume, const Index *x) {
     result = journalChanges(volume, &head, x->journalNext, &later);
     if (result == QUICK_OK && later.entries) {
         for (U i = 0; i < x->n; i++) {
-            U flags = quickSlot(&later, x->refs[i])->flags;
-            if (!flags)
-                continue;
-            U folder = x->par[i] & DIR ? i : x->par[i] & ~DIR;
-            if (flags & (SUBTREE | TOPOLOGY) || !(x->files[folder] & DIR)) {
-                result = QUICK_CHANGED;
+            if (quickSlot(&later, x->refs[i])->flags) {
+                result = QUICK_PENDING;
                 break;
             }
-            result = QUICK_PENDING;
         }
     }
     free(later.entries);
@@ -298,17 +298,12 @@ static int quickScan(Index *x, const Index *old, U *listed) {
                 quickTestAfterBuild();
 #endif
             result = changesDuringRefresh(volume, x);
-            // A full scan also sees a folder at the time it is listed. After one retry, retain that
-            // result for continuing file writes in those folders. The earlier checkpoint replays them.
-            if (result == QUICK_OK || (attempt && result == QUICK_PENDING)) {
-                for (U i = 0; i < x->n; i++)
-                    if (x->par[i] & DIR)
-                        x->files[i] = 0;
+            // Keep the checkpoint taken before listing. Later changes never get acknowledged by this result.
+            if (quickAccepted(result))
                 addUp(x);
-            }
         }
         forgetNames();
-        if ((result != QUICK_CHANGED && result != QUICK_PENDING) || attempt)
+        if (result != QUICK_CHANGED || attempt)
             break;
         WCHAR root[CAP];
         wcscpy(root, x->root);

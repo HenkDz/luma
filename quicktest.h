@@ -85,6 +85,11 @@ static int quickTest(const WCHAR *mode, const WCHAR *path, const WCHAR *data) {
     printf("method=%d folders-listed=%u %ls\n", result, listed, refreshReason(result));
     if (quickAccepted(result))
         quickTotals(&fresh);
+    if ((!wcscmp(mode, L"save-quick") || !wcscmp(mode, L"race")) && quickAccepted(result)) {
+        fresh.key = p.key;
+        if (!saveIndex(&fresh, NULL, &stop))
+            return 84;
+    }
     if (!wcscmp(mode, L"wrapped"))
         return result != QUICK_WRAPPED;
     if (!wcscmp(mode, L"recreated"))

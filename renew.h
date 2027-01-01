@@ -16,12 +16,12 @@ static const WCHAR *refreshReason(int method) {
     case QUICK_NEW_JOURNAL: return L"Windows replaced the NTFS change journal.";
     case QUICK_WRAPPED: return L"The journal no longer holds all changes since the earlier scan.";
     case QUICK_MANY: return L"Too many changes to check a few folders.";
-    case QUICK_CHANGED: return L"Files kept changing while Luma checked them.";
+    case QUICK_CHANGED: return L"Folders moved or disappeared while Luma read them.";
     case QUICK_READ_FAILED: return L"Luma could not verify the journal changes.";
     default: return L"";
     }
 }
-static Q *oldKeys, *newKeys;           // Path numbers for the change of index.
+static Q *newKeys;                     // Path numbers for matching the state of the window.
 static HANDLE saver;
 static volatile LONG saveStop;
 static struct {
@@ -74,12 +74,10 @@ static DWORD WINAPI renew(void *unused) {
                  : !fresh.key || fresh.key != before || (db.key && fresh.key != db.key) || rootUnread(&fresh) ? RENEW_GONE : RENEW_OK;
     forgetTree();
     if (result == RENEW_OK) {
-        oldKeys = room(db.n * 8ull);
         newKeys = room(fresh.n * 8ull);
-        if (!oldKeys || !newKeys || !indexSpans(&fresh))
+        if (!newKeys || !indexSpans(&fresh))
             result = RENEW_FULL;
         else {
-            lens_paths(db.par, db.n, db.off, db.n + 1, db.pool, db.used, oldKeys, db.n);
             lens_paths(fresh.par, fresh.n, fresh.off, fresh.n + 1, fresh.pool, fresh.used, newKeys, fresh.n);
             findKinds(&fresh);
             saveIndex(&fresh, NULL, &stop);
@@ -90,9 +88,8 @@ static DWORD WINAPI renew(void *unused) {
 }
 static void dropFresh(void) {
     reset(&fresh);
-    release(oldKeys);
     release(newKeys);
-    oldKeys = newKeys = NULL;
+    newKeys = NULL;
     waiting = 0;
 }
 static void startRefresh(void) {
@@ -172,12 +169,26 @@ static int adopt(void) {
     Q *keys = room(count * 8ull);
     BYTE *opens = calloc(next, 1), *folds = calloc(next, 1), *picks = calloc(next, 1);
     int ok = ids && hit && slots && keys && opens && folds && picks;
+    Q *allKeys = NULL;
     if (ok) {
         for (U i = 0, k = 0; i < db.n; i++)
             if (bit(want, i)) {
                 ids[k] = i;
-                keys[k++] = oldKeys[i];
+                // Most windows retain a few paths. Use the full column only for very large selections or deep paths.
+                Q key = allKeys || count > 512 ? 0 : pathKey(&db, i);
+                if (!key && !allKeys) {
+                    allKeys = room(db.n * 8ull);
+                    if (!allKeys) {
+                        ok = 0;
+                        break;
+                    }
+                    lens_paths(db.par, db.n, db.off, db.n + 1, db.pool, db.used, allKeys, db.n);
+                }
+                keys[k++] = allKeys ? allKeys[i] : key;
             }
+    }
+    release(allKeys);
+    if (ok) {
         lens_match(fresh.par, fresh.n, fresh.disk, fresh.n, NULL, 0, newKeys, fresh.n, keys, count, slots, size, hit, count, &none, 1, ~0ull);
         copyBits(opened, opens, ids, hit, count);
         copyBits(foldsOld, folds, ids, hit, count);
@@ -259,7 +270,7 @@ static void tryAdopt(void) {
     WCHAR s[160], a[40];
     bytes(size64((long long)(db.disk[0] - disk)), a);
     if (refreshMethod == QUICK_PENDING)
-        wcscpy(s, L"Checked changed folders. More writes arrived and will be checked next time.");
+        wcscpy(s, L"Checked changed folders. Newer changes will be checked next time.");
     else if (refreshMethod > QUICK_OK)
         swprintf(s, len(s), L"Full scan complete. %ls", refreshReason(refreshMethod));
     else if (db.disk[0] == disk)
