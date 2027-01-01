@@ -875,12 +875,27 @@ unsigned lens_run(void) {
     DWORD traceLength = GetEnvironmentVariableW(L"LUMA_TEST_WATCH_TRACE", watchTrace, len(watchTrace));
     if (traceLength && traceLength < len(watchTrace))
         findTestTrace = watchTrace;
+    findTestQueryTimes = GetEnvironmentVariableW(L"LUMA_TEST_QUERY_TIMES", NULL, 0) > 1;
     if (argc == 3 && !wcscmp(argv[1], L"--answers"))
         return answerTest(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-check"))
         return findCheck(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-pack-seed"))
         return findPackSeed(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-native"))
+        return findNativeInventory(argv[2]);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-import"))
+        return findPackImport(argv[2], argv[3]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-log-check"))
+        return findLogCheck(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-log-probe"))
+        return findLogProbe(argv[2]);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-log-compact") && _wtoi(argv[3]) >= 0 && _wtoi(argv[3]) <= 2)
+        return findLogCompact(argv[2], _wtoi(argv[3]));
+    if (argc == 3 && !wcscmp(argv[1], L"--find-log-watch"))
+        return findLogWatch(argv[2]);
+    if (argc == 5 && !wcscmp(argv[1], L"--find-log-query"))
+        return findLogQuery(argv[2], argv[3], _wtoi(argv[4]));
     if (argc == 3 && !wcscmp(argv[1], L"--find-probe-drive"))
         return findProbeDrive(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-watch-check"))
@@ -908,6 +923,8 @@ unsigned lens_run(void) {
 #ifdef LUMA_TEST
         if (!wcscmp(argv[i], L"--find-frozen"))
             findTestFrozen = 1;
+        if (!wcscmp(argv[i], L"--find-native-live"))
+            findTestNativeLive = 1;
         if (!wcscmp(argv[i], L"--rig") && i + 1 < argc)
             readRig(argv[++i]);
 #endif
@@ -931,7 +948,10 @@ unsigned lens_run(void) {
                 quoteTo(forwarded, k > from && !wcscmp(argv[from], L"--data") ? dataHome : argv[k]);
     }
 #ifdef LUMA_TEST
-    if (findTestFrozen && !*dataHome)
+    if ((findTestFrozen || findTestNativeLive) && !*dataHome)
+        return 12;
+    if (findTestNativeLive && GetEnvironmentVariableW(L"LUMA_TEST_NATIVE_SCOPE", findTestNativeScope,
+                                                      len(findTestNativeScope)) >= len(findTestNativeScope))
         return 12;
 #endif
     int inTree = testing < 3 && !inList; // Those two tests begin in the list.

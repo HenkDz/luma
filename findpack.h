@@ -4,10 +4,12 @@
 #include <io.h>
 #include <fcntl.h>
 
-#define PACK_MAGIC 0x314b434150414d55ull
+#define PACK_MAGIC 0x324b434150414d55ull
 #define PACK_LIMIT 64000000u
 #define PACK_WORDS 8u
 #define PACK_DELTA_LIMIT 65536u
+#define PACK_PARENT_BITS 26
+#define PACK_PARENT_MASK ((1u << PACK_PARENT_BITS) - 1)
 
 typedef struct {
     Q magic, bytes, names, generation, epoch;
@@ -23,6 +25,13 @@ typedef struct {
 } PackRow;
 #pragma pack(pop)
 enum { PACK_DIR = 1, PACK_ORIGINAL = 2, PACK_FAMILY_SHIFT = 2 };
+static U packParent(const PackRow *row) { return row->parent & PACK_PARENT_MASK; }
+static U packExtCode(const char *ext, size_t bytes) {
+    U hash = 2166136261u;
+    for (size_t i = 0; i < bytes; i++)
+        hash = (hash ^ (BYTE)ext[i]) * 16777619u;
+    return (hash >> PACK_PARENT_BITS) & 63u;
+}
 typedef struct {
     const PackHeader *header;
     const Q *ids;
@@ -33,6 +42,9 @@ typedef struct {
 } PackView;
 static PackView packViews[26];
 static volatile LONG packBad[26];
+#ifdef LUMA_TEST
+static SRWLOCK packLiveGate[26];
+#endif
 
 static U packBlocks(U lastId) { return lastId / (64 * PACK_WORDS) + 1; }
 static Q packRowsAt(U lastId) {
@@ -53,9 +65,35 @@ static U packRowId(const Q *ids, const U *ranks, U id) {
         rank += packOnes(ids[i]);
     return rank + packOnes(ids[word] & (mask - 1));
 }
+static U packIndexForId(const PackView *view, U id) {
+    if (id >= view->header->lastId) return UINT32_MAX;
+    return view->header->count == view->header->lastId ? id : packRowId(view->ids, view->ranks, id + 1);
+}
+static U packIdForIndex(const PackView *view, U index) {
+    if (view->header->count == view->header->lastId) return index;
+    U lo = 0, hi = packBlocks(view->header->lastId);
+    while (lo + 1 < hi) {
+        U mid = lo + (hi - lo) / 2;
+        if (view->ranks[mid] <= index) lo = mid;
+        else hi = mid;
+    }
+    U remaining = index - view->ranks[lo];
+    for (U word = lo * PACK_WORDS; word < (lo + 1) * PACK_WORDS; word++) {
+        Q bits = view->ids[word];
+        U count = packOnes(bits);
+        if (remaining >= count) {
+            remaining -= count;
+            continue;
+        }
+        while (remaining--) bits &= bits - 1;
+        return word * 64 + (U)__builtin_ctzll(bits) - 1;
+    }
+    return UINT32_MAX;
+}
 static void packPath(int drive, WCHAR *out, int cap, const WCHAR *suffix) {
     swprintf(out, cap, L"%ls\\%c%ls", findHome, 'A' + drive, suffix);
 }
+#include "findlog.h"
 static int packSeal(const PackHeader *header, const BYTE *body, BYTE *out) {
     BCRYPT_ALG_HANDLE algorithm = NULL;
     BCRYPT_HASH_HANDLE hash = NULL;
@@ -87,8 +125,8 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
     if (bytes < sizeof(*header) || header->magic != PACK_MAGIC || header->bytes != bytes ||
         bytes > UINT32_MAX || !header->count || !header->lastId || header->lastId > PACK_LIMIT ||
         header->count > header->lastId || header->reserved ||
-        header->names != packRowsAt(header->lastId) ||
-        header->names + (Q)header->count * sizeof(PackRow) + 33 > bytes)
+        header->names != packRowsAt(header->lastId) + (Q)header->count * sizeof(PackRow) ||
+        header->names + 33 > bytes)
         return 0;
     BYTE seal[32];
     if (!packSeal(header, (const BYTE *)(header + 1), seal) || memcmp(seal, header->seal, sizeof(seal)))
@@ -96,7 +134,7 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
     U blocks = packBlocks(header->lastId);
     const Q *ids = (const Q *)(header + 1);
     const U *ranks = (const U *)(ids + blocks * PACK_WORDS);
-    const PackRow *rows = (const PackRow *)((const BYTE *)header + bytes - (Q)header->count * sizeof(PackRow));
+    const PackRow *rows = (const PackRow *)((const BYTE *)header + packRowsAt(header->lastId));
     const char *names = (const char *)header + header->names;
     U rank = 0;
     for (U block = 0; block < blocks; block++) {
@@ -107,12 +145,13 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
     }
     if (rank != header->count || (ids[0] & 1) || !(rows[0].flags & PACK_DIR) || rows[0].parent != UINT32_MAX)
         return 0;
-    Q namesBytes = (const char *)rows - names - 32;
+    Q namesBytes = bytes - header->names - 32;
     for (U i = 0; i < header->count; i++) {
         const PackRow *r = rows + i;
         Q end = i + 1 < header->count ? rows[i + 1].offset : namesBytes;
-        if (end > namesBytes || r->offset >= end || (i && (r->parent >= header->count ||
-            r->parent == i || !(rows[r->parent].flags & PACK_DIR))) ||
+        U parent = packParent(r);
+        if (end > namesBytes || r->offset >= end || (i && (parent >= header->count ||
+            parent == i || !(rows[parent].flags & PACK_DIR))) ||
             (r->flags >> PACK_FAMILY_SHIFT) >= FAMILIES || names[end - 1])
             return 0;
         const char *first = memchr(names + r->offset, 0, (size_t)(end - r->offset));
@@ -207,10 +246,94 @@ static int packClock(sqlite3 *s, Q *seq, Q *floor, U *volume, Q *epoch) {
 static int packPut(FILE *file, const void *data, size_t bytes) {
     return fwrite(data, 1, bytes, file) == bytes;
 }
-static int packPublish(int drive, sqlite3 *s) {
+typedef struct {
+    WCHAR stage[660], target[660];
+    FILE *names, *rows;
+    int owns;
+} PackOutput;
+static FILE *packStream(HANDLE file, int writingOnly) {
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    int fd = _open_osfhandle((intptr_t)file, _O_BINARY | (writingOnly ? _O_WRONLY : _O_RDWR));
+    if (fd < 0) {
+        CloseHandle(file);
+        return NULL;
+    }
+    FILE *out = _fdopen(fd, writingOnly ? "wb" : "w+b");
+    if (out) setvbuf(out, NULL, _IOFBF, 256 * 1024);
+    else _close(fd);
+    return out;
+}
+static int packOutputOpen(PackOutput *out, int drive, PackHeader *h, const Q *ids, const U *ranks, int reuse) {
+    packPath(drive, out->target, len(out->target), L".packed");
+    if (reuse)
+        packPath(drive, out->stage, len(out->stage), L".merge-pending");
+    else
+        swprintf(out->stage, len(out->stage), L"%ls\\%c-%lu-%llu.pending", findHome, 'A' + drive,
+                 GetCurrentProcessId(), GetTickCount64());
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    HANDLE a = CreateFileW(out->stage, GENERIC_READ | GENERIC_WRITE, share, NULL, reuse ? OPEN_ALWAYS : CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (a == INVALID_HANDLE_VALUE) return 0;
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandleEx(a, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+        (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        (reuse && (!GetFileInformationByHandle(a, &info) || info.nNumberOfLinks != 1))) {
+        CloseHandle(a);
+        return 0;
+    }
+    out->owns = 1;
+    if (reuse && !SetEndOfFile(a)) {
+        CloseHandle(a);
+        return 0;
+    }
+    HANDLE b = ReOpenFile(a, GENERIC_WRITE, share, 0);
+    out->names = packStream(a, 0);
+    out->rows = packStream(b, 1);
+    h->names = packRowsAt(h->lastId) + (Q)h->count * sizeof(PackRow);
+    U blocks = packBlocks(h->lastId);
+    return out->names && out->rows && !_fseeki64(out->names, h->names, SEEK_SET) &&
+           packPut(out->rows, h, sizeof(*h)) && packPut(out->rows, ids, (size_t)blocks * PACK_WORDS * sizeof(*ids)) &&
+           packPut(out->rows, ranks, (size_t)blocks * sizeof(*ranks));
+}
+static int packOutputFinish(PackOutput *out, PackHeader *h, U offset, int ok) {
+    if (ok) {
+        BYTE pad[32] = {0};
+        h->bytes = h->names + offset + sizeof(pad);
+        ok = !fflush(out->rows) && packPut(out->names, pad, sizeof(pad)) && !fflush(out->names);
+        HANDLE file = (HANDLE)_get_osfhandle(_fileno(out->names));
+        HANDLE map = ok ? CreateFileMappingW(file, NULL, PAGE_READWRITE, 0, 0, NULL) : NULL;
+        BYTE *view = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+        ok = view && packSeal(h, view + sizeof(*h), h->seal);
+        if (ok) {
+            PackView checked = {0};
+            memcpy(view, h, sizeof(*h));
+            ok = packValidate(&checked, (PackHeader *)view, h->bytes) && FlushViewOfFile(view, 0) && FlushFileBuffers(file);
+        }
+        if (view) UnmapViewOfFile(view);
+        if (map) CloseHandle(map);
+    }
+    if (out->rows && fclose(out->rows)) ok = 0;
+    if (out->names && fclose(out->names)) ok = 0;
+    return ok;
+}
+static int packOutputSwap(const PackOutput *out, int ok) {
+    ok = ok && !findClosing && MoveFileExW(out->stage, out->target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (out->owns && !ok) DeleteFileW(out->stage);
+    return ok;
+}
+static int packExport(int drive, sqlite3 *s, int legacy) {
     PackHeader h = {.magic = PACK_MAGIC};
     Q floor = 0;
-    int ok = findSQL(s, "BEGIN;") && packClock(s, &h.generation, &floor, &h.volume, &h.epoch);
+    int ok = findSQL(s, "BEGIN;");
+    if (ok && legacy) {
+        int partial = 0;
+        sqlite3_stmt *serial = findPrepare(s, "SELECT serial FROM volume;");
+        ok = findCoverage(s, &partial) && serial && sqlite3_step(serial) == SQLITE_ROW;
+        if (ok) h.volume = (U)sqlite3_column_int64(serial, 0);
+        sqlite3_finalize(serial);
+    } else if (ok)
+        ok = packClock(s, &h.generation, &floor, &h.volume, &h.epoch);
     sqlite3_stmt *q = findPrepare(s, "SELECT count(*),max(id) FROM entry;");
     if (q && sqlite3_step(q) == SQLITE_ROW) {
         h.count = (U)sqlite3_column_int64(q, 0);
@@ -241,38 +364,8 @@ static int packPublish(int drive, sqlite3 *s) {
             rank += packOnes(ids[word]);
     }
     ok = ok && rank == h.count;
-    WCHAR stage[660], records[660], target[660];
-    swprintf(stage, len(stage), L"%ls\\%c-%lu-%llu.pending", findHome, 'A' + drive,
-             GetCurrentProcessId(), GetTickCount64());
-    swprintf(records, len(records), L"%ls\\%c-%lu.rows", findHome, 'A' + drive, GetCurrentProcessId());
-    packPath(drive, target, len(target), L".packed");
-    FILE *output = NULL, *rows = NULL;
-    // _wfopen would follow links. Create exclusively in the existing private cache directory.
-    HANDLE a = ok ? CreateFileW(stage, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
-    HANDLE b = a != INVALID_HANDLE_VALUE ? CreateFileW(records, GENERIC_READ | GENERIC_WRITE, 0, NULL,
-                             CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL) : INVALID_HANDLE_VALUE;
-    int ownsStage = a != INVALID_HANDLE_VALUE;
-    if (a != INVALID_HANDLE_VALUE) {
-        int fd = _open_osfhandle((intptr_t)a, _O_BINARY);
-        if (fd >= 0) {
-            output = _fdopen(fd, "w+b");
-            if (!output) _close(fd);
-        } else CloseHandle(a);
-    }
-    if (b != INVALID_HANDLE_VALUE) {
-        int fd = _open_osfhandle((intptr_t)b, _O_BINARY);
-        if (fd >= 0) {
-            rows = _fdopen(fd, "w+b");
-            if (!rows) _close(fd);
-        } else CloseHandle(b);
-    }
-    if (output) setvbuf(output, NULL, _IOFBF, 256 * 1024);
-    if (rows) setvbuf(rows, NULL, _IOFBF, 256 * 1024);
-    h.names = packRowsAt(h.lastId);
-    ok = output && rows && packPut(output, &h, sizeof(h)) &&
-         packPut(output, ids, (size_t)blocks * PACK_WORDS * sizeof(*ids)) &&
-         packPut(output, ranks, (size_t)blocks * sizeof(*ranks));
+    PackOutput out = {0};
+    ok = ok && packOutputOpen(&out, drive, &h, ids, ranks, legacy);
     q = findPrepare(s, "SELECT parent,name,label,size,changed,dir FROM entry ORDER BY id;");
     U offset = 0, count = 0;
     ok = ok && q;
@@ -281,7 +374,7 @@ static int packPublish(int drive, sqlite3 *s) {
         const char *name = (const char *)sqlite3_column_text(q, 1), *folded = (const char *)sqlite3_column_text(q, 2);
         size_t n = name ? strlen(name) + 1 : 0, f = folded ? strlen(folded) + 1 : 0;
         int dir = sqlite3_column_int(q, 5), differs = n && f && strcmp(name, folded);
-        if (n < 2 || f < 2 || (Q)offset + n + f + h.names + (Q)h.count * sizeof(PackRow) + 32 > UINT32_MAX ||
+        if (n < 2 || f < 2 || (Q)offset + n + f + h.names + 32 > UINT32_MAX ||
             parent > h.lastId) {
             ok = 0;
             break;
@@ -292,10 +385,13 @@ static int packPublish(int drive, sqlite3 *s) {
             break;
         }
         const char *dot = strrchr(folded, '.');
+        if (count && !dir && dot && dot != folded && dot[1])
+            p |= packExtCode(dot + 1, strlen(dot + 1)) << PACK_PARENT_BITS;
         PackRow row = {offset, p, sqlite3_column_int64(q, 3), (U)sqlite3_column_int64(q, 4),
                        (BYTE)((dir ? PACK_DIR : 0) | (differs ? PACK_ORIGINAL : 0) |
                               (familyOf(dot && dot != folded ? dot + 1 : "") << PACK_FAMILY_SHIFT))};
-        ok = packPut(rows, &row, sizeof(row)) && packPut(output, folded, f) && (!differs || packPut(output, name, n));
+        ok = packPut(out.rows, &row, sizeof(row)) && packPut(out.names, folded, f) &&
+             (!differs || packPut(out.names, name, n));
         offset += (U)(f + (differs ? n : 0));
         count++;
     }
@@ -304,35 +400,17 @@ static int packPublish(int drive, sqlite3 *s) {
     findSQL(s, "ROLLBACK;");
     free(ids);
     free(ranks);
-    if (ok) {
-        BYTE pad[32] = {0}, buffer[65536];
-        ok = !fflush(rows) && !_fseeki64(rows, 0, SEEK_SET) && !_fseeki64(output, 0, SEEK_END);
-        // Names were staged before records. Store that order without a second copy.
-        ok = ok && packPut(output, pad, sizeof(pad));
-        size_t n;
-        while (ok && (n = fread(buffer, 1, sizeof(buffer), rows)) != 0)
-            ok = packPut(output, buffer, n);
-        h.bytes = h.names + offset + sizeof(pad) + (Q)h.count * sizeof(PackRow);
-        ok = ok && !ferror(rows) && !fflush(output);
-        HANDLE f = (HANDLE)_get_osfhandle(_fileno(output));
-        HANDLE map = ok ? CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, NULL) : NULL;
-        BYTE *view = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0) : NULL;
-        // The reader infers the record offset from the fixed row count at EOF.
-        ok = view && packSeal(&h, view + sizeof(h), h.seal);
-        if (ok) {
-            memcpy(view, &h, sizeof(h));
-            ok = FlushViewOfFile(view, 0) && FlushFileBuffers(f);
-        }
-        if (view) UnmapViewOfFile(view);
-        if (map) CloseHandle(map);
+    ok = packOutputFinish(&out, &h, offset, ok);
+#ifdef LUMA_TEST
+    if (ok && legacy && GetEnvironmentVariableW(L"LUMA_TEST_IMPORT_PAUSE", NULL, 0) > 1) {
+        puts("import ready before swap");
+        fflush(stdout);
+        Sleep(60000);
     }
-    if (rows) fclose(rows);
-    if (output && fclose(output)) ok = 0;
-    ok = ok && !findClosing && MoveFileExW(stage, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    if (ownsStage && !ok)
-        DeleteFileW(stage);
-    return ok;
+#endif
+    return packOutputSwap(&out, ok);
 }
+static int packPublish(int drive, sqlite3 *s) { return packExport(drive, s, 0); }
 
 static DWORD WINAPI packMaintain(void *unused) {
     double next[26] = {0};
@@ -428,7 +506,8 @@ typedef struct {
     FindFilter filter;
     PackTerm terms[512];
     char text[9600], rank[4400], seed[4400];
-    int complex, paths, order, reverse, direction;
+    Q extensions;
+    int complex, paths, order, reverse, direction, hasExtension;
     int (*contains)(const char *, size_t, const char *, size_t);
     FindRow anchor;
 } PackQuery;
@@ -439,6 +518,7 @@ typedef struct {
 typedef struct {
     const PackView *view;
     const PackQuery *query;
+    const PackChanges *changes;
     const BYTE *skip, *area;
     const LONG *serial;
     U from, to;
@@ -458,6 +538,7 @@ static void packPlan(PackQuery *plan, const FindFilter *f, int order, int revers
     plan->order = order;
     plan->reverse = reverse;
     plan->direction = anchor->pageDirection;
+    plan->extensions = UINT64_MAX;
     plan->anchor = (FindRow){(WCHAR *)anchor->name, (WCHAR *)anchor->folder, anchor->size, anchor->changed, 0, anchor->rank};
     WideCharToMultiByte(CP_UTF8, 0, f->rank, -1, plan->rank, len(plan->rank), NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, f->pathSeed, -1, plan->seed, len(plan->seed), NULL, NULL);
@@ -506,6 +587,18 @@ static void packPlan(PackQuery *plan, const FindFilter *f, int order, int revers
             out[n] = 0;
             term->length = (size_t)n;
             out += n + 1;
+        }
+        if (t.kind == FIND_EXT) {
+            Q mask = 0;
+            for (const char *at = term->text; *at;) {
+                size_t span = strcspn(at, ",;");
+                if (span)
+                    mask |= 1ull << packExtCode(at, span);
+                at += span;
+                if (*at) at++;
+            }
+            plan->hasExtension = 1;
+            plan->extensions &= mask;
         }
     }
 }
@@ -571,19 +664,42 @@ static const char *packName(const PackView *view, U id) {
     const char *fold = view->names + row->offset;
     return row->flags & PACK_ORIGINAL ? fold + strlen(fold) + 1 : fold;
 }
-static WCHAR *packFolder(const PackView *view, U id, int drive, WCHAR buffer[CAP]) {
+static int packFolderAvailable(const PackView *view, U id, const PackChanges *changes) {
+    for (int depth = 0; id && depth < 512; depth++) {
+        const PackChange *edit = packChangesFind(changes, id);
+        if (edit) {
+            if (!(edit->flags & PACK_LOG_FOLDER)) return 0;
+            id = edit->parent;
+        } else {
+            U row = packIndexForId(view, id);
+            if (row >= view->header->count || !(view->rows[row].flags & PACK_DIR)) return 0;
+            id = packIdForIndex(view, packParent(view->rows + row));
+        }
+    }
+    return !id;
+}
+static WCHAR *packFolder(const PackView *view, U id, int drive, WCHAR buffer[CAP], const PackChanges *changes) {
     WCHAR *at = buffer + CAP - 1;
     *at = 0;
     // Every non-root component is checked again before it can become a Windows path.
     for (int depth = 0; id && depth < 512; depth++) {
         WCHAR part[300];
-        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, id), -1, part, len(part));
+        const PackChange *edit = changes ? packChangesFind(changes, id) : NULL;
+        U position = changes ? packIndexForId(view, id) : id;
+        if (edit ? !(edit->flags & PACK_LOG_FOLDER) : position >= view->header->count)
+            return NULL;
+        const char *leaf = edit ? packChangeName(edit) : packName(view, position);
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, leaf, -1, part, len(part));
         if (n < 2 || at - buffer < n || wcspbrk(part, L"\\/:") || !wcscmp(part, L".") || !wcscmp(part, L".."))
             return NULL;
         at -= n - 1;
         wmemcpy(at, part, n - 1);
         *--at = '\\';
-        id = view->rows[id].parent;
+        if (edit) id = edit->parent;
+        else {
+            id = packParent(view->rows + position);
+            if (changes) id = packIdForIndex(view, id);
+        }
     }
     if (id)
         return NULL;
@@ -678,7 +794,7 @@ static BYTE *packArea(const PackView *view, const char *seed) {
                 area[i / 8] |= (BYTE)(1u << (i % 8));
                 break;
             }
-            U parent = view->rows[at].parent;
+            U parent = at ? packParent(view->rows + at) : UINT32_MAX;
             // Already-visited ancestors need only their cached bit.
             if (parent < i) {
                 if (area[parent / 8] & (1u << (parent % 8)))
@@ -706,10 +822,17 @@ static DWORD WINAPI packScan(void *arg) {
             (lane->area && !(lane->area[i / 8] & (1u << (i % 8)))))
             continue;
         const PackRow *r = view->rows + i;
+        if (q->hasExtension && ((r->flags & PACK_DIR) || !(q->extensions & (1ull << (r->parent >> PACK_PARENT_BITS)))))
+            continue;
         const char *fold = view->names + r->offset;
         size_t n = i + 1 < view->header->count && !(r->flags & PACK_ORIGINAL) ?
                    view->rows[i + 1].offset - r->offset - 1 : strlen(fold);
         if (!packMatch(q, r, fold, n))
+            continue;
+        U parent = packParent(r);
+        if (lane->changes) parent = packIdForIndex(view, parent);
+        if (lane->changes && lane->changes->directories &&
+            !packFolderAvailable(view, parent, lane->changes))
             continue;
         int rank = packRank(fold, q->rank), decoded = 0;
         if (!q->complex) {
@@ -720,9 +843,9 @@ static DWORD WINAPI packScan(void *arg) {
                 continue;
             }
         }
-        if (lastParent != r->parent) {
-            folder = packFolder(view, r->parent, lane->drive, folderBuffer);
-            lastParent = r->parent;
+        if (lastParent != parent) {
+            folder = packFolder(view, parent, lane->drive, folderBuffer, lane->changes);
+            lastParent = parent;
         }
         if (folder)
             decoded = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i), -1, name, len(name));
@@ -735,7 +858,7 @@ static DWORD WINAPI packScan(void *arg) {
                 lane->error = 1;
                 break;
             }
-            if (!findMatchFields(&filter, folded, folder, r->size, r->changed, r->flags & PACK_DIR, name, r->parent))
+            if (!findMatchFields(&filter, folded, folder, r->size, r->changed, r->flags & PACK_DIR, name, parent))
                 continue;
             lane->total++;
         }
@@ -773,46 +896,85 @@ static void packMerge(FindPage *page, PackLane *lane) {
 }
 static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int reverse, FindAnchor *anchor) {
     PackView *view = packViews + drive;
-    if (!packOpen(drive, view))
+#ifdef LUMA_TEST
+    if (findTestNativeLive) AcquireSRWLockShared(packLiveGate + drive);
+#endif
+    int opened = packOpen(drive, view);
+    if (!opened) {
+#ifdef LUMA_TEST
+        if (findTestNativeLive) ReleaseSRWLockShared(packLiveGate + drive);
+#endif
         return 0;
+    }
     sqlite3 *s = findOpen(drive, 0);
     Q seq = 0, floor = 0, epoch = 0, generation = view->header->generation;
     U volume = 0, count = view->header->count;
+    int standalone = 0;
+#ifdef LUMA_TEST
+    standalone = (findTestFrozen || findTestNativeLive) && !s && !view->header->epoch;
+#endif
     int ok = s && findSQL(s, "BEGIN;") && packClock(s, &seq, &floor, &volume, &epoch) &&
              seq >= generation && floor <= generation && volume == view->header->volume &&
              epoch == view->header->epoch;
-    if (!ok) {
+    if (!ok && !standalone) {
+#ifdef LUMA_TEST
+        if (findTestNativeLive) ReleaseSRWLockShared(packLiveGate + drive);
+#endif
         InterlockedExchange(packBad + drive, 1);
         sqlite3_close(s);
         return 0;
     }
-    sqlite3_progress_handler(s, 512, findAbort, &p->serial);
-    BYTE *skip = calloc((count + 7u) / 8u, 1);
-    sqlite3_stmt *events = findPrepare(s, "SELECT id FROM pack_events WHERE seq>? LIMIT ?;");
-    sqlite3_bind_int64(events, 1, generation);
-    sqlite3_bind_int(events, 2, PACK_DELTA_LIMIT + 1);
+    BYTE *skip = NULL;
     U seen = 0;
     int step = SQLITE_DONE;
-    ok = events && skip;
-    while (ok && (step = sqlite3_step(events)) == SQLITE_ROW) {
-        sqlite3_int64 id = sqlite3_column_int64(events, 0);
-        if (++seen > PACK_DELTA_LIMIT)
-            break;
-        if (id > 0 && id <= view->header->lastId) {
-            U row = packRowId(view->ids, view->ranks, (U)id);
-            if (row < count)
-                skip[row / 8] |= (BYTE)(1u << (row % 8));
+    PackChanges changes = {0};
+    if (standalone) {
+        ok = !findAbort(&p->serial) && packLogLoad(drive, view->header->epoch, generation, &changes);
+        if (ok && changes.count) {
+            skip = calloc((count + 7u) / 8u, 1);
+            ok = skip != NULL;
         }
+        for (U i = 0; ok && i < changes.count; i++) {
+            const PackChange *edit = changes.latest[i];
+            U position = packIndexForId(view, edit->id);
+            if (position < count) {
+                skip[position / 8] |= (BYTE)(1u << (position % 8));
+                changes.directories |= !!(view->rows[position].flags & PACK_DIR);
+            }
+            changes.directories |= !!(edit->flags & PACK_LOG_FOLDER);
+        }
+    } else {
+        sqlite3_progress_handler(s, 512, findAbort, &p->serial);
+        sqlite3_stmt *events = findPrepare(s, "SELECT id FROM pack_events WHERE seq>? LIMIT ?;");
+        sqlite3_bind_int64(events, 1, generation);
+        sqlite3_bind_int(events, 2, PACK_DELTA_LIMIT + 1);
+        ok = events != NULL;
+        while (ok && (step = sqlite3_step(events)) == SQLITE_ROW) {
+            sqlite3_int64 id = sqlite3_column_int64(events, 0);
+            if (++seen > PACK_DELTA_LIMIT)
+                break;
+            if (id > 0 && id <= view->header->lastId) {
+                U row = packRowId(view->ids, view->ranks, (U)id);
+                if (row < count) {
+                    if (!skip) skip = calloc((count + 7u) / 8u, 1);
+                    if (!(ok = skip != NULL)) break;
+                    skip[row / 8] |= (BYTE)(1u << (row % 8));
+                }
+            }
+        }
+        ok = ok && step == SQLITE_DONE && !findAbort(&p->serial);
+        sqlite3_finalize(events);
     }
-    ok = ok && step == SQLITE_DONE && !findAbort(&p->serial);
-    sqlite3_finalize(events);
+#ifdef LUMA_TEST
+    if (findTestNativeLive) ReleaseSRWLockShared(packLiveGate + drive);
+#endif
     PackQuery *plan = calloc(1, sizeof(*plan));
     enum { lanes = 4 };
     PackLane *work = calloc(lanes + 1, sizeof(*work));
     ok = ok && plan && work;
     if (ok)
         packPlan(plan, f, order, reverse, anchor);
-    BYTE *area = ok ? packArea(view, plan->seed) : NULL;
+    BYTE *area = ok && !changes.directories ? packArea(view, plan->seed) : NULL;
     int countLanes = count < 200000 ? 1 : lanes;
     int started = 0;
     HANDLE threads[lanes];
@@ -820,6 +982,7 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
         PackLane *lane = work + i;
         lane->view = view;
         lane->query = plan;
+        lane->changes = changes.count ? &changes : NULL;
         lane->skip = skip;
         lane->area = area;
         lane->serial = &p->serial;
@@ -839,6 +1002,31 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     for (int i = 0; ok && i < countLanes; i++)
         ok = !work[i].error;
     PackLane *delta = work ? work + lanes : NULL;
+    if (ok && changes.count) {
+        delta->query = plan;
+        FindFilter filter = *f;
+        filter.lastParent = -1;
+        WCHAR folderBuffer[CAP], name[300], folded[300];
+        for (U i = 0; i < changes.count && !findAbort(&p->serial); i++) {
+            const PackChange *edit = changes.latest[i];
+            if (!(edit->flags & PACK_LOG_PUT)) continue;
+            WCHAR *folder = packFolder(view, edit->parent, drive, folderBuffer, &changes);
+            if (!folder) continue;
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packChangeName(edit), -1, name, len(name))) {
+                ok = 0;
+                break;
+            }
+            int dir = !!(edit->flags & PACK_LOG_FOLDER);
+            findFold(name, folded, len(folded));
+            if (findMatchFields(&filter, folded, folder, edit->size, edit->changed, dir, name, edit->parent)) {
+                FindRow row = {name, folder, edit->size, edit->changed, dir, findRankName(f, folded)};
+                delta->total++;
+                packKeep(delta, &row, NULL);
+                if (delta->error) break;
+            }
+        }
+        ok = ok && !delta->error && !findAbort(&p->serial);
+    }
     if (ok && seen) {
         delta->query = plan;
         FindFilter filter = *f;
@@ -878,6 +1066,7 @@ static int packReadDrive(FindPage *p, FindFilter *f, int drive, int order, int r
     free(skip);
     free(work);
     free(plan);
+    packChangesClose(&changes);
     sqlite3_close(s);
     return ok;
 }

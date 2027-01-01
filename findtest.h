@@ -1,4 +1,39 @@
 #ifdef LUMA_TEST
+#include "findnative.h"
+static unsigned findPackImport(const WCHAR *source, const WCHAR *target) {
+    WCHAR home[600];
+    DWORD sourceLength = GetFullPathNameW(source, len(home), home, NULL);
+    DWORD targetLength = GetFullPathNameW(target, len(findHome), findHome, NULL);
+    if (!sourceLength || sourceLength >= len(home) || !targetLength || targetLength >= len(findHome) ||
+        !makeFolder(findHome)) return 111;
+    int count = 0;
+    for (int drive = 0; drive < 26; drive++) {
+        WCHAR path[660];
+        swprintf(path, len(path), L"%ls\\%c.sqlite", home, 'A' + drive);
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) continue;
+        packPath(drive, path, len(path), L".changes");
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return 111;
+        packPath(drive, path, len(path), L".packed");
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+            PackView previous = {0};
+            int ok = packOpen(drive, &previous) && !previous.header->epoch && !previous.header->generation;
+            packClose(&previous);
+            if (!ok) return 111;
+        }
+        double started = now();
+        sqlite3 *s = findOpenAt(home, drive, 0);
+        int ok = s && packExport(drive, s, 1);
+        sqlite3_close(s);
+        if (!ok) return 111;
+        PackView view = {0};
+        if (!packOpen(drive, &view)) return 111;
+        printf("imported,%c,%u,%llu,%.1f\n", 'A' + drive, view.header->count, view.header->bytes, now() - started);
+        fflush(stdout);
+        packClose(&view);
+        count++;
+    }
+    return count ? 0 : 111;
+}
 static unsigned findPackSeed(const WCHAR *folder) {
     if (wcslen(folder) >= len(findHome))
         return 98;
@@ -76,7 +111,7 @@ static int findCheckPack(int drive, const WCHAR *query, int expected, const WCHA
     page->serial = findSerial;
     findParse(&filter, query);
     int ok = packReadDrive(page, &filter, drive, 0, 0, &anchor) && !page->error &&
-             page->count == expected && page->total == (Q)expected &&
+             page->count == min(expected, FIND_PAGE) && page->total == (Q)expected &&
              (!first || (page->count && !wcscmp(page->row[0].name, first)));
     if (!ok)
         fwprintf(stderr, L"Packed check '%ls': got %d expected %d, total %llu\n",
@@ -259,6 +294,104 @@ static unsigned findCheck(const WCHAR *folder) {
     findTestRoots[drive] = NULL;
     puts("OK file search query and refresh");
     return 0;
+}
+static WCHAR findLogRoot[560];
+static int findLogHome(const WCHAR *folder) {
+    WCHAR base[520];
+    DWORD chars = GetFullPathNameW(folder, len(base), base, NULL);
+    if (!chars || chars >= len(base) || !makeFolder(base)) return 0;
+    swprintf(findLogRoot, len(findLogRoot), L"%ls\\files", base);
+    swprintf(findHome, len(findHome), L"%ls\\cache", base);
+    if (!makeFolder(findLogRoot) || !makeFolder(findHome)) return 0;
+    findTestRoots[0] = findLogRoot;
+    findTestFrozen = 1;
+    return 1;
+}
+static unsigned findLogCheck(const WCHAR *folder) {
+    WCHAR file[620];
+    if (!findLogHome(folder)) return 101;
+    swprintf(file, len(file), L"%ls\\before.txt", findLogRoot);
+    HANDLE sample = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (sample == INVALID_HANDLE_VALUE) return 101;
+    CloseHandle(sample);
+    if (nativeIndexDrive(NULL) || !findCheckPack(0, L"before", 1, L"before.txt")) return 102;
+    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT, 1, 0, 81, 0, L"After.txt") ||
+        !findCheckPack(0, L"before", 0, NULL) || !findCheckPack(0, L"after >80b", 1, L"After.txt")) return 103;
+    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT, 2, 0, 2, 0, L"Override.bin") ||
+        !findCheckPack(0, L"ext:bin", 1, L"Override.bin")) return 104;
+    HANDLE log = packLogFile(0, 1);
+    DWORD bytes = 0;
+    PackChange shortTail = {.magic = PACK_LOG_MAGIC, .bytes = sizeof(PackChange) + 30};
+    LARGE_INTEGER zero = {0};
+    if (log == INVALID_HANDLE_VALUE) return 105;
+    int ok = SetFilePointerEx(log, zero, NULL, FILE_END) && WriteFile(log, &shortTail, sizeof(shortTail) - 1, &bytes, NULL);
+    CloseHandle(log);
+    PackChanges changes = {0};
+    ok = ok && packLogLoad(0, 0, 0, &changes) && changes.torn && changes.count == 2 && changes.lastSequence == 2;
+    packChangesClose(&changes);
+    if (!ok || !findCheckPack(0, L"ext:bin", 1, L"Override.bin") ||
+        !packLogAppend(0, 0, 0, PACK_LOG_DELETE, 2, 0, 0, 0, NULL) ||
+        !findCheckPack(0, L"ext:bin", 0, NULL)) return 106;
+    ok = packLogLoad(0, 0, 2, &changes) && !changes.torn && changes.count == 1 && changes.lastSequence == 3;
+    packChangesClose(&changes);
+    if (!ok) return 107;
+    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT, 3, 0, 5, 0, L"Survives.txt") ||
+        !findCheckPack(0, L"survives", 1, L"Survives.txt")) return 108;
+    if (!packLogAppend(0, 0, 0, PACK_LOG_PUT | PACK_LOG_FOLDER, 4, 0, 3, 0, L"Before-folder") ||
+        !packLogAppend(0, 0, 0, PACK_LOG_PUT, 5, 4, 3, 0, L"Nested.txt") ||
+        !findCheckPack(0, L"path:before-folder nested", 1, L"Nested.txt") ||
+        !packLogAppend(0, 0, 0, PACK_LOG_PUT | PACK_LOG_FOLDER, 4, 0, 3, 0, L"After-folder") ||
+        !findCheckPack(0, L"path:before-folder nested", 0, NULL) ||
+        !findCheckPack(0, L"path:after-folder nested", 1, L"Nested.txt")) return 108;
+    puts("OK standalone packed search, durable changes and a torn tail");
+    return 0;
+}
+static unsigned findLogProbe(const WCHAR *folder) {
+    if (!findLogHome(folder) || !findCheckPack(0, L"after >80b", 1, L"After.txt") ||
+        !findCheckPack(0, L"ext:bin", 0, NULL) || !findCheckPack(0, L"survives", 1, L"Survives.txt") ||
+        !findCheckPack(0, L"path:after-folder nested", 1, L"Nested.txt")) return 109;
+    printf("OK packed generation %llu\n", packViews[0].header->generation);
+    return 0;
+}
+static unsigned findLogCompact(const WCHAR *folder, int pause) {
+    return findLogHome(folder) && nativeCompact(0, pause) ? 0 : 110;
+}
+static unsigned findLogQuery(const WCHAR *folder, const WCHAR *query, int count) {
+    if (!findLogHome(folder) || !findCheckPack(0, query, count, NULL)) return 112;
+    return 0;
+}
+static unsigned findLogWatch(const WCHAR *folder) {
+    WCHAR status[580], stop[580];
+    if (!findLogHome(folder)) return 113;
+    swprintf(status, len(status), L"%ls\\..\\watch-status", findLogRoot);
+    swprintf(stop, len(stop), L"%ls\\..\\watch-stop", findLogRoot);
+    FindVolume volume = {0};
+    PackView view = {0};
+    int ok = findInitVolume(&volume, 0) && !nativeIndexDrive(NULL);
+    U repaired = 0, packets = 0;
+    double limit = now() + 180000;
+    while (ok && now() < limit && GetFileAttributesW(stop) == INVALID_FILE_ATTRIBUTES) {
+        FILE *out = _wfopen(status, L"wb");
+        if (out) {
+            fprintf(out, "%u %u\n", packets, repaired);
+            fclose(out);
+        }
+        if (WaitForSingleObject(volume.watch.hEvent, 50) != WAIT_OBJECT_0) continue;
+        DWORD bytes = 0;
+        BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
+        BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
+        if (copy) memcpy(copy, volume.buffer, bytes);
+        ok = findArm(&volume);
+        if (ok && (!copy || !nativeNotifyFolders(0, copy, bytes, &view, NULL))) {
+            ok = nativeUpdateFolder(0, 0, findLogRoot, 1, &view);
+            if (ok) repaired++;
+        }
+        if (ok) packets++;
+        free(copy);
+    }
+    packClose(&view);
+    findCloseVolume(&volume);
+    return ok ? 0 : 113;
 }
 static unsigned findWatchCheck(const WCHAR *folder) {
     WCHAR base[520], a[560], b[560], status[560], stopPath[560];

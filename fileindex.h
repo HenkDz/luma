@@ -9,6 +9,9 @@ static WCHAR findHome[600];
 static const WCHAR *findTestRoots[26];
 static const WCHAR *findTestTrace;
 static int findTestFrozen;
+static int findTestQueryTimes;
+static int findTestNativeLive;
+static WCHAR findTestNativeScope[CAP];
 #endif
 static const WCHAR *findRoot(int drive, WCHAR root[4]) {
 #ifdef LUMA_TEST
@@ -23,6 +26,10 @@ static const WCHAR *findRoot(int drive, WCHAR root[4]) {
 }
 static HANDLE findWake, findWriter, findReader, findPacker;
 static int packTrack(sqlite3 *s);
+#ifdef LUMA_TEST
+static DWORD WINAPI findNativeMaintain(void *unused);
+static DWORD WINAPI findNativePacker(void *unused);
+#endif
 static int findDrive = -1, findOrder, findReverse;
 static DWORD findMask;
 static SRWLOCK findGate = SRWLOCK_INIT;
@@ -43,6 +50,9 @@ static struct {
     WCHAR query[1100];
     int drive, order, reverse;
     LONG serial;
+#ifdef LUMA_TEST
+    double submitted;
+#endif
     FindAnchor anchor;
 } findJob;
 typedef struct {
@@ -50,6 +60,9 @@ typedef struct {
     int count, more, back, error;
     int totalKnown;
     Q total;
+#ifdef LUMA_TEST
+    double submitted, finished;
+#endif
     FindRow row[FIND_PAGE + 1];
 } FindPage;
 static void freeFindPage(FindPage *p) {
@@ -82,9 +95,9 @@ static void findFold(const WCHAR *s, WCHAR *out, int cap) {
     if (!LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s, -1, out, cap, NULL, NULL, 0))
         lstrcpynW(out, s, cap);
 }
-static sqlite3 *findOpen(int drive, int writing) {
+static sqlite3 *findOpenAt(const WCHAR *directory, int drive, int writing) {
     WCHAR path[650];
-    swprintf(path, len(path), L"%ls\\%c.sqlite", findHome, 'A' + drive);
+    swprintf(path, len(path), L"%ls\\%c.sqlite", directory, 'A' + drive);
     DWORD attrs = GetFileAttributesW(path);
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
         return NULL;
@@ -105,6 +118,7 @@ static sqlite3 *findOpen(int drive, int writing) {
     }
     return s;
 }
+static sqlite3 *findOpen(int drive, int writing) { return findOpenAt(findHome, drive, writing); }
 static void findStatus(int drive, int status) {
     LONG previous = InterlockedExchange(findState + drive, status);
     PostMessageW(app, FIND_CHANGED, previous != status, 0);
@@ -1211,6 +1225,42 @@ static void findReadDrive(FindPage *p, FindFilter *f, int drive, int order, int 
     sqlite3_close(s);
 }
 #include "findpack.h"
+typedef struct {
+    FindPage *page;
+    FindFilter filter;
+    FindAnchor *anchor;
+    int drive, order, reverse;
+} FindReadJob;
+static DWORD WINAPI findQueryDrive(void *arg) {
+    FindReadJob *job = arg;
+    if (!packReadDrive(job->page, &job->filter, job->drive, job->order, job->reverse, job->anchor)) {
+        job->page->totalKnown = 0;
+        findReadDrive(job->page, &job->filter, job->drive, job->order, job->reverse, job->anchor);
+    }
+    return 0;
+}
+static void findJoinPages(FindPage *page, FindPage *part, int order, int reverse, int sign) {
+    FindRow merged[FIND_PAGE];
+    int a = 0, b = 0, count = 0;
+    while (count < FIND_PAGE && (a < page->count || b < part->count)) {
+        if (b == part->count || (a < page->count &&
+            sign * findCompare(page->row + a, part->row + b, order, reverse) <= 0))
+            merged[count++] = page->row[a++];
+        else
+            merged[count++] = part->row[b++];
+    }
+    page->more |= part->more || a < page->count || b < part->count;
+    page->error |= part->error;
+    page->totalKnown &= part->totalKnown;
+    page->total += part->total;
+    while (a < page->count)
+        packFreeRow(page->row + a++);
+    while (b < part->count)
+        packFreeRow(part->row + b++);
+    memcpy(page->row, merged, count * sizeof(*merged));
+    page->count = count;
+    free(part);
+}
 static DWORD WINAPI findQueries(void *unused) {
     while (WaitForSingleObject(findWake, INFINITE) == WAIT_OBJECT_0 && !findClosing) {
         AcquireSRWLockShared(&findGate);
@@ -1223,15 +1273,43 @@ static DWORD WINAPI findQueries(void *unused) {
             continue;
         p->serial = task.serial;
         p->totalKnown = 1;
+#ifdef LUMA_TEST
+        p->submitted = task.submitted;
+#endif
         FindFilter f = {0};
         findParse(&f, task.query);
+        FindReadJob *jobs = calloc(26, sizeof(*jobs));
+        HANDLE workers[26] = {0};
+        int sign = task.anchor.pageDirection < 0 ? -1 : 1;
+#ifdef LUMA_TEST
+        double started = now();
+#endif
         for (int i = 0; i < 26 && !findAbort(&p->serial); i++)
             if ((task.drive < 0 || task.drive == i) && (f.volume < 0 || f.volume == i) &&
-                findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL)
-                if (!packReadDrive(p, &f, i, task.order, task.reverse, &task.anchor)) {
+                findState[i] >= FIND_BUILDING && findState[i] <= FIND_PARTIAL) {
+                FindPage *part = jobs ? calloc(1, sizeof(*part)) : NULL;
+                if (!part) {
                     p->totalKnown = 0;
-                    findReadDrive(p, &f, i, task.order, task.reverse, &task.anchor);
+                    p->error = 1;
+                    continue;
                 }
+                part->serial = p->serial;
+                part->totalKnown = 1;
+                jobs[i] = (FindReadJob){part, f, &task.anchor, i, task.order, task.reverse};
+                if (task.drive < 0 && f.volume < 0)
+                    workers[i] = CreateThread(NULL, 0, findQueryDrive, jobs + i, 0, NULL);
+                if (!workers[i])
+                    findQueryDrive(jobs + i);
+            }
+        for (int i = 0; jobs && i < 26; i++)
+            if (jobs[i].page) {
+                if (workers[i]) {
+                    WaitForSingleObject(workers[i], INFINITE);
+                    CloseHandle(workers[i]);
+                }
+                findJoinPages(p, jobs[i].page, task.order, task.reverse, sign);
+            }
+        free(jobs);
         if (task.anchor.pageDirection < 0) {
             for (int i = 0, j = p->count - 1; i < j; i++, j--) {
                 FindRow row = p->row[i];
@@ -1242,6 +1320,11 @@ static DWORD WINAPI findQueries(void *unused) {
             p->more = 1;
         } else
             p->back = task.anchor.pageDirection > 0;
+#ifdef LUMA_TEST
+        p->finished = now();
+        if (findTestQueryTimes && !findAbort(&p->serial))
+            fprintf(stderr, "query %ld queue %.2f worker %.2f\n", p->serial, started - p->submitted, p->finished - started);
+#endif
         if (findAbort(&p->serial) || !PostMessageW(app, FIND_DONE, 0, (LPARAM)p))
             freeFindPage(p);
     }
@@ -1265,7 +1348,7 @@ static void findStart(void) {
 #ifdef LUMA_TEST
             if (findTestFrozen) {
                 WCHAR path[660];
-                packPath(i, path, len(path), L".sqlite");
+                packPath(i, path, len(path), L".packed");
                 findState[i] = GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES ? FIND_ERROR : FIND_READY;
             }
 #endif
@@ -1277,6 +1360,12 @@ static void findStart(void) {
 #ifdef LUMA_TEST
         if (findTestFrozen)
             return;
+        if (findTestNativeLive) {
+            findWriter = CreateThread(NULL, 0, findNativeMaintain, NULL, 0, NULL);
+            findPacker = CreateThread(NULL, 0, findNativePacker, NULL, 0, NULL);
+            if (findPacker) SetThreadPriority(findPacker, THREAD_PRIORITY_BELOW_NORMAL);
+            return;
+        }
 #endif
         findWriter = CreateThread(NULL, 0, findMaintain, NULL, 0, NULL);
         findPacker = CreateThread(NULL, 0, packMaintain, NULL, 0, NULL);

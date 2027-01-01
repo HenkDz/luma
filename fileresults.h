@@ -53,6 +53,9 @@ static void findQueue(int resetPosition) {
         return;
     AcquireSRWLockExclusive(&findGate);
     findJob.serial = InterlockedIncrement(&findSerial);
+#ifdef LUMA_TEST
+    findJob.submitted = now();
+#endif
     findJob.drive = findDrive;
     findJob.order = findOrder;
     findJob.reverse = findReverse;
@@ -102,6 +105,10 @@ static void findDone(FindPage *p) {
         findRefreshAfter(500);
         return;
     }
+#ifdef LUMA_TEST
+    if (findTestQueryTimes)
+        fprintf(stderr, "query %ld handoff %.2f total %.2f\n", p->serial, now() - p->finished, now() - p->submitted);
+#endif
     if (findResults && findAt < findResults->count)
         for (int i = 0; i < p->count; i++) {
             const FindRow *old = findResults->row + findAt;
