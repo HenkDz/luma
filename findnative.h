@@ -898,8 +898,9 @@ static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, const PackC
 }
 
 enum { NATIVE_UPDATED = 1, NATIVE_UPDATED_UNREADABLE };
+enum { NATIVE_RELIST_DEEP = 1, NATIVE_RELIST_EXACT_FILES = 2 };
 
-static int nativeUpdateFolder(int drive, const WCHAR *path, int deep, PackView *view) {
+static int nativeUpdateFolder(int drive, const WCHAR *path, int mode, PackView *view) {
     WCHAR *target = _wcsdup(path);
     if (!target) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     NativeUpdate update = {0};
@@ -919,7 +920,8 @@ static int nativeUpdateFolder(int drive, const WCHAR *path, int deep, PackView *
     U id = ok ? nativeResolveFolder(drive, target, view, &update.log.old) : UINT32_MAX;
     update.view = *view;
     // A deep target under an unresolved path is covered by walking that new branch only.
-    ok = ok && id != UINT32_MAX && nativeReadChanges(&update, id, target, deep && requested == wcslen(target));
+    if (requested != wcslen(target)) mode &= ~NATIVE_RELIST_DEEP;
+    ok = ok && id != UINT32_MAX && nativeReadChanges(&update, id, target, mode & NATIVE_RELIST_DEEP);
     ok = packLogEnd(&update.log, ok);
     free(target);
     ReleaseSRWLockExclusive(nativeWrites + drive);
@@ -928,7 +930,7 @@ static int nativeUpdateFolder(int drive, const WCHAR *path, int deep, PackView *
 
 typedef struct {
     NativeFolder *folder;
-    int deep;
+    int mode;
 } NativeNotice;
 
 typedef struct {
@@ -936,15 +938,15 @@ typedef struct {
     int count, capped;
 } NativeNotices;
 
-static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int deep) {
+static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
     int at = list->count;
     while (at && wcscmp(list->targets[at - 1].folder->path, path)) at--;
     NativeNotice target;
     if (at) {
         target = list->targets[--at];
-        target.deep |= deep;
+        target.mode |= mode;
     } else {
-        target = (NativeNotice){nativeFolder(path, 0, NULL), deep};
+        target = (NativeNotice){nativeFolder(path, 0, NULL), mode};
         if (!target.folder) return 0;
         if (list->count == len(list->targets)) {
             list->capped = 1;
@@ -957,6 +959,14 @@ static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int deep) {
     list->targets[list->count - 1] = target;
     return 1;
 }
+
+#include "findjournal.h"
+
+#ifdef NATIVE_NOTIFY_ALIASES
+static int nativeNotifyAliasParent(void *context, const WCHAR *path) {
+    return nativeNotifyPush(context, path, NATIVE_RELIST_EXACT_FILES);
+}
+#endif
 
 static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackView *view, int *changed, int *unread) {
     WCHAR rootBuffer[4], path[CAP], native[CAP + 16];
@@ -1011,7 +1021,15 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
             DWORD attrs = GetFileAttributesW(native);
             if (attrs != INVALID_FILE_ATTRIBUTES &&
                 (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY)
-                added = nativeNotifyPush(&list, path, deep);
+                added = nativeNotifyPush(&list, path, deep ? NATIVE_RELIST_DEEP : 0);
+#ifdef NATIVE_NOTIFY_ALIASES
+            if ((event->Action == FILE_ACTION_MODIFIED &&
+                 (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))) ||
+                (event->Action == FILE_ACTION_RENAMED_NEW_NAME && attrs != INVALID_FILE_ATTRIBUTES &&
+                 !(attrs & FILE_ATTRIBUTE_DIRECTORY))) {
+                if (!nativeNotifyAliases(path, nativeNotifyAliasParent, &list)) complete = 0;
+            }
+#endif
         }
         if (!added) { complete = 0; break; }
         if (!next) break;
@@ -1031,7 +1049,7 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
         const WCHAR *folder = target.folder->path;
         DWORD attrs = nativePath(folder, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
         int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
-            nativeUpdateFolder(drive, folder, target.deep, view) : NATIVE_UPDATED;
+            nativeUpdateFolder(drive, folder, target.mode, view) : NATIVE_UPDATED;
         if (result == NATIVE_UPDATED_UNREADABLE) {
             if (unread) *unread = 1;
         } else if (!result) {
@@ -1047,8 +1065,6 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
     }
     return complete && !list.capped;
 }
-
-#include "findjournal.h"
 
 static int nativeRestoreCursor(int drive, PackView *view, NativeReplay *replay) {
     PackChanges changes = {0};
