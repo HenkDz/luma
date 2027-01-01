@@ -55,7 +55,6 @@ static int journalChanges(HANDLE volume, const USN_JOURNAL_DATA_V0 *head, USN fr
     READ_USN_JOURNAL_DATA_V1 read = {.StartUsn = from, .ReasonMask = 0xffffffff, .UsnJournalID = head->UsnJournalID,
                                     .MinMajorVersion = 2, .MaxMajorVersion = 4};
     _Alignas(8) BYTE buffer[65536];
-    U records = 0;
     while (read.StartUsn < head->NextUsn && !stop) {
         DWORD bytes;
         if (!readJournalBatch(volume, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &read, buffer, sizeof buffer, &bytes))
@@ -93,13 +92,14 @@ static int journalChanges(HANDLE volume, const USN_JOURNAL_DATA_V0 *head, USN fr
                 return QUICK_READ_FAILED;
             if (position >= head->NextUsn || !(reason & ~USN_REASON_CLOSE))
                 continue;
-            if (++records > 150000)
-                return QUICK_MANY;
             U flags = TOUCHED;
             if (reason & (USN_REASON_SECURITY_CHANGE | USN_REASON_REPARSE_POINT_CHANGE) && attrs & FILE_ATTRIBUTE_DIRECTORY)
                 flags |= DIRTY | SUBTREE;
             if (!quickMark(set, ref, flags) || !quickMark(set, parent, DIRTY))
                 return QUICK_READ_FAILED;
+            // Repeated writes to the same files do not add another folder to the refresh.
+            if (set->used > 150000)
+                return QUICK_MANY;
         }
         memcpy(&read.StartUsn, buffer, sizeof read.StartUsn);
     }
