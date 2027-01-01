@@ -180,8 +180,9 @@ static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U 
                           writer->sequence + 1, size, id, parent, changed};
     frame->seal = packChangeSeal(frame);
     DWORD written = 0;
-    if (!packChangeValid(frame) || frame->bytes > PACK_LOG_LIMIT - writer->bytes ||
-        !WriteFile(writer->file, frame, frame->bytes, &written, NULL) || written != frame->bytes) return 0;
+    if (!packChangeValid(frame)) { SetLastError(ERROR_INVALID_DATA); return 0; }
+    if (frame->bytes > PACK_LOG_LIMIT - writer->bytes) { SetLastError(ERROR_DISK_FULL); return 0; }
+    if (!WriteFile(writer->file, frame, frame->bytes, &written, NULL) || written != frame->bytes) return 0;
     writer->sequence = frame->sequence;
     writer->bytes += written;
     return 1;
@@ -190,8 +191,10 @@ static int packLogPut(PackLogWriter *writer, U flags, U id, U parent, Q size, U 
 static int packLogEnd(PackLogWriter *writer, int written) {
     int changed = writer->bytes != writer->old.valid || writer->old.torn;
     int ok = written && (!changed || FlushFileBuffers(writer->file));
+    DWORD error = GetLastError();
     packChangesClose(&writer->old);
     if (writer->file != INVALID_HANDLE_VALUE) CloseHandle(writer->file);
+    if (!ok) SetLastError(error);
     return ok;
 }
 

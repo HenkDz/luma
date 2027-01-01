@@ -62,11 +62,14 @@ static int nativePackRow(NativePack *p, U parent, const WCHAR *name, int dir, Q 
     if (!dir && *ext)
         parent |= packExtCode(ext, strlen(ext)) << PACK_PARENT_BITS;
     PackRow row = {p->offset, parent, size, minutesOf(changed),
-                   (BYTE)((dir ? PACK_DIR : 0) | (differs ? PACK_ORIGINAL : 0) | (familyOf(ext) << PACK_FAMILY_SHIFT))};
+                   (BYTE)((dir ? PACK_DIR : 0) | (familyOf(ext) << PACK_FAMILY_SHIFT))};
+    BYTE bits[150];
+    size_t tail;
+    const void *extra = packNameTail(text, differs ? original : text, bits, &tail, &row.flags);
     if (!packPut(p->rows, &row, sizeof(row)) || !packPut(p->names, text, foldBytes) ||
-        (differs && !packPut(p->names, original, nameBytes)))
+        (tail && !packPut(p->names, extra, tail)))
         return 0;
-    p->offset += foldBytes + nameBytes;
+    p->offset += foldBytes + (U)tail;
     p->count++;
     return 1;
 }
@@ -315,6 +318,9 @@ static int nativeMergedRow(const PackView *view, const PackChanges *changes, U i
     char foldedText[1200];
     WCHAR wide[300], foldedWide[300];
     PackRow row;
+    BYTE bits[150];
+    const void *extra = NULL;
+    size_t foldBytes, tail = 0;
     if (edit) {
         name = packChangeName(edit);
         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, len(wide))) return 0;
@@ -326,23 +332,24 @@ static int nativeMergedRow(const PackView *view, const PackChanges *changes, U i
         const char *ext = dot && dot != folded ? dot + 1 : "";
         int dir = !!(edit->flags & PACK_LOG_FOLDER);
         row = (PackRow){.size = edit->size, .changed = edit->changed,
-            .flags = (BYTE)((dir ? PACK_DIR : 0) | (strcmp(name, folded) ? PACK_ORIGINAL : 0) |
-                            (familyOf(ext) << PACK_FAMILY_SHIFT))};
+            .flags = (BYTE)((dir ? PACK_DIR : 0) | (familyOf(ext) << PACK_FAMILY_SHIFT))};
+        foldBytes = strlen(folded) + 1;
+        extra = packNameTail(folded, name, bits, &tail, &row.flags);
         if (!dir && *ext) parent |= packExtCode(ext, strlen(ext)) << PACK_PARENT_BITS;
     } else {
         U pos = packIndexForId(view, id);
         row = view->rows[pos];
         folded = view->names + row.offset;
-        name = packName(view, pos);
+        Q end = pos + 1 < view->header->count ? view->rows[pos + 1].offset : view->header->bytes - view->header->names - 32;
+        foldBytes = (size_t)(end - row.offset);
         parent |= row.parent & ~PACK_PARENT_MASK;
     }
-    size_t foldBytes = strlen(folded) + 1, nameBytes = row.flags & PACK_ORIGINAL ? strlen(name) + 1 : 0;
     row.parent = id ? parent : UINT32_MAX;
     row.offset = *offset;
-    if ((Q)*offset + foldBytes + nameBytes > UINT32_MAX ||
+    if ((Q)*offset + foldBytes + tail > UINT32_MAX ||
         !packPut(out->rows, &row, sizeof(row)) || !packPut(out->names, folded, foldBytes) ||
-        (nameBytes && !packPut(out->names, name, nameBytes))) return 0;
-    *offset += (U)(foldBytes + nameBytes);
+        (tail && !packPut(out->names, extra, tail))) return 0;
+    *offset += (U)(foldBytes + tail);
     return 1;
 }
 
@@ -433,7 +440,7 @@ typedef struct {
     const char *name;
     Q size;
     U id, changed;
-    int dir, seen;
+    int dir, seen, ownsName;
 } NativeChild;
 
 typedef struct { U parent, first, end; } NativeSpan;
@@ -506,8 +513,14 @@ static int nativeCurrentChildren(NativeUpdate *update, U parent, NativeChild **c
             if (packParent(row) != dense) continue;
             U id = packIdForIndex(view, at);
             if (packChangesFind(changes, id)) continue;
-            NativeChild entry = {packName(view, at), row->size, id, row->changed, !!(row->flags & PACK_DIR), 0};
-            if (!nativeChildAdd(children, count, &cap, entry)) return 0;
+            char original[1200];
+            const char *name = packName(view, at, original);
+            int owns = name == original;
+            NativeChild entry = {owns ? _strdup(name) : name, row->size, id, row->changed, !!(row->flags & PACK_DIR), 0, owns};
+            if (!entry.name || !nativeChildAdd(children, count, &cap, entry)) {
+                if (owns) free((char *)entry.name);
+                return 0;
+            }
         }
     }
     for (U i = 0; i < changes->count; i++) {
@@ -535,11 +548,17 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
     NativeChild *children = NULL;
     U count = 0;
     int ok = GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) &&
-        !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && GetFileInformationByHandle(file, &info) &&
-        info.dwVolumeSerialNumber == update->view.header->volume &&
-        (fresh || nativeCurrentChildren(update, id, &children, &count));
+             GetFileInformationByHandle(file, &info);
+    if (ok && ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || info.dwVolumeSerialNumber != update->view.header->volume)) {
+        CloseHandle(file);
+        return 1;
+    }
+    if (ok && !fresh && !nativeCurrentChildren(update, id, &children, &count)) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        ok = 0;
+    }
     BYTE *buffer = malloc(65536);
-    ok = ok && buffer;
+    if (ok && !buffer) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); ok = 0; }
     while (ok) {
         if (!GetFileInformationByHandleEx(file, FileFullDirectoryInfo, buffer, 65536)) {
             DWORD error = GetLastError();
@@ -577,12 +596,16 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
             item = (void *)((BYTE *)item + item->NextEntryOffset);
         }
     }
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(file);
     free(buffer);
     for (U i = 0; ok && i < count; i++)
         if (!children[i].seen)
             ok = packLogPut(&update->log, PACK_LOG_DELETE, children[i].id, 0, 0, 0, NULL);
+    for (U i = 0; i < count; i++)
+        if (children[i].ownsName) free((char *)children[i].name);
     free(children);
+    if (!ok && error) SetLastError(error);
     return ok;
 }
 
@@ -591,10 +614,11 @@ static int nativeUpdateFolder(int drive, U id, const WCHAR *path, int deep, Pack
     AcquireSRWLockExclusive(nativeWrites + drive);
     if (!packOpen(drive, view)) {
         ReleaseSRWLockExclusive(nativeWrites + drive);
+        SetLastError(ERROR_INVALID_DATA);
         return 0;
     }
     update.view = *view;
-    int ok = packLogBegin(&update.log, drive, 0, update.view.header->generation);
+    int ok = packLogBegin(&update.log, drive, update.view.header->epoch, update.view.header->generation);
     update.nextId = update.view.header->lastId;
     for (U i = 0; ok && i < update.log.old.count; i++)
         update.nextId = max(update.nextId, update.log.old.latest[i]->id + 1);
@@ -661,8 +685,9 @@ static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, c
     for (U at = hashed ? lo : 1, count = hashed ? view->keyCount : view->header->count; at < count; at++) {
         if (hashed && view->keys[at].hash != hash) break;
         U i = hashed ? view->keys[at].position : at;
+        char original[1200];
         if (!(view->rows[i].flags & PACK_DIR) ||
-            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i), -1, part, len(part)) ||
+            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i, original), -1, part, len(part)) ||
             findCompareName(part, separator + 1)) continue;
         U id = packIdForIndex(view, i);
         if (packChangesFind(changes, id)) continue;
@@ -716,6 +741,7 @@ static int nativeEnsureFolder(int drive, WCHAR path[CAP], PackView *view, U *id)
                         minutesOf(findTicks(attr.ftLastWriteTime)), path + pieces[i]);
         path[end] = terminator;
         if (ok) parent = next++;
+        else if (!GetLastError()) SetLastError(ERROR_ACCESS_DENIED);
     }
     *id = parent;
     if (writer.file) ok = packLogEnd(&writer, ok);
@@ -828,9 +854,16 @@ static int nativeSaveCursor(int drive, PackView *view, NativeReplay *replay) {
 
 static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, NativeReplay *replay) {
     USN_JOURNAL_DATA_V0 head;
-    if (!findJournalHead(volume, &head) || replay->journal != head.UsnJournalID) return -1;
+    if (!findJournalHead(volume, &head) || replay->journal != head.UsnJournalID) {
+        if (driven) fprintf(stderr, "search %c journal replaced or unavailable (%lu)\n", 'A' + drive, GetLastError());
+        return -1;
+    }
     if (replay->at == replay->count && replay->cursor == (Q)head.NextUsn) return 0;
-    if (replay->at == replay->count && !nativeJournalBatch(volume, replay, &head)) return -1;
+    if (replay->at == replay->count && !nativeJournalBatch(volume, replay, &head)) {
+        if (driven) fprintf(stderr, "search %c journal batch failed (%lu) at %llu, head %llu, first %llu\n",
+                            'A' + drive, GetLastError(), replay->cursor, (Q)head.NextUsn, (Q)head.FirstUsn);
+        return -1;
+    }
     double deadline = now() + 45;
     for (int worked = 0; replay->at < replay->count && !findClosing; replay->at++) {
         WCHAR path[CAP], native[CAP + 16];
@@ -844,8 +877,16 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
         if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
         U id = UINT32_MAX;
         if (!nativeEnsureFolder(drive, path, view, &id) || !nativeUpdateFolder(drive, id, path, 0, view)) {
+            DWORD trouble = GetLastError();
             attrs = GetFileAttributesW(native);
-            if (attrs != INVALID_FILE_ATTRIBUTES) return -1;
+            if (attrs != INVALID_FILE_ATTRIBUTES) {
+                if (driven) fprintf(stderr, "search %c journal relist failed (%lu)\n", 'A' + drive, trouble);
+                if (trouble == ERROR_ACCESS_DENIED || trouble == ERROR_SHARING_VIOLATION) {
+                    replay->unread = 1;
+                    continue;
+                }
+                return -1;
+            }
             continue;
         }
         replay->changed = 1;
@@ -857,7 +898,10 @@ static int nativeReplaySlice(int drive, FindVolume *volume, PackView *view, Nati
     if (findClosing) return 0;
     if (replay->at == replay->count) {
         replay->cursor = replay->next;
-        if (replay->changed && !nativeSaveCursor(drive, view, replay)) return -1;
+        if (replay->changed && !nativeSaveCursor(drive, view, replay)) {
+            if (driven) fprintf(stderr, "search %c could not save journal cursor (%lu)\n", 'A' + drive, GetLastError());
+            return -1;
+        }
         replay->changed = 0;
         return replay->cursor < (Q)head.NextUsn;
     }
@@ -873,6 +917,7 @@ static int nativeReadyState(int drive, const PackView *view, const NativeReplay 
 static int nativeRebuild(int drive, FindVolume *volume, PackView *view, NativeReplay *replay, int saved) {
     USN_JOURNAL_DATA_V0 boundary;
     int journal = findJournalHead(volume, &boundary);
+    if (driven) fprintf(stderr, "search %c rebuild: saved %d, journal %d\n", 'A' + drive, saved, journal);
     packClose(view);
     findStatus(drive, saved ? FIND_SAVED : FIND_BUILDING);
     if (nativeBuildDrive(drive, journal ? &boundary : NULL, 1) || !nativeRestoreCursor(drive, view, replay))
@@ -956,6 +1001,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         if (!ok) break;
         LONG recheck = InterlockedAnd(&findRecheck, ~(1u << drive));
         if (lost || (recheck & (1u << drive))) {
+            if (driven) fprintf(stderr, "search %c notification recovery: lost %d, recheck %d\n", 'A' + drive, lost, !!(recheck & (1u << drive)));
             InterlockedExchange(findRepair + drive, 1);
             PostMessageW(app, FIND_CHANGED, 1, 0);
             if (scoped) {

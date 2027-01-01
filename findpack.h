@@ -24,7 +24,24 @@ typedef struct {
     BYTE flags;
 } PackRow;
 #pragma pack(pop)
-enum { PACK_DIR = 1, PACK_ORIGINAL = 2, PACK_FAMILY_SHIFT = 2 };
+enum { PACK_DIR = 1, PACK_ORIGINAL = 2, PACK_FAMILY_SHIFT = 2, PACK_CASE = 64 };
+static U packFamily(const PackRow *row) { return (row->flags >> PACK_FAMILY_SHIFT) & 15; }
+static const void *packNameTail(const char *folded, const char *name, BYTE bits[150], size_t *bytes, BYTE *flags) {
+    *bytes = 0;
+    if (!strcmp(folded, name)) return NULL;
+    *flags |= PACK_ORIGINAL;
+    *bytes = strlen(name) + 1;
+    if (*bytes > 1200 || strlen(folded) + 1 != *bytes) return name;
+    memset(bits, 0, 150);
+    for (size_t i = 0; i + 1 < *bytes; i++) {
+        if (name[i] == folded[i]) continue;
+        if (name[i] < 'A' || name[i] > 'Z' || folded[i] != name[i] + ('a' - 'A')) return name;
+        bits[i / 8] |= 1u << (i % 8);
+    }
+    *flags |= PACK_CASE;
+    *bytes = (*bytes + 6) / 8;
+    return bits;
+}
 static U packParent(const PackRow *row) { return row->parent & PACK_PARENT_MASK; }
 static U packExtCode(const char *ext, size_t bytes) {
     U hash = 2166136261u;
@@ -169,12 +186,16 @@ static int packValidate(PackView *view, const PackHeader *header, Q bytes) {
         U parent = packParent(r);
         if (end > namesBytes || r->offset >= end || (i && (parent >= header->count ||
             parent == i || !(rows[parent].flags & PACK_DIR))) ||
-            (r->flags >> PACK_FAMILY_SHIFT) >= FAMILIES || names[end - 1])
+            packFamily(r) >= FAMILIES || (!(r->flags & PACK_CASE) && names[end - 1]))
             return 0;
         const char *first = memchr(names + r->offset, 0, (size_t)(end - r->offset));
         if (!first || first == names + r->offset ||
             (!!(r->flags & PACK_ORIGINAL) != (first + 1 < names + end)))
             return 0;
+        if (r->flags & PACK_CASE) {
+            size_t chars = first - (names + r->offset);
+            if (chars >= 1200 || (Q)(names + end - first - 1) != (chars + 7) / 8) return 0;
+        }
     }
     view->header = header;
     view->ids = ids;
@@ -425,7 +446,7 @@ static int packExport(int drive, sqlite3 *s, int legacy) {
         U parent = (U)sqlite3_column_int64(q, 0);
         const char *name = (const char *)sqlite3_column_text(q, 1), *folded = (const char *)sqlite3_column_text(q, 2);
         size_t n = name ? strlen(name) + 1 : 0, f = folded ? strlen(folded) + 1 : 0;
-        int dir = sqlite3_column_int(q, 5), differs = n && f && strcmp(name, folded);
+        int dir = sqlite3_column_int(q, 5);
         if (n < 2 || f < 2 || (Q)offset + n + f + h.names + 32 > UINT32_MAX ||
             parent > h.lastId) {
             ok = 0;
@@ -440,11 +461,13 @@ static int packExport(int drive, sqlite3 *s, int legacy) {
         if (count && !dir && dot && dot != folded && dot[1])
             p |= packExtCode(dot + 1, strlen(dot + 1)) << PACK_PARENT_BITS;
         PackRow row = {offset, p, sqlite3_column_int64(q, 3), (U)sqlite3_column_int64(q, 4),
-                       (BYTE)((dir ? PACK_DIR : 0) | (differs ? PACK_ORIGINAL : 0) |
-                              (familyOf(dot && dot != folded ? dot + 1 : "") << PACK_FAMILY_SHIFT))};
+                       (BYTE)((dir ? PACK_DIR : 0) | (familyOf(dot && dot != folded ? dot + 1 : "") << PACK_FAMILY_SHIFT))};
+        BYTE bits[150];
+        size_t tail;
+        const void *extra = packNameTail(folded, name, bits, &tail, &row.flags);
         ok = packPut(out.rows, &row, sizeof(row)) && packPut(out.names, folded, f) &&
-             (!differs || packPut(out.names, name, n));
-        offset += (U)(f + (differs ? n : 0));
+             (!tail || packPut(out.names, extra, tail));
+        offset += (U)(f + tail);
         count++;
     }
     ok = ok && step == SQLITE_DONE && count == h.count && !findClosing;
@@ -681,7 +704,7 @@ static int packMatch(const PackQuery *q, const PackRow *row, const char *name, s
                 return 0;
             break;
         case FIND_KIND:
-            if (dir || !(t->families & (1u << (row->flags >> PACK_FAMILY_SHIFT))))
+            if (dir || !(t->families & (1u << packFamily(row))))
                 return 0;
             break;
         case FIND_EXT: {
@@ -713,10 +736,18 @@ static int packRank(const char *name, const char *want) {
     while (findRankGap((BYTE)*name)) name++;
     return *name ? 1 : 0;
 }
-static const char *packName(const PackView *view, U id) {
+static const char *packName(const PackView *view, U id, char buffer[1200]) {
     const PackRow *row = view->rows + id;
     const char *fold = view->names + row->offset;
-    return row->flags & PACK_ORIGINAL ? fold + strlen(fold) + 1 : fold;
+    if (!(row->flags & PACK_ORIGINAL)) return fold;
+    size_t chars = strlen(fold);
+    const BYTE *tail = (const BYTE *)fold + chars + 1;
+    if (!(row->flags & PACK_CASE)) return (const char *)tail;
+    memcpy(buffer, fold, chars + 1);
+    for (size_t i = 0; i < chars; i++)
+        if ((tail[i / 8] & (1u << (i % 8))) && buffer[i] >= 'a' && buffer[i] <= 'z')
+            buffer[i] -= 'a' - 'A';
+    return buffer;
 }
 static int packFolderAvailable(const PackView *view, U id, const PackChanges *changes) {
     for (int depth = 0; id && depth < 512; depth++) {
@@ -742,7 +773,8 @@ static WCHAR *packFolder(const PackView *view, U id, int drive, WCHAR buffer[CAP
         U position = changes ? packIndexForId(view, id) : id;
         if (edit ? !(edit->flags & PACK_LOG_FOLDER) : position >= view->header->count)
             return NULL;
-        const char *leaf = edit ? packChangeName(edit) : packName(view, position);
+        char original[1200];
+        const char *leaf = edit ? packChangeName(edit) : packName(view, position, original);
         int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, leaf, -1, part, len(part));
         if (n < 2 || at - buffer < n || wcspbrk(part, L"\\/:") || !wcscmp(part, L".") || !wcscmp(part, L".."))
             return NULL;
@@ -901,8 +933,10 @@ static DWORD WINAPI packScan(void *arg) {
             folder = packFolder(view, parent, lane->drive, folderBuffer, lane->changes);
             lastParent = parent;
         }
-        if (folder)
-            decoded = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i), -1, name, len(name));
+        if (folder) {
+            char original[1200];
+            decoded = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i, original), -1, name, len(name));
+        }
         if (!decoded) {
             lane->error = 1;
             break;
