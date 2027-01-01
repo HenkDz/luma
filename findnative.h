@@ -30,6 +30,7 @@ static NativeFolder *nativeFolder(const WCHAR *path, U id, NativeFolder *next) {
 static FILE *nativeSpool(int drive, const WCHAR *suffix) {
     WCHAR path[660];
     packPath(drive, path, len(path), suffix);
+    DeleteFileW(path); // A power cut can leave the last one behind.
     HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW,
                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     if (file == INVALID_HANDLE_VALUE)

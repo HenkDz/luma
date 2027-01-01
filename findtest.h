@@ -371,6 +371,16 @@ static void findTestNoSpace(void) { packTestWritable = 0; }
 static void findTestCloseListing(void) { InterlockedExchange(&findClosing, 1); }
 static unsigned findReliabilityStorage(const WCHAR *mode) {
     int close = !wcscmp(mode, L"close");
+    WCHAR path[660];
+    // What a power cut leaves behind must not stop the next listing.
+    for (int i = 0; i < 2; i++) {
+        packPath(0, path, len(path), i ? L".native-names" : L".native-rows");
+        HANDLE left = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD wrote;
+        int made = left != INVALID_HANDLE_VALUE && WriteFile(left, "left", 4, &wrote, NULL);
+        if (left != INVALID_HANDLE_VALUE) CloseHandle(left);
+        if (!made) return 127;
+    }
     if (nativeIndexDrive(NULL) ||
         !packLogAppend(0, &findOldLog, PACK_LOG_PUT, 1, 0, 29, 0, L"retained.txt"))
         return 127;
@@ -392,7 +402,6 @@ static unsigned findReliabilityStorage(const WCHAR *mode) {
     }
     packClose(&after);
     packClose(&before);
-    WCHAR path[660];
     swprintf(path, len(path), L"%ls\\*", findHome);
     WIN32_FIND_DATAW found;
     HANDLE list = FindFirstFileW(path, &found);
