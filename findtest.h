@@ -541,6 +541,7 @@ static unsigned findLogWatch(const WCHAR *folder) {
     PackView view = {0};
     int ok = findInitVolume(&volume, 0) && !nativeIndexDrive(NULL);
     U repaired = 0, packets = 0;
+    NativeNotices notices = {0};
     double limit = now() + 180000;
     while (ok && now() < limit && GetFileAttributesW(stop) == INVALID_FILE_ATTRIBUTES) {
         FILE *out = _wfopen(status, L"wb");
@@ -548,19 +549,24 @@ static unsigned findLogWatch(const WCHAR *folder) {
             fprintf(out, "%u %u\n", packets, repaired);
             fclose(out);
         }
-        if (WaitForSingleObject(volume.watch.hEvent, 50) != WAIT_OBJECT_0) continue;
-        DWORD bytes = 0;
-        BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
-        BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
-        if (copy) memcpy(copy, volume.buffer, bytes);
-        ok = findArm(&volume);
-        if (ok && (!copy || !nativeNotifyFolders(0, copy, bytes, &view, NULL, NULL))) {
+        int lost = 0;
+        if (WaitForSingleObject(volume.watch.hEvent, notices.count ? 0 : 50) == WAIT_OBJECT_0) {
+            DWORD bytes = 0;
+            BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
+            BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
+            if (copy) memcpy(copy, volume.buffer, bytes);
+            ok = findArm(&volume);
+            lost = !copy || !nativeQueueNotifications(0, copy, bytes, &notices, NULL);
+            free(copy);
+            if (ok) packets++;
+        }
+        if (ok && !nativeApplyNotifications(0, &notices, &view, NULL, NULL)) lost = 1;
+        if (ok && lost) {
             ok = nativeUpdateFolder(0, findLogRoot, 1, &view);
             if (ok) repaired++;
         }
-        if (ok) packets++;
-        free(copy);
     }
+    nativeClearNotices(&notices);
     packClose(&view);
     findCloseVolume(&volume);
     return ok ? 0 : 113;

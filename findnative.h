@@ -955,8 +955,12 @@ typedef struct {
 
 typedef struct {
     NativeNotice targets[256];
-    int count, capped;
+    int count, capped, preferOld;
 } NativeNotices;
+
+static void nativeClearNotices(NativeNotices *list) {
+    while (list->count) free(list->targets[--list->count].folder);
+}
 
 static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
     int at = list->count;
@@ -988,13 +992,13 @@ static int nativeNotifyAliasParent(void *context, const WCHAR *path) {
 }
 #endif
 
-static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackView *view, int *changed, int *unread) {
+static int nativeQueueNotifications(int drive, const BYTE *packet, DWORD bytes, NativeNotices *list, int *unread) {
     WCHAR rootBuffer[4], path[CAP], native[CAP + 16];
     const WCHAR *root = findRoot(drive, rootBuffer);
     int rootChars = (int)wcslen(root);
     int prefix = rootChars + (root[rootChars - 1] != '\\');
-    NativeNotices list = {0};
     int complete = 1;
+    list->capped = 0;
     wcscpy(path, root);
     path[prefix - 1] = '\\';
     for (DWORD offset = 0; offset < bytes;) {
@@ -1033,7 +1037,7 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
         if (!leaf) leaf = path + rootChars;
         WCHAR separator = *leaf;
         *leaf = 0;
-        int added = nativeNotifyPush(&list, path, 0);
+        int added = nativeNotifyPush(list, path, 0);
         *leaf = separator;
         int deep = event->Action == FILE_ACTION_ADDED || event->Action == FILE_ACTION_RENAMED_NEW_NAME;
         if (added && (deep || event->Action == FILE_ACTION_MODIFIED) &&
@@ -1041,13 +1045,13 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
             DWORD attrs = GetFileAttributesW(native);
             if (attrs != INVALID_FILE_ATTRIBUTES &&
                 (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY)
-                added = nativeNotifyPush(&list, path, deep ? NATIVE_RELIST_DEEP : 0);
+                added = nativeNotifyPush(list, path, deep ? NATIVE_RELIST_DEEP : 0);
 #ifdef NATIVE_NOTIFY_ALIASES
             if ((event->Action == FILE_ACTION_MODIFIED &&
                  (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))) ||
                 (deep && attrs != INVALID_FILE_ATTRIBUTES &&
                  !(attrs & FILE_ATTRIBUTE_DIRECTORY))) {
-                if (!nativeNotifyAliases(path, nativeNotifyAliasParent, &list)) complete = 0;
+                if (!nativeNotifyAliases(path, nativeNotifyAliasParent, list)) complete = 0;
             }
 #endif
         }
@@ -1055,17 +1059,22 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
         if (!next) break;
         offset += next;
     }
-    if (list.capped && driven) fprintf(stderr, "search %c notification batch exceeded the directory limit; applying the newest directories first\n", 'A' + drive);
-    if (changed) *changed = list.count != 0;
-    // A whole-volume burst must not discard the most recent directories or hold up the next read.
-    double until = now() + 100;
-    while (list.count) {
-        NativeNotice target = list.targets[--list.count];
-        if (now() >= until) {
-            complete = 0;
-            free(target.folder);
-            continue;
-        }
+    if (list->capped && driven) fprintf(stderr, "search %c notification batch exceeded the directory limit; applying the newest directories first\n", 'A' + drive);
+    return complete && !list->capped;
+}
+
+static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *view, int *changed, int *unread) {
+    WCHAR native[CAP + 16];
+    int complete = 1;
+    double deadline = now() + 100;
+    while (list->count && !findClosing && now() < deadline) {
+        // Keep recent paths responsive while still draining older work.
+        int remaining = --list->count;
+        int at = list->preferOld ? 0 : remaining;
+        list->preferOld = !list->preferOld;
+        NativeNotice target = list->targets[at];
+        memmove(list->targets + at, list->targets + at + 1, (remaining - at) * sizeof(*list->targets));
+        if (changed) *changed = 1;
         const WCHAR *folder = target.folder->path;
         DWORD attrs = nativePath(folder, native, len(native)) ? GetFileAttributesW(native) : INVALID_FILE_ATTRIBUTES;
         int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
@@ -1083,8 +1092,19 @@ static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackV
         }
         free(target.folder);
     }
-    return complete && !list.capped;
+    return complete;
 }
+
+#ifdef LUMA_TEST
+static int nativeNotifyFolders(int drive, const BYTE *packet, DWORD bytes, PackView *view, int *changed, int *unread) {
+    NativeNotices notices = {0};
+    int complete = nativeQueueNotifications(drive, packet, bytes, &notices, unread);
+    while (notices.count && !findClosing)
+        if (!nativeApplyNotifications(drive, &notices, view, changed, unread)) complete = 0;
+    nativeClearNotices(&notices);
+    return complete && !findClosing;
+}
+#endif
 
 static int nativeRestoreCursor(int drive, PackView *view, NativeReplay *replay) {
     PackChanges changes = {0};
@@ -1287,6 +1307,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
     NativeListing listing;
     HANDLE build = NULL;
     NativePacket *pending = NULL, **pendingEnd = &pending;
+    NativeNotices notices = {0};
     size_t pendingBytes = 0;
     int pendingLost = 0;
     if (recovering && !replay.journal) {
@@ -1317,12 +1338,11 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
                 findStatus(drive, FIND_RETRYING);
             }
             recovering = built && replay.journal;
-            int replayed = 0;
             while (pending) {
                 NativePacket *packet = pending;
                 pending = packet->next;
                 if (built && !recovering && !pendingLost)
-                    pendingLost = !nativeNotifyFolders(drive, packet->body, packet->bytes, &view, &replayed, &replay.unread);
+                    pendingLost = !nativeQueueNotifications(drive, packet->body, packet->bytes, &notices, &replay.unread);
                 free(packet);
             }
             pendingEnd = &pending;
@@ -1356,16 +1376,13 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             deviceCheck = now() + 2000;
         }
         int changed = 0, lost = 0;
-        if (WaitForSingleObject(volume.watch.hEvent, recovering ? 0 : 100) == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(volume.watch.hEvent, recovering || notices.count ? 0 : 100) == WAIT_OBJECT_0) {
             DWORD bytes = 0;
             BOOL completed = GetOverlappedResult(volume.handle, &volume.watch, &bytes, FALSE);
             BYTE *copy = completed && bytes && bytes <= FIND_WATCH_BYTES ? malloc(bytes) : NULL;
             if (copy) memcpy(copy, volume.buffer, bytes);
             ok = findArm(&volume);
-            double started = now();
-            lost = !copy || (ok && !nativeNotifyFolders(drive, copy, bytes, &view, &changed, &replay.unread));
-            if (driven && now() - started > 250)
-                fprintf(stderr, "search %c notification batch took %.0f ms\n", 'A' + drive, now() - started);
+            lost = !copy || (ok && !nativeQueueNotifications(drive, copy, bytes, &notices, &replay.unread));
             if (build && !listing.journal) {
                 if (!copy || pendingBytes + bytes + sizeof(NativePacket) > FIND_WATCH_BYTES) pendingLost = 1;
                 if (!pendingLost) {
@@ -1383,6 +1400,12 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
             free(copy);
         }
         if (!ok) break;
+        if (notices.count) {
+            double started = now();
+            if (!nativeApplyNotifications(drive, &notices, &view, &changed, &replay.unread)) lost = 1;
+            if (driven && now() - started > 250)
+                fprintf(stderr, "search %c notification slice took %.0f ms\n", 'A' + drive, now() - started);
+        }
         LONG recheck = InterlockedAnd(&findRecheck, ~(1u << drive));
         if (InterlockedExchange(packBad + drive, 0)) recheck |= 1u << drive;
         if (lost || (recheck & (1u << drive))) {
@@ -1451,6 +1474,7 @@ static DWORD WINAPI nativeLiveDrive(void *arg) {
         free(pending);
         pending = next;
     }
+    nativeClearNotices(&notices);
     if (!ok) findStatus(drive, FIND_ERROR);
     packClose(&view);
     findCloseVolume(&volume);
