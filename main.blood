@@ -118,6 +118,12 @@ fn age(q: [u8]) -> u64 {
         else { 0 }
 }
 
+@export("lens_search_amount")
+pub fn search_amount(q: [u8]) -> u64 { amount(q) }
+
+@export("lens_search_age")
+pub fn search_age(q: [u8]) -> u64 { age(q) }
+
 // One bit per file family, in the order of the Family enum in types.h.
 fn family(q: [u8]) -> u64 {
     if equal(q,b"video") { 1 }

@@ -2,6 +2,17 @@
 
 The first part is the plan for 0.6. What later versions added is at the end.
 
+## File search
+
+- The results overlay the current page. Browse state and the browsing scan live independently of the search index.
+- Each fixed drive has a SQLite database under the user's Luma data folder. Entries share a parent directory record. The cache holds names, logical sizes and dates with no tree layout, scan history, file contents or query history.
+- A single background writer inventories directories in batches using the same Windows directory information API as the browsing scanner. Each batch commits a searchable prefix of the drive. The results show when coverage is incomplete. A cancelled first index can resume from the remaining directories.
+- A separate reader queries one drive at a time and keeps only one page of merged results. It cancels superseded searches. Windows SQLite's trigram tokenizer narrows the name and wildcard candidates when available. The same filter verifies every result, including when the tokenizer is unavailable.
+- The tree, list, results and type picker use the same set of DirectWrite glyphs and file type colors. The query reader classifies each result once, and drawing uses the same system font at every scale. The window does not need to open files or load their individual icons. Relevance ignores separators when comparing exact names and prefixes. A clipped result shows the part around the match, and a tooltip wraps the full name.
+- Local directory notifications queue changes while Luma is open. The update checks the current children of affected directories and follows any new branches. If notifications overflow, the same journal or directory timestamp catch-up used at restart rechecks coverage. Changes to file metadata can be missed on the timestamp fallback until their parent directory is read again.
+- For a fixed NTFS volume the current account can open, Luma uses the existing USN journal to catch up a saved index. A changed journal ID, expired checkpoint, or inaccessible journal falls back to checking saved directory timestamps and listing changed directories. Without journal access, a file rewrite while Luma is closed can leave its cached size or date unchanged until the containing directory is read again.
+- Luma requests no elevation and enables no Windows service. The ordinary folder reader obeys the current account's access and skips reparse points. A partial drive can include readable folders while leaving out protected ones.
+
 ## What 0.5.1 gets wrong in use
 
 I scanned a 44 GiB folder with 3,710 files and tried to answer four questions with the old

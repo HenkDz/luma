@@ -258,6 +258,67 @@ static const WCHAR *familyIcon(int f) {
                                        L"\xe943", L"\xe737", L"\xe964", L"\xe7c3"};
     return g[f];
 }
+enum { FILE_MARK_UNKNOWN, FILE_MARK_FOLDER, FILE_MARK_PROGRAM, FILE_MARK_PICTURE, FILE_MARK_VIDEO,
+       FILE_MARK_AUDIO, FILE_MARK_DOC, FILE_MARK_PDF, FILE_MARK_WORD, FILE_MARK_SHEET, FILE_MARK_SLIDES,
+       FILE_MARK_TEXT, FILE_MARK_ARCHIVE, FILE_MARK_CODE, FILE_MARK_FONT, FILE_MARK_DISK, FILE_MARK_LINK,
+       FILE_MARK_DATA };
+static const struct { const WCHAR *glyph; Ink color; } fileMarks[] = {
+    {L"\xe7c3", 0xffb8b4cd}, {L"\xe8d5", 0xfff3bc61}, {L"\xe737", 0xffafb3ff},
+    {L"\xe91b", 0xff7ed8a7}, {L"\xe714", 0xffe58cab}, {L"\xe8d6", 0xffc3a2ff},
+    {L"\xe8a5", 0xff9ac8ff}, {L"\xea90", 0xfffc858d}, {L"W", 0xff4797ea},
+    {L"X", 0xff2a9769}, {L"P", 0xffc95e40}, {L"\xe8fd", 0xffd1cde0},
+    {L"\xf012", 0xffddab87}, {L"\xe943", 0xff79d9cf}, {L"\xe8d2", 0xffe8a1da},
+    {L"\xeda2", 0xffaab9d1}, {L"\xe8a7", 0xff81c7ff}, {L"\xe964", 0xff91ce98}
+};
+static const int fileFamilyMark[FAMILIES] = {
+    FILE_MARK_VIDEO, FILE_MARK_PICTURE, FILE_MARK_AUDIO, FILE_MARK_DOC, FILE_MARK_ARCHIVE,
+    FILE_MARK_CODE, FILE_MARK_PROGRAM, FILE_MARK_DATA, FILE_MARK_UNKNOWN
+};
+static int fileExtMark(const char *extension, int family) {
+    static const struct { const char *exts; int mark; } special[] = {
+        {" pdf ", FILE_MARK_PDF}, {" doc docx docm dot dotx dotm odt ", FILE_MARK_WORD},
+        {" xls xlsx xlsm xlsb xlt xltx csv ods ", FILE_MARK_SHEET},
+        {" ppt pptx pptm pps ppsx odp ", FILE_MARK_SLIDES}, {" txt rtf log ", FILE_MARK_TEXT},
+        {" ttf otf woff woff2 fon ttc ", FILE_MARK_FONT},
+        {" iso img vhd vhdx vmdk vdi qcow2 dmg wim esd ", FILE_MARK_DISK},
+        {" lnk url ", FILE_MARK_LINK}
+    };
+    if (*extension) {
+        char word[20];
+        snprintf(word, len(word), " %s ", extension);
+        for (int i = 0; i < len(special); i++)
+            if (strstr(special[i].exts, word))
+                return special[i].mark;
+    }
+    return fileFamilyMark[family];
+}
+static int fileNameMark(const WCHAR *name, int folder) {
+    if (folder)
+        return FILE_MARK_FOLDER;
+    char ext[17] = "";
+    const WCHAR *dot = wcsrchr(name, '.');
+    if (dot && dot != name)
+        WideCharToMultiByte(CP_UTF8, 0, dot + 1, -1, ext, len(ext), NULL, NULL);
+    ext[len(ext) - 1] = 0;
+    _strlwr(ext);
+    return fileExtMark(ext, familyOf(ext));
+}
+static void drawFileMark(int mark, float x, float y, int lit) {
+    Ink color = on(contrast ? ink.text : fileMarks[mark].color, lit);
+    if (mark >= FILE_MARK_WORD && mark <= FILE_MARK_SLIDES && !contrast) {
+        Box tile = {x - F(8), y - F(8), x + F(8), y + F(8)};
+        gfxRound(tile, F(3), color);
+        text(tile, fileMarks[mark].glyph, type.fineStrong, 0xffffffff, TEXT_CENTER);
+    } else
+        glyph(x, y, fileMarks[mark].glyph, mark >= FILE_MARK_WORD && mark <= FILE_MARK_SLIDES ?
+              type.fineStrong : type.icon, color);
+}
+static Ink fileGlyphColor(const WCHAR *glyph_) {
+    for (int i = 0; i < len(fileMarks); i++)
+        if (fileMarks[i].glyph == glyph_)
+            return fileMarks[i].color;
+    return ink.violet;
+}
 static void displayName(U id, WCHAR *out, int cap) {
     if (id)
         itemName(id, out, cap);
@@ -361,8 +422,10 @@ static void drawRow(RowView *v, Box r, int even) {
                           on(ink.soft, lit));
                 x += F(20);
             }
-            glyph(x + F(9), y, folder ? L"\xe8b7" : familyIcon(kin), type.icon,
-                  on(folder ? ink.violet : familyInk[kin], lit));
+            char ext[17] = "";
+            if (!folder)
+                extKey(id, ext);
+            drawFileMark(folder ? FILE_MARK_FOLDER : fileExtMark(ext, kin), x + F(9), y, lit);
             displayName(id, s, len(s));
             Box label = {x + F(26), r.t, c.r - F(8), r.b};
             if (!folder && db.files[id]) { // More than one name leads to this file.

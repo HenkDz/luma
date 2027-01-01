@@ -22,6 +22,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <windowsx.h>
+#include <winioctl.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <math.h>
@@ -33,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <winsqlite/winsqlite3.h>
 #include "gfx.h"
 #if __has_include("testbuild.h") // build.ps1 makes this file for LumaBench.exe only.
 #include "testbuild.h"
@@ -134,6 +136,8 @@ static void runItem(int i);
 #include "glade.h"
 #include "axe.h"
 #include "access.h"
+#include "fileindex.h"
+#include "fileresults.h"
 #include "shell.h"
 #include "renew.h"
 #include "offer.h"
@@ -208,8 +212,11 @@ static void request(int fresh) {
     if (kind)
         rescan = 0;
     WCHAR q[1024];
-    GetWindowTextW(edit, q, len(q));
-    findNeedles(q);
+    q[0] = 0;
+    if (testing) {
+        GetWindowTextW(edit, q, len(q));
+        findNeedles(q);
+    }
     if (job.scan) {
         busy = 1;
         stopSaver();
@@ -329,6 +336,14 @@ static void updateView(void) {
         listPasts();
         showPage(0);
         setTitle();
+        if (*findReveal) {
+            U id = idBelow(findReveal, db.root);
+            *findReveal = 0;
+            if (id != ALL) {
+                openTo(id);
+                queued = 1;
+            }
+        }
     }
     if (queued) {
         request(0);
@@ -409,6 +424,7 @@ static void updateView(void) {
 #include "trailtest.h"
 #include "updatetest.h"
 #include "grovetest.h"
+#include "findtest.h"
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -621,7 +637,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
-        if (!IsRectEmpty(&ps.rcPaint) && !carry.on)
+        if (!IsRectEmpty(&ps.rcPaint) && (!carry.on || findActive))
             paint(dc, &ps.rcPaint);
         EndPaint(h, &ps);
         return 0;
@@ -661,9 +677,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COMMAND:
         if ((HWND)l == edit && HIWORD(w) == EN_CHANGE) {
-            SetTimer(h, 2, 35, NULL);
-            if (GetFocus() == edit)
-                suggest();
+            if (testing) {
+                SetTimer(h, 2, 35, NULL);
+                if (GetFocus() == edit)
+                    suggest();
+            } else
+                findEdit();
             redraw();
         } else if ((HWND)l == field && HIWORD(w) == EN_CHANGE) {
             if (pop.kind == P_PALETTE)
@@ -738,10 +757,29 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             housekeeping();
         else if (w == 11)
             updateTick();
+        else if (w == 13) {
+            KillTimer(h, 13);
+            findRefreshTimer = 0;
+            if (findActive) {
+                if (modal() || findWorking)
+                    findRefreshAfter(500);
+                else
+                    findQueue(0);
+            }
+        }
 #ifdef LUMA_TEST
         else if (w == 12)
             autopilot();
 #endif
+        return 0;
+    case FIND_DONE:
+        findDone((FindPage *)l);
+        return 0;
+    case FIND_CHANGED:
+        // A continuous stream of changes must not keep pushing the refresh back.
+        if (findActive)
+            findRefreshAfter(findWorking ? 700 : w ? 45 : 300);
+        redraw();
         return 0;
     case DONE:
         updateView();
@@ -787,6 +825,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
+        findQuit();
         finishThreads();
         PostQuitMessage(0);
         return 0;
@@ -832,8 +871,16 @@ unsigned lens_run(void) {
         historyTestStart(argv[2]);
     }
 #ifdef LUMA_TEST
+    WCHAR watchTrace[128];
+    DWORD traceLength = GetEnvironmentVariableW(L"LUMA_TEST_WATCH_TRACE", watchTrace, len(watchTrace));
+    if (traceLength && traceLength < len(watchTrace))
+        findTestTrace = watchTrace;
     if (argc == 3 && !wcscmp(argv[1], L"--answers"))
         return answerTest(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-check"))
+        return findCheck(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-watch-check"))
+        return findWatchCheck(argv[2]);
 #endif
     forwarded = calloc(CAP, 2 * sizeof(WCHAR));
     for (; !testing && i < argc && argv[i][0] == '-'; i++) {

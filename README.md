@@ -1,4 +1,4 @@
-# Luma for Windows x64 - 0.11.0
+# Luma for Windows x64 - 0.12.0
 
 See what fills a disk, find files at once, see what changed, and clean up what can be made again and Git worktrees that are no longer needed. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
 
@@ -35,9 +35,9 @@ On the first launch choose a drive and press Scan drive, or choose Browse folder
 | Cleanup | What may be worth removing, by category, with the reason and how to get it back. | Ctrl+5 |
 | Worktrees | Linked Git worktrees, whether they can go, and what would be lost. | Ctrl+6 |
 
-Selection, search and focus carry over between views. The sun marks the current item in the tree and on the map at the same time.
+Selection and focus carry over between browsing views. The sun marks the current item in the tree and on the map at the same time.
 
-**Map.** Folders are frames and files are tiles, sized by the space they use and colored by kind: video, images, audio, documents, archives, code, apps, data and other. Click to select, double-click or scroll to zoom, and use the path above the map to go back. Rest the pointer on a tile for its size, share, date and path. Items too small to draw share one gray "smaller items" tile with their true share of the area. A search dims what does not match and leaves everything in its place.
+**Map.** Folders are frames and files are tiles, sized by the space they use and colored by kind: video, images, audio, documents, archives, code, apps, data and other. Click to select, double-click or scroll to zoom, and use the path above the map to go back. Rest the pointer on a tile for its size, share, date and path. Items too small to draw share one gray "smaller items" tile with their true share of the area.
 
 **Tree.** Click a chevron, double-click or press Enter to open a folder. Right opens or enters, Left closes or goes to the parent, Backspace goes up. Each level is sorted on its own. Share is relative to the parent folder. If you leave the scan alone, Luma opens up to two folders that each hold over 60% of their parent.
 
@@ -99,29 +99,34 @@ Repositories are treated as untrusted: Luma switches off their hooks, file monit
 Limits: Luma cannot see which files a program of another Windows account, or one with admin rights, has open. Because filters are off, a file that uses one, such as Git LFS, can appear as changed. Commits that only the reflog of a detached worktree knows are not counted. Worktrees on network paths, and worktrees that hold another worktree, cannot be removed here. Up to 80 worktrees can be force deleted at once. Lists stop at 200 commits, and differences at 2 MB or 20,000 lines.
 
 ## Search
-Type a name, or use the Kind, Size and Changed filters. They write real search terms into the box, so you can combine and edit them. Suggestions appear while you type. Recent searches are kept in memory until you close Luma and are never saved. Matching text is highlighted.
+Type in the search box to open a flat list across local fixed drives. The drive menu limits the list to one drive. Each result shows a file type icon, its name, folder, logical size and date changed. Click any column to sort and click again to reverse. Best match puts exact names first, then names that start with the search. Spaces, dashes, underscores and dots are ignored for that order. A long name keeps the match in view. Rest the pointer on it to read the full name. Clear the search to return to browsing. Use **Show in tree** from a result's menu to locate it in the tree.
+
+The **Everything** picker filters by file type and works with an empty search box. The choice lasts until you close Luma. Use the clear button next to the picker to reset it. Size and Date filters write editable terms into the box.
 
 - `invoice ext:pdf >1mb -draft`
 - `"annual report" type:file`
 - `kind:video >1gb`
 - `older:1y >100mb type:file`
 - `newer:7d`
-- `path:photos ext:png,jpg,jpeg`
+- `path:photos ext:png;jpg;jpeg`
 - `IMG_????.jpg`
 
 | Term | Meaning |
 | --- | --- |
 | `word`, `"two words"`, `-word` | Name contains it, or does not |
 | `kind:` | video, image, audio, document, archive, code, app, data, other |
-| `ext:` or `*.ext` | Exact extensions, separated by commas |
+| `ext:` or `*.ext` | Exact extensions. Use commas or semicolons for a list |
 | `>` `<` or `size:>` | Size, with B, KB, MB, GB or TB (powers of 1024). Folder sizes include everything inside |
 | `older:` `newer:` | Last change, with d, w, m or y |
-| `type:file` `type:dir` | Files or folders only |
+| `file:` `folder:` | Files or folders only. Also accepts `type:file` and `type:dir` |
+| `audio:` `zip:` `doc:` `exe:` `image:` `pic:` `video:` | File types you can combine with words and other filters |
 | `type:shared` | Files with more than one name (hard links) |
-| `path:` | Inside a folder with this name |
-| `*` `?` | Wildcards match the whole name (`?` is one UTF-8 byte) |
+| `path:` or a term with a backslash | Match the full path. Quote a path that contains spaces |
+| `*` `?` | Wildcards match the whole name or path. `?` matches one Unicode character |
 
-Use lowercase operator names. ASCII matching ignores case. Other characters keep their case. Quick views (Largest files, Old and large, Oldest files, This week, and more in the palette) set the search, sorting and view together. Click a column to sort and click again to reverse.
+Search folds case using Windows Unicode rules. Enter opens the selected result, Ctrl+Enter shows it in Explorer, and Ctrl+C copies its path. The menu also lets you recycle an item after confirmation.
+
+The first search builds a separate local cache in `%LOCALAPPDATA%\Luma\file-search-v1`. This cache holds names and metadata, and works independently of the option to save browsing scans. Later searches can use the cache while drives catch up. Open the drive menu to check coverage. Fixed local NTFS, ReFS and exFAT drives use the same reader. Search skips protected folders, junctions, cloud placeholders and names Windows cannot convert to Unicode. Removable and network drives are excluded. Press F5 in search to recheck the current scope if permissions changed or a file is missing. Restart Luma after attaching a new drive.
 
 ## Keyboard
 Ctrl+K opens the command palette. It runs every view, filter and tool by name, except permanent delete.
@@ -129,7 +134,7 @@ Ctrl+K opens the command palette. It runs every view, filter and tool by name, e
 | Key | Action |
 | --- | --- |
 | Ctrl+F, Ctrl+L | Search, choose a location |
-| Down or Enter in search | Move to the results |
+| Up, Down, Enter in search | Select or open a result |
 | Tab, Shift+Tab, arrows | Reach and use every control, including the map |
 | Shift or Ctrl with arrows or clicks, Ctrl+A | Select several items |
 | Ctrl+E, Ctrl+C, Alt+Enter | Show in Explorer, copy paths, properties |
@@ -204,7 +209,7 @@ Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `
 - The program is not code signed. It loads DLLs from System32 only and needs none that Windows does not have. Luma is independent of WizFile and WizTree.
 
 ## Implementation
-Blood 0.0.22 implements the folder traversal, aggregation, search terms, matching, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`), comparisons (`change.blood`), the cleanup rules (`clean.blood`) and the rules for worktrees (`worktrees.blood`). C owns the window, Win32 enumeration, memory and shell actions. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
+Blood 0.0.22 implements the folder traversal, aggregation, scan filters, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`), comparisons (`change.blood`), the cleanup rules (`clean.blood`) and the rules for worktrees (`worktrees.blood`). C owns the window, Win32 enumeration, memory and shell actions. The search cache uses the SQLite library that comes with Windows. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
 
 ## Building and checking
 Use PowerShell 7, Blood 0.0.22 Windows x64, Clang 21, Visual Studio C++ tools with the Windows SDK, and Python 3, with blood, clang, clang++, lld-link and python on PATH.
