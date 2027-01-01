@@ -857,8 +857,8 @@ static int nativeReadChanges(NativeUpdate *update, U id, const WCHAR *path, int 
     return ok;
 }
 
-static U nativeLeafHash(const char *leaf) {
-    U hash = 2166136261u;
+static U nativeChildHash(U parent, const char *leaf) {
+    U hash = 2166136261u ^ parent * 2654435761u;
     while (*leaf) hash = (hash ^ (BYTE)*leaf++) * 16777619u;
     return hash;
 }
@@ -873,37 +873,27 @@ static int nativeKeys(PackView *view) {
     if (!view->keys) return 0;
     for (U i = 1; i < view->header->count; i++)
         if (view->rows[i].flags & PACK_DIR)
-            view->keys[view->keyCount++] = (PackDirectoryKey){nativeLeafHash(view->names + view->rows[i].offset), i};
+            view->keys[view->keyCount++] = (PackDirectoryKey){
+                nativeChildHash(packParent(view->rows + i), view->names + view->rows[i].offset), i};
     qsort(view->keys, view->keyCount, sizeof(*view->keys), nativeKeyOrder);
     return 1;
 }
-static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, const WCHAR *path) {
-    WCHAR rootBuffer[4], part[300], found[CAP];
-    const WCHAR *root = findRoot(drive, rootBuffer);
-    if (!findCompareName(root, path)) return 0;
-    const WCHAR *separator = wcsrchr(path, '\\');
-    if (!separator || !separator[1]) return UINT32_MAX;
-    int folderChars = (int)(separator - path);
+static U nativeChildFolder(PackView *view, const PackChanges *changes, U parent, const WCHAR *name) {
+    WCHAR folded[300];
+    char exact[1200], utf8[1200], original[1200];
+    if (wcslen(name) >= len(folded) ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, exact, len(exact), NULL, NULL)) return UINT32_MAX;
     for (U i = 0; i < changes->count; i++) {
         const PackChange *edit = changes->latest[i];
-        if (!(edit->flags & PACK_LOG_FOLDER) ||
-            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packChangeName(edit), -1, part, len(part)) ||
-            wcscmp(part, separator + 1)) continue;
-        WCHAR *parent = packFolder(view, edit->parent, drive, found, changes);
-        if (!parent) continue;
-        int chars = (int)wcslen(parent);
-        if (chars && parent[chars - 1] == '\\') chars--;
-        if (chars == folderChars && CompareStringOrdinal(parent, chars, path, folderChars, FALSE) == CSTR_EQUAL)
+        if (edit->parent == parent && (edit->flags & PACK_LOG_FOLDER) && !strcmp(packChangeName(edit), exact))
             return edit->id;
     }
-    WCHAR folded[300];
-    char utf8[1200];
-    if (wcslen(separator + 1) >= len(folded)) return UINT32_MAX;
-    findFold(separator + 1, folded, len(folded));
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, folded, -1, utf8, len(utf8), NULL, NULL))
-        return UINT32_MAX;
+    U dense = packIndexForId(view, parent);
+    findFold(name, folded, len(folded));
+    if (dense >= view->header->count ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, folded, -1, utf8, len(utf8), NULL, NULL)) return UINT32_MAX;
     int hashed = view->keys || nativeKeys(view);
-    U hash = nativeLeafHash(utf8), lo = 0, hi = view->keyCount;
+    U hash = nativeChildHash(dense, utf8), lo = 0, hi = view->keyCount;
     while (lo < hi) {
         U mid = lo + (hi - lo) / 2;
         if (view->keys[mid].hash < hash) lo = mid + 1;
@@ -912,22 +902,16 @@ static U nativeFolderId(PackView *view, const PackChanges *changes, int drive, c
     for (U at = hashed ? lo : 1, count = hashed ? view->keyCount : view->header->count; at < count; at++) {
         if (hashed && view->keys[at].hash != hash) break;
         U i = hashed ? view->keys[at].position : at;
-        char original[1200];
-        if (!(view->rows[i].flags & PACK_DIR) ||
-            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, packName(view, i, original), -1, part, len(part)) ||
-            wcscmp(part, separator + 1)) continue;
+        if (!(view->rows[i].flags & PACK_DIR) || packParent(view->rows + i) != dense ||
+            strcmp(packName(view, i, original), exact)) continue;
         U id = packIdForIndex(view, i);
-        if (packChangesFind(changes, id)) continue;
-        WCHAR *parent = packFolder(view, packIdForIndex(view, packParent(view->rows + i)), drive, found, changes);
-        if (!parent) continue;
-        int chars = (int)wcslen(parent);
-        if (chars && parent[chars - 1] == '\\') chars--;
-        if (chars == folderChars && CompareStringOrdinal(parent, chars, path, folderChars, FALSE) == CSTR_EQUAL)
-            return id;
+        if (!packChangesFind(changes, id)) return id;
     }
     return UINT32_MAX;
 }
 
+// Goes down from the root one name at a time and ends at the nearest folder the list holds, which then lists every
+// missing branch before exposing it. Shortens the path to that folder.
 static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, const PackChanges *changes) {
     WCHAR rootBuffer[4];
     const WCHAR *root = findRoot(drive, rootBuffer);
@@ -938,18 +922,23 @@ static U nativeResolveFolder(int drive, WCHAR *path, PackView *view, const PackC
         return UINT32_MAX;
     }
     if (rootChars == 3 && root[1] == L':') path[0] = root[0];
-    // The nearest indexed ancestor enumerates every missing branch before exposing it.
-    U parent = nativeFolderId(view, changes, drive, path);
-    while (parent == UINT32_MAX) {
-        WCHAR *separator = wcsrchr(path, '\\');
-        if (!separator || (size_t)(separator - path) < rootChars) {
-            path[rootChars] = 0;
-            return 0;
+    U id = 0;
+    WCHAR *name = path + rootChars;
+    if (*name == '\\') name++;
+    while (*name) {
+        WCHAR *end = name + wcscspn(name, L"\\"), separator = *end;
+        *end = 0;
+        U child = nativeChildFolder(view, changes, id, name);
+        if (child == UINT32_MAX) {
+            if (name > path + rootChars) name--;
+            *name = 0;
+            break;
         }
-        *separator = 0;
-        parent = nativeFolderId(view, changes, drive, path);
+        *end = separator;
+        id = child;
+        name = end + !!separator;
     }
-    return parent;
+    return id;
 }
 
 // Loading the log costs milliseconds and flushing it waits for the disk, so one open update takes many folders.
@@ -1068,6 +1057,24 @@ static int nativeNotifyPush(NativeNotices *list, const WCHAR *path, int mode) {
     return 1;
 }
 
+// A full read of a folder holds every change below it that was noted before the read began. A case-sensitive folder
+// can have siblings that differ only in case, so the match is exact.
+static int nativeCovers(const WCHAR *folder, const WCHAR *path) {
+    size_t n = wcslen(folder);
+    return n && !wcsncmp(path, folder, n) && (!path[n] || path[n] == '\\' || folder[n - 1] == '\\');
+}
+static void nativeDropCovered(NativeNotices *list, const WCHAR *folder, int mode) {
+    int kept = 0;
+    for (int i = 0; i < list->count; i++) {
+        NativeNotice target = list->targets[i];
+        if (!(target.mode & ~mode) && nativeCovers(folder, target.path)) {
+            list->pathBytes -= (wcslen(target.path) + 1) * sizeof(WCHAR);
+            free(target.path);
+        } else list->targets[kept++] = target;
+    }
+    list->count = kept;
+}
+
 #include "findjournal.h"
 
 #ifdef NATIVE_NOTIFY_ALIASES
@@ -1176,6 +1183,7 @@ static int nativeApplyNotifications(int drive, NativeNotices *list, PackView *vi
         int result = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ?
             nativeRelist(&update, target.path, target.mode) : NATIVE_UPDATED;
         if (result == NATIVE_UPDATED_UNREADABLE && unread) *unread = 1;
+        if (result == NATIVE_UPDATED && (target.mode & NATIVE_RELIST_DEEP)) nativeDropCovered(list, target.path, target.mode);
         if (!result) {
             DWORD error = GetLastError();
             if (error == ERROR_BUFFER_OVERFLOW) {
@@ -1242,9 +1250,11 @@ static int nativeReplayApply(int drive, FindVolume *volume, PackView *view, Nati
         if (found < 0) replay->unread = 1;
         if (found <= 0 || findStoragePath(path)) continue;
         if (*findTestNativeScope && !findWithin(path, findTestNativeScope)) continue;
+        if (!(target.flags & ~NATIVE_RELIST_DEEP) && nativeCovers(replay->covered, path)) continue;
         int result = nativeRelist(&update, path, target.flags);
         ok = result != 0;
         if (!ok) break;
+        if (result == NATIVE_UPDATED && (target.flags & NATIVE_RELIST_DEEP)) wcscpy(replay->covered, path);
         replay->changed = 1;
         if (result == NATIVE_UPDATED_UNREADABLE) replay->unread = 1;
     }

@@ -401,6 +401,54 @@ static void notificationPressure(void) {
     free(packet);
 }
 
+static void added(NativeNotices *list, const WCHAR *path, int chars) {
+    FILE_NOTIFY_INFORMATION *record = calloc(1, sizeof(*record) + (chars + 2) * sizeof(WCHAR));
+    assert(record);
+    record->Action = FILE_ACTION_ADDED;
+    record->FileNameLength = chars * sizeof(WCHAR);
+    memcpy(record->FileName, path, record->FileNameLength);
+    DWORD bytes = (offsetof(FILE_NOTIFY_INFORMATION, FileName) + record->FileNameLength + 3) & ~3u;
+    assert(nativeQueueNotifications(0, (BYTE *)record, bytes, list, NULL));
+    free(record);
+}
+
+// Unpacking an archive reports every new folder. Reading the first one with everything below it must settle the rest,
+// without touching a neighbour whose name only begins the same way. Folders that share their name with many others, at
+// any depth, must be found at once.
+static void nestedBurst(void) {
+    enum { depth = 400, trees = 6 };
+    directory(L"start-0-next");
+    seed();
+    double took = 0;
+    for (int tree_ = 0; tree_ < trees; tree_++) {
+        NativeNotices list = {0};
+        WCHAR leaf[CAP], neighbour[60], query[60];
+        swprintf(leaf, len(leaf), L"start-%d", tree_);
+        swprintf(neighbour, len(neighbour), L"start-0-next\\neighbour-%d.txt", tree_);
+        directory(leaf);
+        nested(leaf, depth);
+        fileSize(neighbour, 5);
+        added(&list, neighbour, (int)wcslen(neighbour));
+        for (const WCHAR *end = leaf;; end++) {
+            if (*end && *end != '\\') continue;
+            added(&list, leaf, (int)(end - leaf));
+            if (!*end) break;
+        }
+        assert(list.count > depth);
+        int turns = 0;
+        double start = now();
+        for (; list.count; turns++) assert(nativeApplyNotifications(0, &list, &fixtureView, NULL, NULL));
+        took += now() - start;
+        assert(!list.pathBytes && turns <= 6);
+        nativeClearNotices(&list);
+        swprintf(query, len(query), L"path:start-%d depth-proof.txt", tree_);
+        hit(query, 1, NULL, 13);
+        hit(wcschr(neighbour, '\\') + 1, 1, L"\\start-0-next", 5);
+    }
+    wprintf(L"%d nested folders in %.0f ms\n", depth * trees, took);
+    assert(took < 5000);
+}
+
 int wmain(int argc, WCHAR **argv) {
     assert(argc == 3);
     assert(QueryPerformanceFrequency(&hz));
@@ -417,6 +465,7 @@ int wmain(int argc, WCHAR **argv) {
     } else if (!wcscmp(argv[2], L"unreadable")) unreadableFolder();
     else if (!wcscmp(argv[2], L"log-capacity")) logCapacity();
     else if (!wcscmp(argv[2], L"notification-pressure")) notificationPressure();
+    else if (!wcscmp(argv[2], L"nested-burst")) nestedBurst();
     else assert(!"unknown case");
     packClose(&fixtureView);
     packClose(packViews);

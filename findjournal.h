@@ -15,6 +15,7 @@ typedef struct {
     NativeJournalTarget *targets;
     U count, at, capacity;
     int changed, unread;
+    WCHAR covered[CAP]; // The last folder of this batch that was read with everything below it.
 } NativeReplay;
 
 static void nativeReplayClear(NativeReplay *replay) {
@@ -46,6 +47,7 @@ static int nativeJournalRefs(NativeReplay *replay, const BYTE *buffer, DWORD byt
     memcpy(&next, buffer, sizeof(next));
     if (next < 0 || (Q)next <= replay->cursor) return 0;
     replay->count = replay->at = 0;
+    *replay->covered = 0;
     replay->next = (Q)next;
     for (DWORD at = sizeof(USN); at < bytes;) {
         if (bytes - at < sizeof(USN_RECORD_COMMON_HEADER)) return 0;
