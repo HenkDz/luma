@@ -591,7 +591,7 @@ static void sweepSmoke(void) {
         focusResults();
         MUST(focusKey == KEY(K_LIST, 4));
         showAll();
-        MUST(findZone(KEY(K_CMD, CMD_REVIEW))->off && !findZone(KEY(K_CMD, RECYCLE_ITEMS)));
+        MUST(shown(KEY(K_CMD, CMD_REVIEW))->off && !findZone(KEY(K_CMD, RECYCLE_ITEMS)));
         pressKey(VK_HOME, 0, 0);
         MUST(tidyAt == 0 && tidy[0].kind == AT_HEAD);
         pressKey(VK_DOWN, 0, 0);
@@ -625,11 +625,11 @@ static void sweepSmoke(void) {
         tickRow(tidyRow(L"Windows.old")); // Windows keeps this one.
         MUST(ticks.count == 9);
         U k = tidyRow(L"Del\\app-8\\node_modules");
-        speak(findZone(KEY(K_LIST, 4)), s, CAP);
+        speak(shown(KEY(K_LIST, 4)), s, CAP);
         tickRow(k);
         MUST(ticks.count == 8);
         showAll();
-        speak(findZone(KEY(K_CLEAN, 1)), s, CAP);
+        speak(shown(KEY(K_CLEAN, 1)), s, CAP);
         MUST(wcsstr(s, L"npm install") && wcsstr(s, L"Ticked"));
         // The menu offers the same, and never a delete.
         pickOnly(focusId = entry(L"Del\\app-8\\node_modules"));
@@ -690,7 +690,7 @@ static void sweepSmoke(void) {
         db.stale = 1; // A saved scan may be looked at only.
         run(CMD_REVIEW, 0);
         showAll();
-        MUST(!modal() && !sweep.phase && findZone(KEY(K_CMD, CMD_REVIEW))->off);
+        MUST(!modal() && !sweep.phase && shown(KEY(K_CMD, CMD_REVIEW))->off);
         db.stale = 0;
         run(CMD_REVIEW, 0);
         MUST(pop.kind == P_REVIEW && sweep.phase == S_REVIEW && sweep.n == 10 && indexHeld());

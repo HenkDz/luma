@@ -41,6 +41,7 @@
 #endif
 
 #include "store.h"
+#include "journal.h"
 static double scanMs, queryMs, openMs;
 #include "links.h"
 #include "scan.h"
@@ -139,8 +140,10 @@ static void runItem(int i);
 #include "fileindex.h"
 #include "fileresults.h"
 #include "shell.h"
+#include "quick.h"
 #include "renew.h"
 #include "offer.h"
+#include "settings.h"
 #include "control.h"
 
 static DWORD WINAPI work(void *unused) {
@@ -185,6 +188,8 @@ static void request(int fresh) {
     KillTimer(app, 2);
     if (fresh)
         rescan = fresh;
+    if (rescan)
+        forceNext = 0;
     if (rescan && refreshing) { // One scan at a time. renewed() comes back here.
         again = 0;
         stopRefresh();
@@ -425,6 +430,10 @@ static void updateView(void) {
 #include "updatetest.h"
 #include "grovetest.h"
 #include "findtest.h"
+#ifdef LUMA_TEST
+#include "quicktest.h"
+#include "findwalktest.h"
+#endif
 
 // The system draws hint text too dark for this background, so draw it here.
 static LRESULT CALLBACK hintProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR unused) {
@@ -839,6 +848,12 @@ unsigned lens_run(void) {
     int inList = argc > 1 && !wcscmp(argv[argc - 1], L"--list");
     if (inList)
         argc--;
+    if (argc >= 4 && !wcscmp(argv[argc - 2], L"--data") &&
+        (!wcscmp(argv[1], L"--smoke") || !wcscmp(argv[1], L"--million-ui"))) {
+        if (!GetFullPathNameW(argv[argc - 1], 500, dataHome, NULL))
+            return 12;
+        argc -= 2;
+    }
     if (argc == 3 && !wcscmp(argv[1], L"--bench"))
         return bench(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--check"))
@@ -870,15 +885,52 @@ unsigned lens_run(void) {
         testing = 5;
         historyTestStart(argv[2]);
     }
+    neverKeep = testing && testing != 3 && testing != 5;
+    if (testing && !*dataHome) {
+        WCHAR temp[500];
+        DWORD length = GetTempPathW(len(temp), temp);
+        if (!length || length >= len(temp) ||
+            swprintf(dataHome, len(dataHome), L"%lsLuma-test-data-%lu", temp, GetCurrentProcessId()) < 0)
+            return 12;
+    }
 #ifdef LUMA_TEST
     WCHAR watchTrace[128];
     DWORD traceLength = GetEnvironmentVariableW(L"LUMA_TEST_WATCH_TRACE", watchTrace, len(watchTrace));
     if (traceLength && traceLength < len(watchTrace))
         findTestTrace = watchTrace;
+    findTestQueryTimes = GetEnvironmentVariableW(L"LUMA_TEST_QUERY_TIMES", NULL, 0) > 1;
     if (argc == 3 && !wcscmp(argv[1], L"--answers"))
         return answerTest(argv[2]);
+    if (argc == 5 && !wcscmp(argv[1], L"--refresh-check"))
+        return quickTest(argv[2], argv[3], argv[4]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-check"))
         return findCheck(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-pack-seed"))
+        return findPackSeed(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-native"))
+        return findNativeInventory(argv[2]);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-import"))
+        return findPackImport(argv[2], argv[3]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-log-check"))
+        return findLogCheck(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-alias-replay"))
+        return findWalkAlias(argv[2], 0);
+    if (argc == 3 && !wcscmp(argv[1], L"--find-alias-live"))
+        return findWalkAlias(argv[2], 1);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-walk"))
+        return findWalkRandom(argv[2], wcstoul(argv[3], NULL, 10));
+    if (argc == 3 && !wcscmp(argv[1], L"--find-log-probe"))
+        return findLogProbe(argv[2]);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-log-compact") && _wtoi(argv[3]) >= 0 && _wtoi(argv[3]) <= 2)
+        return findLogCompact(argv[2], _wtoi(argv[3]));
+    if (argc == 3 && !wcscmp(argv[1], L"--find-log-watch"))
+        return findLogWatch(argv[2]);
+    if (argc == 4 && !wcscmp(argv[1], L"--find-reliability"))
+        return findReliability(argv[2], argv[3]);
+    if (argc == 5 && !wcscmp(argv[1], L"--find-log-query"))
+        return findLogQuery(argv[2], argv[3], _wtoi(argv[4]));
+    if (argc == 3 && !wcscmp(argv[1], L"--find-probe-drive"))
+        return findProbeDrive(argv[2]);
     if (argc == 3 && !wcscmp(argv[1], L"--find-watch-check"))
         return findWatchCheck(argv[2]);
 #endif
@@ -902,6 +954,10 @@ unsigned lens_run(void) {
             forcedScale = max(100, min(400, percent));
         }
 #ifdef LUMA_TEST
+        if (!wcscmp(argv[i], L"--find-frozen"))
+            findTestFrozen = 1;
+        if (!wcscmp(argv[i], L"--find-native-live"))
+            findTestNativeLive = 1;
         if (!wcscmp(argv[i], L"--rig") && i + 1 < argc)
             readRig(argv[++i]);
 #endif
@@ -924,6 +980,13 @@ unsigned lens_run(void) {
             for (int k = from; forwarded && k <= i; k++)
                 quoteTo(forwarded, k > from && !wcscmp(argv[from], L"--data") ? dataHome : argv[k]);
     }
+#ifdef LUMA_TEST
+    if ((findTestFrozen || findTestNativeLive) && !*dataHome)
+        return 12;
+    if (findTestNativeLive && GetEnvironmentVariableW(L"LUMA_TEST_NATIVE_SCOPE", findTestNativeScope,
+                                                      len(findTestNativeScope)) >= len(findTestNativeScope))
+        return 12;
+#endif
     int inTree = testing < 3 && !inList; // Those two tests begin in the list.
     const WCHAR *cls = testing ? L"LumaSmokeV1" : windowClass;
     up.own = ownVersion();
@@ -937,6 +1000,7 @@ unsigned lens_run(void) {
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    logical = readSizeMeasure();
     INITCOMMONCONTROLSEX ic = {sizeof ic, ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&ic);
     if (!gfxStart())
@@ -968,7 +1032,6 @@ unsigned lens_run(void) {
     setTitle();
     if (testing == 1 && (page != 1 || db.n || busy))
         return 45;
-    neverKeep = testing && testing != 3 && testing != 5;
     if (testing)
         startWith(testing == 2 ? L"." : testing >= 3 ? inBed(L"") : argv[2], SCAN_NOW);
     else if (taking.old) { // The saved scan opens before this version takes over. Without one there is nothing to prove but the window.

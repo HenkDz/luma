@@ -11,6 +11,8 @@ extern U lens_rings(U *, size_t, U *, size_t, U *, size_t);
 extern U lens_paths(U *, size_t, U *, size_t, char *, size_t, Q *, size_t);
 extern Q lens_floor(Q *, size_t, Q);
 #define KEEP_VERSION 1
+#define JOURNAL_VERSION 2         // The inline checkpoint written by earlier 0.13 builds.
+#define CHECKPOINT_STREAM L":Luma-checkpoint"
 #define BLOCK (1u << 20)
 #define SCANS_KEPT 8              // Locations with a full saved scan.
 #define SCANS_BYTES (1ull << 30)  // And their size together.
@@ -125,6 +127,37 @@ static int setKeeping(int on) {
     unlockHome(lock);
     return ok;
 }
+static int writeHomeFile(const WCHAR *tail, const char *text, DWORD bytes) {
+    static volatile LONG serial;
+    WCHAR path[700], temp[700];
+    DWORD n = 0;
+    if (!homeOf(path, len(path), L"") || !makeFolder(path) || !homeOf(path, len(path), tail) ||
+        swprintf(temp, len(temp), L"%ls.%lu-%ld.tmp", path, GetCurrentProcessId(), InterlockedIncrement(&serial)) <= 0)
+        return 0;
+    HANDLE h = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    int ok = WriteFile(h, text, bytes, &n, NULL) && n == bytes && FlushFileBuffers(h);
+    CloseHandle(h);
+    ok = ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok)
+        DeleteFileW(temp);
+    return ok;
+}
+static int readSizeMeasure(void) {
+    WCHAR path[700];
+    const char logicalOn[] = "logical=1\r\n";
+    char text[sizeof logicalOn];
+    DWORD n;
+    if (!homeOf(path, len(path), L"\\display.txt"))
+        return 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return 0;
+    int ok = ReadFile(f, text, sizeof text, &n, NULL) && n == sizeof logicalOn - 1 && !memcmp(text, logicalOn, n);
+    CloseHandle(f);
+    return ok;
+}
 
 // Identity --------------------------------------------------------------------------------
 static int locate(const WCHAR *path, Place *p) {
@@ -205,7 +238,7 @@ static void flushBlock(Writer *w) {
     w->staged = 0;
 }
 static inline void put(Writer *w, const void *p, U n) {
-    while (n) {
+    while (n && w->ok) {
         U part = min(n, BLOCK - w->staged);
         memcpy(w->stage + w->staged, p, part);
         w->staged += part;
@@ -223,30 +256,37 @@ static Q headerHash(const Header *h, const WCHAR *root, const WCHAR *rel) {
     return lens_hash((BYTE *)rel, h->relChars * 2ull, a);
 }
 static int scansPath(WCHAR *out, int cap, const WCHAR *name) {
-    WCHAR tail[120];
-    swprintf(tail, len(tail), L"\\Scans\\%ls", name);
-    return homeOf(out, cap, tail);
+    WCHAR tail[MAX_PATH + 8];
+    return swprintf(tail, len(tail), L"\\Scans\\%ls", name) > 0 && homeOf(out, cap, tail);
 }
-// Starts a temporary file and leaves room for the header.
-static int openWriter(Writer *w, WCHAR *temp, const Header *h, const Place *p, const WCHAR *root, volatile LONG *cancel) {
-    static volatile LONG serial;
-    WCHAR name[80];
+static int beginWriter(Writer *w, const WCHAR *path, Q offset, volatile LONG *cancel) {
     ZeroMemory(w, sizeof *w);
     w->cancel = cancel;
-    if (!homeOf(temp, 700, L"") || !makeFolder(temp) || !homeOf(temp, 700, L"\\Scans") || !makeFolder(temp))
-        return 0;
-    swprintf(name, len(name), L"%016llx-%lu-%ld.tmp", p->key, GetCurrentProcessId(), InterlockedIncrement(&serial));
-    if (!scansPath(temp, 700, name))
-        return 0;
-    w->file = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    w->file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (w->file == INVALID_HANDLE_VALUE)
         return 0;
-    LARGE_INTEGER start = {.QuadPart = sizeof *h + 2ll * (h->rootChars + h->relChars)};
+    LARGE_INTEGER start = {.QuadPart = offset};
     w->stage = malloc(BLOCK);
     w->packed = malloc(BLOCK + 64);
     w->ok = w->stage && w->packed && SetFilePointerEx(w->file, start, NULL, FILE_BEGIN) &&
             CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, NULL, &w->press);
     return 1;
+}
+static void endWriter(Writer *w) {
+    CloseHandle(w->file);
+    if (w->press)
+        CloseCompressor(w->press);
+    free(w->stage);
+    free(w->packed);
+}
+// Starts a temporary file and leaves room for the header.
+static int openWriter(Writer *w, WCHAR *temp, const Header *h, const Place *p, const WCHAR *root, volatile LONG *cancel) {
+    static volatile LONG serial;
+    WCHAR name[80];
+    if (!homeOf(temp, 700, L"") || !makeFolder(temp) || !homeOf(temp, 700, L"\\Scans") || !makeFolder(temp))
+        return 0;
+    swprintf(name, len(name), L"%016llx-%lu-%ld.tmp", p->key, GetCurrentProcessId(), InterlockedIncrement(&serial));
+    return scansPath(temp, 700, name) && beginWriter(w, temp, sizeof *h + 2ull * (h->rootChars + h->relChars), cancel);
 }
 // Finishes the file. On any failure or cancellation the temporary file goes away.
 static int closeWriter(Writer *w, const WCHAR *temp, Header *h, const Place *p, const WCHAR *root) {
@@ -260,11 +300,7 @@ static int closeWriter(Writer *w, const WCHAR *temp, Header *h, const Place *p, 
              WriteFile(w->file, h, sizeof *h, &n, NULL) && n == sizeof *h &&
              WriteFile(w->file, root, h->rootChars * 2, &n, NULL) && n == h->rootChars * 2 &&
              WriteFile(w->file, p->rel, h->relChars * 2, &n, NULL) && n == h->relChars * 2 && FlushFileBuffers(w->file);
-    CloseHandle(w->file);
-    if (w->press)
-        CloseCompressor(w->press);
-    free(w->stage);
-    free(w->packed);
+    endWriter(w);
     if (!ok)
         DeleteFileW(temp);
     return ok;
@@ -277,7 +313,9 @@ static HANDLE openSaved(const WCHAR *path, const char *magic, Header *h, WCHAR *
     if (f == INVALID_HANDLE_VALUE)
         return NULL;
     if (GetFileSizeEx(f, &all) && all.QuadPart > sizeof *h && all.QuadPart < FILE_MOST && ReadFile(f, h, sizeof *h, &n, NULL) &&
-        n == sizeof *h && !memcmp(h->magic, magic, 8) && h->version == KEEP_VERSION && h->bytes == sizeof *h && h->rootChars < CAP &&
+        n == sizeof *h && !memcmp(h->magic, magic, 8) &&
+        (h->version == KEEP_VERSION || (h->version == JOURNAL_VERSION && !memcmp(magic, "LUMASCAN", 8))) &&
+        h->bytes == sizeof *h && h->rootChars < CAP &&
         h->relChars < CAP && h->length == all.QuadPart - sizeof *h - 2ull * (h->rootChars + h->relChars) &&
         ReadFile(f, root, h->rootChars * 2, &n, NULL) && n == h->rootChars * 2 && ReadFile(f, rel, h->relChars * 2, &n, NULL) &&
         n == h->relChars * 2 && h->head == headerHash(h, root, rel) && !h->volume[len(h->volume) - 1]) {
@@ -292,10 +330,10 @@ typedef struct {
     size_t bytes, at;
     DECOMPRESSOR_HANDLE press;
 } Reader;
-static int openReader(Reader *r, HANDLE f, const Header *h) {
+static int openReader(Reader *r, HANDLE f, Q bytes, Q body) {
     DWORD n = 0;
     ZeroMemory(r, sizeof *r);
-    r->bytes = h->length;
+    r->bytes = bytes;
     r->data = VirtualAlloc(NULL, r->bytes + 1, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!r->data || !ReadFile(f, r->data, (DWORD)r->bytes, &n, NULL) || n != r->bytes)
         return 0;
@@ -310,7 +348,7 @@ static int openReader(Reader *r, HANDLE f, const Header *h) {
         hash = lens_hash(r->data + at, part, hash);
         at += part;
     }
-    return hash == h->body && CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, NULL, &r->press);
+    return hash == body && CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, NULL, &r->press);
 }
 static void closeReader(Reader *r) {
     release(r->data);
@@ -374,6 +412,51 @@ static U live(const Index *x, const BYTE *gone) {
     for (U i = 0; gone && i < x->n; i++)
         n -= (gone[i >> 3] >> (i & 7)) & 1;
     return n;
+}
+typedef struct {
+    char magic[8];
+    Q scan, bytes, body;
+} Checkpoint;
+_Static_assert(sizeof(Checkpoint) == 32, "the checkpoint layout is fixed");
+
+static HANDLE openCheckpoint(const WCHAR *path) {
+    WCHAR stream[760];
+    return swprintf(stream, len(stream), L"%ls" CHECKPOINT_STREAM, path) > 0
+        ? CreateFileW(stream, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL)
+        : INVALID_HANDLE_VALUE;
+}
+static Q checkpointBytes(const WCHAR *path) {
+    HANDLE f = openCheckpoint(path);
+    if (f == INVALID_HANDLE_VALUE)
+        return 0;
+    LARGE_INTEGER size = {0};
+    GetFileSizeEx(f, &size);
+    CloseHandle(f);
+    return size.QuadPart;
+}
+// The stream moves and is deleted with the v1 scan, even when an older Luma manages it.
+static void writeCheckpoint(const WCHAR *path, const Header *h, const Index *x, volatile LONG *cancel) {
+    WCHAR stream[760];
+    Writer w;
+    if (swprintf(stream, len(stream), L"%ls" CHECKPOINT_STREAM, path) <= 0 ||
+        !beginWriter(&w, stream, sizeof(Checkpoint), cancel))
+        return; // A save on a filesystem without named streams still opens as a normal v1 scan.
+    Q cursor[] = {x->journal, (Q)x->journalNext, x->issueCount};
+    put(&w, cursor, sizeof cursor);
+    flushBlock(&w);
+    put(&w, x->refs, x->n * 8ull);
+    flushBlock(&w);
+    if (x->issueCount)
+        put(&w, x->issues, x->issueCount * sizeof(*x->issues));
+    flushBlock(&w);
+    Checkpoint c = {.magic = "LUMAUSN1", .scan = h->head, .bytes = w.bytes, .body = w.hash};
+    LARGE_INTEGER zero = {0};
+    DWORD n;
+    int ok = w.ok && !*cancel && SetFilePointerEx(w.file, zero, NULL, FILE_BEGIN) &&
+             WriteFile(w.file, &c, sizeof c, &n, NULL) && n == sizeof c && FlushFileBuffers(w.file);
+    endWriter(&w);
+    if (!ok)
+        DeleteFileW(stream);
 }
 #define SKIP(i) (gone && (gone[(i) >> 3] >> ((i) & 7)) & 1)
 static int writeScan(const Index *x, const BYTE *gone, const Place *p, WCHAR *temp, volatile LONG *cancel) {
@@ -441,7 +524,10 @@ static int writeScan(const Index *x, const BYTE *gone, const Place *p, WCHAR *te
             put(&w, &v, 4);
         }
     release(map);
-    return closeWriter(&w, temp, &h, p, x->root);
+    int ok = closeWriter(&w, temp, &h, p, x->root);
+    if (ok && *h.volume && x->journal && x->refs && h.n == x->n)
+        writeCheckpoint(temp, &h, x, cancel);
+    return ok;
 #undef EACH
 #undef NEW
 }
@@ -451,6 +537,65 @@ static int cloned(const Header *h, const Place *p) {
     DWORD n;
     return *h->volume && *p->volume && _wcsicmp(h->volume, p->volume) &&
            GetVolumePathNamesForVolumeNameW(h->volume, mounts, len(mounts), &n) && *mounts;
+}
+static int readCheckpoint(Reader *r, Index *x, const Header *h) {
+    Q checkpoint[3];
+    if (!take(r, checkpoint, sizeof checkpoint) || !checkpoint[0] || checkpoint[1] > INT64_MAX ||
+        checkpoint[2] > h->n ||
+        !(x->refs = room(h->n * 8ull)) || !take(r, x->refs, h->n * 8ull))
+        return 0;
+    x->journal = checkpoint[0];
+    x->journalNext = (USN)checkpoint[1];
+    x->issueCount = (U)checkpoint[2];
+    if (x->issueCount) {
+        size_t bytes = x->issueCount * sizeof(*x->issues);
+        if (!(x->issues = malloc(bytes)) || !take(r, x->issues, bytes))
+            return 0;
+    }
+    Q links = 0, errors = h->bads;
+    for (U i = 0; i < x->issueCount; i++) {
+        FolderIssue issue = x->issues[i];
+        if (issue.folder >= h->n || !(x->par[issue.folder] & DIR) ||
+            (i && x->issues[i - 1].folder >= issue.folder))
+            return 0;
+        links += issue.links;
+        errors += issue.errors;
+    }
+    if (links != h->links || errors != h->errors)
+        return 0;
+    for (U i = 0; i < h->n; i++)
+        if (!x->refs[i] || (!(x->par[i] & DIR) && x->files[i] && x->refs[i] != x->refs[x->files[i]]))
+            return 0;
+    x->issueCapacity = x->issueCount;
+    return r->at == r->bytes;
+}
+static void forgetCheckpoint(Index *x) {
+    release(x->refs);
+    free(x->issues);
+    x->refs = NULL;
+    x->issues = NULL;
+    x->journal = x->journalNext = 0;
+    x->issueCount = x->issueCapacity = 0;
+}
+static void loadCheckpoint(const WCHAR *path, Index *x, const Header *h) {
+    HANDLE f = openCheckpoint(path);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    Checkpoint c;
+    LARGE_INTEGER all;
+    DWORD n;
+    Reader r = {0};
+    Q raw = h->n * (8ull + sizeof(FolderIssue));
+    Q most = raw + 3 * sizeof(Q) + 4 * (3 + raw / BLOCK);
+    // The base header hash includes the full scan checksum, volume, location and scan time.
+    int ok = GetFileSizeEx(f, &all) && all.QuadPart > sizeof c && all.QuadPart < FILE_MOST &&
+             ReadFile(f, &c, sizeof c, &n, NULL) && n == sizeof c && !memcmp(c.magic, "LUMAUSN1", 8) &&
+             c.scan == h->head && c.bytes == all.QuadPart - sizeof c && c.bytes <= most &&
+             openReader(&r, f, c.bytes, c.body) && readCheckpoint(&r, x, h);
+    CloseHandle(f);
+    closeReader(&r);
+    if (!ok)
+        forgetCheckpoint(x);
 }
 // Fills x from a saved scan of this very place. x must be empty except for its root.
 static int readScan(const WCHAR *path, const Place *p, Index *x) {
@@ -467,7 +612,7 @@ static int readScan(const WCHAR *path, const Place *p, Index *x) {
     U *group = NULL;
     // Nothing packs better than 1 in 400, so a tiny file cannot claim a huge scan.
     if (h.key != p->key || h.serial != p->serial || _wcsicmp(rel, p->rel) || cloned(&h, p) || !h.whole || !h.n || h.n > MAXN || h.bads > h.n ||
-        h.used < h.n || h.used > 0xfffe0000u || (h.n * 34ull + h.used) / 400 > h.length || !openReader(&r, f, &h))
+        h.used < h.n || h.used > 0xfffe0000u || (h.n * 34ull + h.used) / 400 > h.length || !openReader(&r, f, h.length, h.body))
         goto done;
     size_t n = h.n;
     x->par = room(n * 4);
@@ -484,13 +629,15 @@ static int readScan(const WCHAR *path, const Place *p, Index *x) {
         goto done;
     if (!take(&r, x->par, n * 4) || !take(&r, lengths, n * 2) || !lens_offsets(lengths, n, x->off, n + 1, h.used) ||
         !take(&r, x->pool, h.used) || !take(&r, x->size, n * 8) || !take(&r, x->disk, n * 8) || !take(&r, x->when, n * 4) ||
-        !take(&r, group, n * 4) || !take(&r, x->bad, h.bads * 4ull) || r.at != r.bytes ||
+        !take(&r, group, n * 4) || !take(&r, x->bad, h.bads * 4ull) ||
         lens_check(x->par, n, x->off, n + 1, x->pool, h.used, x->size, n, x->disk, n, 1, lengths, n) ||
         !lens_rings(x->par, n, group, n, x->files, n))
         goto done;
     for (U i = 0; i < h.bads; i++)
         if (x->bad[i] >= n || !(x->par[x->bad[i]] & DIR))
             goto done;
+    if (h.version == JOURNAL_VERSION ? !readCheckpoint(&r, x, &h) : r.at != r.bytes)
+        goto done;
     x->n = x->capacity = h.n;
     x->used = x->committed = h.used;
     x->bads = h.bads;
@@ -501,6 +648,12 @@ static int readScan(const WCHAR *path, const Place *p, Index *x) {
     x->key = h.key;
     addUp(x);
     ok = x->disk[0] == h.disk && x->size[0] == h.size && x->files[0] == h.files;
+    if (ok) {
+        if (!*h.volume || _wcsicmp(h.volume, p->volume))
+            forgetCheckpoint(x);
+        else if (h.version == KEEP_VERSION)
+            loadCheckpoint(path, x, &h);
+    }
 done:
     CloseHandle(f);
     closeReader(&r);
@@ -609,7 +762,8 @@ static int readPast(const WCHAR *path, Q key, Past *a) {
     size_t n = h->n;
     unsigned short *lengths = NULL;
     int ok = 0;
-    if (h->key == key && n && n <= PAST_ITEMS + 1 && h->used >= n && h->used <= n * 1024 && h->bads <= PAST_GAPS && openReader(&r, f, h)) {
+    if (h->key == key && n && n <= PAST_ITEMS + 1 && h->used >= n && h->used <= n * 1024 && h->bads <= PAST_GAPS &&
+        openReader(&r, f, h->length, h->body)) {
         a->par = room(n * 4);
         a->off = room(n * 4 + 4);
         a->files = room(n * 4);
@@ -667,6 +821,8 @@ static int listSaved(const WCHAR *pattern, const char *magic, Q key, Saved *out,
         wcscpy(s.name, d.cFileName);
         lstrcpynW(s.root, root, len(s.root));
         s.bytes = (Q)d.nFileSizeHigh << 32 | d.nFileSizeLow;
+        if (clean && s.h.version == KEEP_VERSION && !memcmp(magic, "LUMASCAN", 8))
+            s.bytes += checkpointBytes(path);
         int at = n < cap ? n++ : cap;
         while (at && out[at - 1].h.born < s.h.born) {
             if (at < cap)
@@ -795,8 +951,7 @@ static int deleteSaved(void) {
             do {
                 const WCHAR *dot = wcsrchr(d.cFileName, '.');
                 if (dot && (!wcscmp(dot, L".luma") || !wcscmp(dot, L".past") || !wcscmp(dot, L".tmp"))) {
-                    scansPath(one, len(one), d.cFileName);
-                    left += !DeleteFileW(one);
+                    left += !scansPath(one, len(one), d.cFileName) || !DeleteFileW(one);
                 }
             } while (FindNextFileW(f, &d));
             FindClose(f);
@@ -822,7 +977,11 @@ static int storedNow(int *files, Q *sum) {
         if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             continue;
         const WCHAR *dot = wcsrchr(d.cFileName, '.');
-        places += dot && !wcscmp(dot, L".luma");
+        if (dot && !wcscmp(dot, L".luma")) {
+            places++;
+            if (scansPath(path, len(path), d.cFileName))
+                *sum += checkpointBytes(path);
+        }
         ++*files;
         *sum += (Q)d.nFileSizeHigh << 32 | d.nFileSizeLow;
     } while (FindNextFileW(f, &d));

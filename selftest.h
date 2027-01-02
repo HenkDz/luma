@@ -8,6 +8,14 @@ static void check(int ok, int code) {
         ExitProcess(code);
     }
 }
+// Something that has to be on screen. Without this, a missing control would end the test in a crash that names nothing.
+static const Zone *shown(U key) {
+    const Zone *z = findZone(key);
+    if (!z)
+        printf("not on screen: %u/%u\n", KIND(key), ARG(key));
+    check(z != NULL, 99);
+    return z;
+}
 static void drawNow(void) {
     RECT r;
     GetClientRect(app, &r);
@@ -87,6 +95,25 @@ static void resizeSmoke(void) {
                 n++;
             }
         }
+        // However long the path and narrow the window, the age of the results stays on screen.
+        WCHAR root[CAP];
+        wcscpy(root, db.root);
+        wcscpy(db.root, L"C:\\");
+        for (int k = 0; k < 20; k++)
+            wcscat(db.root, L"A long folder\\");
+        for (int k = 0; k < len(widths); k++)
+            for (int fresh_ = 0; fresh_ < 2; fresh_++) {
+                SetWindowPos(app, NULL, 0, 0, D(widths[k]), D(860), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                up.state = fresh_ ? UP_OFFER : UP_IDLE;
+                drawNow();
+                checkZones();
+                const Zone *age = shown(KEY(K_FACT, 5));
+                if (k == 7)
+                    printf("age: %.0f wide with offer %d at scale %d\n", wide(age->box) * 96 / dpi, fresh_, dpi);
+                check(grip() >= 80, 98);
+            }
+        wcscpy(db.root, root);
+        up.state = UP_OFFER;
         for (int k = 0; k < len(widths); k++) // The start screen, with and without something new.
             for (int fresh_ = 0; fresh_ < 2; fresh_++) {
                 SetWindowPos(app, NULL, 0, 0, D(widths[k]), D(k & 1 ? 540 : 860), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -116,10 +143,37 @@ static void dialogSmoke(void) {
     check(yes->danger == (batch.command == ERASE_ITEMS || pop.danger), 91);
     drawNow();
     checkZones();
-    speak(findZone(KEY(K_POPUP, 0)), name, len(name));
+    speak(shown(KEY(K_POPUP, 0)), name, len(name));
     check(wcsstr(name, L"item") != NULL, 92);
     cancelPopup();
     check(!pop.kind && !batch.ids, 93);
+}
+static void settingsSmoke(void) {
+    RECT box;
+    GetWindowRect(app, &box);
+    int oldDpi = dpi, scales[] = {96, 120, 144, 192};
+    for (int i = 0; i < len(scales); i++) {
+        dpi = scales[i];
+        applyScale();
+        SetWindowPos(app, NULL, 0, 0, D(820), D(535), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        check(pressKey(VK_OEM_COMMA, CTRL, 0) && settingsOpen, 101);
+        for (int j = 0; j < SET_SECTIONS; j++) {
+            run(CMD_SETTINGS_SECTION, j);
+            drawNow();
+            checkZones();
+            check(findZone(KEY(K_CMD, CMD_SETTINGS_BACK)) && !IsWindowVisible(edit), 102);
+        }
+        check(pressKey(VK_ESCAPE, 0, 0) && !settingsOpen, 103);
+        run(CMD_UPDATES, 0);
+        check(settingsSection == SET_UPDATES, 104);
+        run(CMD_SETTINGS_BACK, 0);
+    }
+    dpi = oldDpi;
+    applyScale();
+    SetWindowPos(app, NULL, box.left, box.top, box.right - box.left, box.bottom - box.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    layout();
+    drawNow();
+    puts("Settings layout and keyboard OK at 100, 125, 150 and 200 percent");
 }
 static void selectRow(U row, int how) { setCursor(row, how, 0); }
 static U rowOf(U id) {
@@ -237,6 +291,7 @@ static void smoke(void) {
         check(!db.errors && db.hits && db.files[0] == 10000, 31);
         check(db.when[0] > 0 && db.when[0] <= clockNow() + 1, 30);
         resizeSmoke();
+        settingsSmoke();
         popupSmoke();
         printf("mode=%s window initial: %u entries, %.2f ms\n", tree ? "tree" : "list", db.n, scanMs);
         check(db.hits == (tree ? 101 : 10100), 39);

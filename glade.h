@@ -591,10 +591,14 @@ static void askMark(U level) {
     announce(KEY(K_ITEM, 0));
 }
 static void changeMark(int add_) {
-    if (!mark_.repo || grove.phase != GROVE_DONE || groveBusy() || fellHolds() || busy)
+    if (!mark_.repo || groveBusy() || fellHolds() || busy || (!settingsOpen && grove.phase != GROVE_DONE))
         return;
     if (!changeSaid(mark_.repo, mark_.path, add_)) {
         say(vows.bad ? L"Luma cannot read its list of folders, so it leaves it as it is." : vows.n == SAID_MOST ? L"There are 80 rules already. Remove one first." : L"The rule could not be saved. Nothing was changed.");
+        return;
+    }
+    if (grove.phase != GROVE_DONE) {
+        say(L"Rule removed.");
         return;
     }
     glade.back = glade.sel;
@@ -610,8 +614,10 @@ static void changeMark(int add_) {
 }
 static void listMarks(void) {
     WCHAR label[260];
-    if (view != V_TREES)
+    if (!settingsOpen && view != V_TREES)
         return;
+    if (settingsOpen && !groveBusy() && !fellHolds())
+        readSaid();
     if (!vows.n) {
         say(vows.bad ? L"Luma cannot read its list of folders." : L"No folder is marked. Choose an ignored folder of a worktree to mark one.");
         return;
@@ -620,7 +626,8 @@ static void listMarks(void) {
     openPopup(P_MENU, z ? z->box : (Box){glade.body.l + F(20), glade.body.t, glade.body.l + F(20), glade.body.t});
     addHead(L"Folders that can be made again. Choose one to remove its rule");
     for (U i = 0; i < vows.n; i++)
-        addItem(CMD_SAID_DROP, i, L"\xe74d", saidWhere(i, label, len(label)), NULL)->off = grove.phase != GROVE_DONE;
+        addItem(CMD_SAID_DROP, i, L"\xe74d", saidWhere(i, label, len(label)), NULL)->off =
+            settingsOpen ? groveBusy() || fellHolds() || busy : grove.phase != GROVE_DONE;
     pop.cur = 1;
 }
 static void treeMenu(POINT p) {

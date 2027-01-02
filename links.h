@@ -4,9 +4,9 @@
 extern U lens_first(U *, size_t, U *, size_t, char *, size_t, U, U);
 extern U lens_charge(U *, size_t, U *, size_t, char *, size_t, U *, size_t, Q *, size_t);
 extern Q lens_allocated(U *, size_t, Q *, size_t);
-enum { NO_LINKS, NARROW, WIDE };
+enum { NO_LINKS, NARROW, WIDE, NTFS_REFS };
 static struct { // Lives during one scan, under the scanner's gate.
-    int mode;
+    int mode, failed;
     U *slots, mask, used; // Hash table of entry + 1.
     Q *wide;              // Full file IDs where 32 bits are not enough.
     U ready;              // Entries of wide that have memory.
@@ -42,7 +42,9 @@ static Q foldId(const FILE_ID_128 *id) {
     h = part[0] ^ h ^ (h >> 31);
     return h ? h : 1;
 }
-static Q nameKey(const Index *x, U id) { return names.wide ? names.wide[id] : x->files[id]; }
+static Q nameKey(const Index *x, U id) {
+    return names.mode == NTFS_REFS ? x->refs[id] : names.wide ? names.wide[id] : x->files[id];
+}
 static U slotOf(Q key) { return (U)((key * 0x9e3779b97f4a7c15ull) >> 32) & names.mask; }
 static int growNames(const Index *x) {
     U n = names.slots ? (names.mask + 1) * 2 : 1u << 16;
@@ -67,26 +69,34 @@ static int noteName(Index *x, U id, Q key) {
     if (!key)
         return 0;
     if (names.mode == WIDE) {
-        if (!names.wide && !(names.wide = reserve(MAXN * 8ull)))
+        if (!names.wide && !(names.wide = reserve(MAXN * 8ull))) {
+            names.failed = 1;
             return 0;
+        }
         while (names.ready <= id) {
-            if (!commit(names.wide, (size_t)names.ready * 8, ((size_t)names.ready + 65536) * 8))
+            if (!commit(names.wide, (size_t)names.ready * 8, ((size_t)names.ready + 65536) * 8)) {
+                names.failed = 1;
                 return 0;
+            }
             names.ready += 65536;
         }
         names.wide[id] = key;
-    } else
+    } else if (names.mode == NARROW)
         x->files[id] = (U)key;
-    if ((!names.slots || names.used + names.used / 3 >= names.mask) && !growNames(x))
+    if ((!names.slots || names.used + names.used / 3 >= names.mask) && !growNames(x)) {
+        names.failed = 1;
         return 0;
+    }
     U at = slotOf(key);
     for (; names.slots[at]; at = (at + 1) & names.mask)
         if (nameKey(x, names.slots[at] - 1) == key) {
             if (names.count == names.room) {
                 U room = names.room ? names.room * 2 : 1024;
                 U *more = realloc(names.pairs, (size_t)room * 8);
-                if (!more)
+                if (!more) {
+                    names.failed = 1;
                     return 0;
+                }
                 names.pairs = more;
                 names.room = room;
             }

@@ -71,6 +71,8 @@ static U extKey(U id, char *out) { return extIn(&db, id, out); }
 static int familyOf(const char *ext) {
     char word[20];
     size_t n = strlen(ext);
+    if (!n || n > sizeof(word) - 3 || strchr(ext, ' '))
+        return OTHER;
     word[0] = word[n + 1] = ' ';
     memcpy(word + 1, ext, n);
     word[n + 2] = 0;

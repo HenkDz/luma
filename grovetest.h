@@ -1229,7 +1229,7 @@ static void pageProjects(void) { // The same list by project.
             MUST(grove.tree[glade.row[i].tree].repo == grove.repo + glade.row[i].group);
     }
     MUST(heads == 2 && main_ != side && headOf(L"safe-05") == main_ && headOf(L"gone") == main_ && headOf(L"side-safe") == side);
-    MUST(findZone(KEY(K_CMD, CMD_TREES_TIDY)) && !findZone(KEY(K_CMD, CMD_TREES_TIDY))->off); // It moved to the top.
+    MUST(findZone(KEY(K_CMD, CMD_TREES_TIDY)) && !shown(KEY(K_CMD, CMD_TREES_TIDY))->off); // It moved to the top.
     pageSizes();
     // The tick of a project takes its safe ones, never those that need force, and leaves other projects alone.
     tickTree(headOf(L"side-new"));
@@ -1268,7 +1268,7 @@ static void pageSmoke(void) {
         needTrees();
         pageLooks();
         MUST(grove.n == 20 && glade.rows == 24 && !glade.ticks); // Nothing is ticked by itself.
-        MUST(findZone(KEY(K_CMD, CMD_TREES_REMOVE))->off && findZone(KEY(K_CMD, CMD_TREES_FORCE))->off);
+        MUST(shown(KEY(K_CMD, CMD_TREES_REMOVE))->off && shown(KEY(K_CMD, CMD_TREES_FORCE))->off);
         pageSizes();
         glade.scroll = 0;
         drawNow();
@@ -1290,7 +1290,7 @@ static void pageSmoke(void) {
             pressKey(VK_DELETE, 0, 0);
             MUST(pop.kind == P_FELL && fell.kind == AX_REMOVE && fell.n == 15 && !pop.cur && pop.item[0].cmd == CMD_FELL_END && indexHeld());
             pageSizes();
-            speak(findZone(KEY(K_POPUP, 0)), name, len(name));
+            speak(shown(KEY(K_POPUP, 0)), name, len(name));
             MUST(wcsstr(name, L"Remove 15 worktrees?") && wcsstr(name, L"keeps their branches"));
             if (!i)
                 dragBar(SL_FELL, &fell.scroll); // The question stays open.
@@ -1374,7 +1374,7 @@ static void pageSmoke(void) {
         pageLooks();
         pickGlade(rowOfTree(L"side-new"));
         pageLooks();
-        MUST(findZone(KEY(K_CMD, CMD_SAID_MENU)) && !findZone(KEY(K_CMD, CMD_SAID_LIST)) && findZone(KEY(K_CMD, CMD_TREES_SLIMS))->off);
+        MUST(findZone(KEY(K_CMD, CMD_SAID_MENU)) && !findZone(KEY(K_CMD, CMD_SAID_LIST)) && shown(KEY(K_CMD, CMD_TREES_SLIMS))->off);
         pageSizes();
         activate(KEY(K_CMD, CMD_SAID_MENU));
         MUST(pop.kind == P_MENU && pop.count == 3 && !wcscmp(pop.item[1].label, L"scratch\\cache") && !wcscmp(pop.item[2].label, L"scratch"));
@@ -1395,7 +1395,7 @@ static void pageSmoke(void) {
         tickTree(rowOfTree(L"side-new"));
         tickTree(rowOfTree(L"locked"));
         drawNow();
-        MUST(glade.slims == 1 && !findZone(KEY(K_CMD, CMD_TREES_SLIMS))->off);
+        MUST(glade.slims == 1 && !shown(KEY(K_CMD, CMD_TREES_SLIMS))->off);
         run(CMD_TREES_CLEAR, 0);
         run(CMD_TREES_LEAN, 0);
         MUST(glade.ticks == 1 && treeAt(L"side-new")->ticked);
@@ -1403,11 +1403,11 @@ static void pageSmoke(void) {
         activate(KEY(K_CMD, CMD_TREES_SLIMS));
         MUST(pop.kind == P_FELL && fell.kind == AX_SLIM && fell.n == 2 && !pop.cur && !pop.item[1].off && !needsWord());
         drawNow();
-        speak(findZone(KEY(K_POPUP, 0)), name, len(name));
+        speak(shown(KEY(K_POPUP, 0)), name, len(name));
         MUST(wcsstr(name, L"Slim 1 worktree?") && wcsstr(name, L"1 ticked one is left alone"));
         pageSizes();
         pageRuns();
-        speak(findZone(KEY(K_POPUP, 0)), name, len(name));
+        speak(shown(KEY(K_POPUP, 0)), name, len(name));
         MUST(wcsstr(name, L"Slimmed 1 worktree") && wcsstr(name, L"1 skipped"));
         MUST(!there(L"side-new\\node_modules") && there(L"side-new\\new.txt") && there(L"side-new\\scratch\\cache\\.env") && there(L"locked\\a.txt"));
         MUST(!glade.ticks);

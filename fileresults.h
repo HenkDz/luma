@@ -43,10 +43,19 @@ static void findQueue(int resetPosition) {
         return;
     }
     findStart();
-    if (!findWake || !findReader || !findWriter)
+    if (!findWake || !findReader)
+        return;
+    if (!findWriter
+#ifdef LUMA_TEST
+        && !findTestFrozen
+#endif
+    )
         return;
     AcquireSRWLockExclusive(&findGate);
     findJob.serial = InterlockedIncrement(&findSerial);
+#ifdef LUMA_TEST
+    findJob.submitted = now();
+#endif
     findJob.drive = findDrive;
     findJob.order = findOrder;
     findJob.reverse = findReverse;
@@ -96,6 +105,10 @@ static void findDone(FindPage *p) {
         findRefreshAfter(500);
         return;
     }
+#ifdef LUMA_TEST
+    if (findTestQueryTimes)
+        fprintf(stderr, "query %ld handoff %.2f total %.2f\n", p->serial, now() - p->finished, now() - p->submitted);
+#endif
     if (findResults && findAt < findResults->count)
         for (int i = 0; i < p->count; i++) {
             const FindRow *old = findResults->row + findAt;
@@ -116,7 +129,7 @@ static void findQuit(void) {
         return;
     InterlockedExchange(&findClosing, 1);
     SetEvent(findWake);
-    HANDLE threads[] = {findReader, findWriter};
+    HANDLE threads[] = {findReader, findWriter, findPacker};
     for (int i = 0; i < len(threads); i++)
         if (threads[i]) {
             WaitForSingleObject(threads[i], INFINITE);
@@ -135,6 +148,8 @@ static const WCHAR *findStateText(int state) {
     case FIND_SAVED: return L"Checking changes";
     case FIND_READY: return L"Ready";
     case FIND_PARTIAL: return L"Some items skipped";
+    case FIND_OBSERVING: return L"Using shared cache";
+    case FIND_RETRYING: return L"Using saved results, retrying";
     default: return L"Could not read";
     }
 }
@@ -155,8 +170,13 @@ static void findScopeMenu(Box anchor) {
                 continue;
             swprintf(label, len(label), L"%c:  %ls", 'A' + i,
                      type_ == DRIVE_REMOVABLE ? L"Removable, excluded" :
-                     findRepair[i] && findState[i] != FIND_ERROR ? L"Recovering missed changes" : findStateText(findState[i]));
-            if (!findRepair[i] && findState[i] == FIND_PARTIAL && findUnread[i] > 0)
+                     nativeListing[i] && findSearchable[i] ? L"Relisting files" :
+                     findRepair[i] && findState[i] != FIND_ERROR && findState[i] != FIND_RETRYING ?
+                         L"Recovering missed changes" : findStateText(findState[i]));
+            if (findState[i] == FIND_BUILDING && findEntryCount[i] > 0) {
+                WCHAR total[40];
+                swprintf(label, len(label), L"%c: %ls entries listed", 'A' + i, countText((U)findEntryCount[i], total));
+            } else if (!findRepair[i] && findState[i] == FIND_PARTIAL && findUnread[i] > 0)
                 swprintf(label, len(label), L"%c:  %ld folders unreadable", 'A' + i, findUnread[i]);
             else if (findState[i] == FIND_READY && findUncertain[i])
                 swprintf(label, len(label), L"%c:  Saved details may be old", 'A' + i);
@@ -351,18 +371,26 @@ static void drawFindRows(Box b) {
     float label = b.l + F(14), y = b.t + F(30), right = b.r - F(14);
     WCHAR status[300] = L"", s[180], count[40];
     int ready = 0, indexing = 0, blocked = 0, checking = 0, uncertain = 0, repairing = 0;
+    U entries = 0;
+    int relisting = 0;
     for (int i = 0; i < 26; i++)
         if ((findMask & (1u << i)) && (findDrive < 0 || findDrive == i)) {
             int state = findState[i];
-            ready |= state >= FIND_BUILDING && state <= FIND_PARTIAL;
+            ready |= findUsesPacked() ? !!findSearchable[i] : state >= FIND_BUILDING && state <= FIND_PARTIAL;
             indexing |= state == FIND_QUEUED || state == FIND_BUILDING;
-            checking |= state == FIND_SAVED;
+            if (state == FIND_BUILDING) entries += (U)findEntryCount[i];
+            checking |= state == FIND_SAVED || state == FIND_RETRYING;
+            relisting |= nativeListing[i] && findSearchable[i];
             repairing |= findRepair[i] && state != FIND_ERROR;
             blocked |= state == FIND_PARTIAL || state == FIND_ERROR;
             uncertain |= findUncertain[i];
         }
-    if (repairing)
+    if (relisting)
+        wcscpy(status, L"Recovering missed changes. Relisting a drive while saved results stay available.");
+    else if (repairing)
         wcscpy(status, L"Recovering missed changes. Some results may be out of date.");
+    else if (indexing && entries)
+        swprintf(status, len(status), L"Indexing drives. %ls entries listed on drives still building.", countText(entries, count));
     else if (indexing || checking)
         wcscpy(status, indexing ? L"Indexing drives. More results will appear." : L"Checking for changes. Saved results are available.");
     if (blocked && uncertain && !*status)
@@ -387,6 +415,10 @@ static void drawFindRows(Box b) {
         wcscpy(s, L"Searching…");
     else if (findResults && findResults->error)
         swprintf(s, len(s), L"%d shown · Some results could not be read", n);
+    else if (findResults && findResults->totalKnown && (findResults->more || findResults->back)) {
+        WCHAR all[40];
+        swprintf(s, len(s), L"%ls matches · %ls shown", countText((U)findResults->total, all), countText(n, count));
+    }
     else
         swprintf(s, len(s), findResults && (findResults->more || findResults->back) ? L"%ls shown" :
                  n == 1 ? L"%ls match" : L"%ls matches", countText(n, count));

@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 here = Path(__file__).resolve().parent
 k = ctypes.WinDLL('kernel32', use_last_error=True)
+no_journal = bool(os.environ.get('LUMA_TEST_NO_JOURNAL'))
 
 def own_desktop():
     """Runs this script again on a new desktop. What it starts stays there."""
@@ -325,6 +326,20 @@ def update():
     h.run(IDLE)
     assert 'watched' in h.log()
 @case
+def update_lock_busy():
+    """Luma takes the update lock for a moment of its own after a start. An update asked for right then waits for it."""
+    h = Home('update_lock_busy', Release())
+    k.CreateMutexW.restype = w.HANDLE
+    lock = w.HANDLE(k.CreateMutexW(None, True, f'Local\\Luma-update-{h.release.port}'))
+    p = h.start(UPDATE)
+    try:
+        h.wait('offer 1.1.0')
+        time.sleep(.4)
+    finally:
+        k.ReleaseMutex(lock); k.CloseHandle(lock)
+    h.wait('homeless=0')
+    assert h.now() == 'new' and p.wait(30) == 0
+@case
 def update_with_folder():
     h = Home('update_with_folder', Release()); updates(h, h.tree)
 @case
@@ -417,7 +432,8 @@ def published():
     """The real Luma.exe knows none of the options above and makes no connection when the answer is no."""
     r = Release()
     h = Home('published', r, choice='check=0\r\n')
-    p = subprocess.Popen([here / 'Luma.exe', '--data', str(h.data), '--rig', f'port={r.port},quick=1,act=1', str(h.tree)])
+    location = [] if no_journal else [str(h.tree)]
+    p = subprocess.Popen([here / 'Luma.exe', '--data', str(h.data), '--rig', f'port={r.port},quick=1,act=1', *location])
     try:
         time.sleep(4)
         assert p.poll() is None and not r.seen and not (h.data / 'rig.log').exists()
@@ -454,7 +470,9 @@ def packaged():
     h = Home('packaged', r)
     installed = stamped('packaged-old.exe', '0.0.1')
     h.exe.write_bytes(installed)
-    p = h.start(UPDATE, h.tree, plain=1)
+    # The release executable ignores test flags. A blank start never queries a volume journal.
+    location = [] if no_journal else [h.tree]
+    p = h.start(UPDATE, *location, plain=1)
     assert p.wait(30) == 0
     for i in range(100):
         if h.read() == program: break

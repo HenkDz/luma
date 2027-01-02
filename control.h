@@ -37,7 +37,8 @@ static void focusResults(void) {
     redraw();
 }
 static void setTitle(void) {
-    SetWindowTextW(app, page == 2   ? L"Luma - Scanning"
+    SetWindowTextW(app, settingsOpen ? L"Luma - Settings"
+                        : page == 2 ? L"Luma - Scanning"
                         : page == 3 ? L"Luma - Opening"
                         : page == 1 ? L"Luma - Choose a drive"
                         : view == V_TREE ? L"Luma - Folder tree"
@@ -199,6 +200,36 @@ static void run(U cmd, U arg) {
         return;
     }
     switch (cmd) {
+    case CMD_SETTINGS:
+    case CMD_UPDATES:
+        if (pop.kind == P_UPDATE)
+            run(CMD_UPDATE_LATER, 0);
+        openPreferences(cmd == CMD_UPDATES || !settingsOpen ? SET_UPDATES : settingsSection);
+        break;
+    case CMD_SETTINGS_SECTION:
+        if (arg < SET_SECTIONS) {
+            settingsDrives = 0;
+            openPreferences(arg);
+        }
+        break;
+    case CMD_SETTINGS_DRIVES:
+        settingsDrives = max(0, settingsDrives + (arg ? settingsDrivePage : -settingsDrivePage));
+        redraw();
+        break;
+    case CMD_SETTINGS_BACK:
+        settingsOpen = 0;
+        layout();
+        setTitle();
+        SetFocus(settingsBack == 1 && IsWindowVisible(edit) ? edit : app);
+        focusKey = settingsBack == 1 ? 0 : settingsBack;
+        announce(focusKey);
+        redraw();
+        break;
+    case CMD_PROJECT_PAGE:
+    case CMD_RELEASE_NOTES:
+        ShellExecuteW(app, L"open", cmd == CMD_PROJECT_PAGE ? L"https://github.com/HenkDz/luma" :
+                     L"https://github.com/HenkDz/luma/releases", NULL, NULL, SW_SHOWNORMAL);
+        break;
     case CMD_VIEW_TREE:
     case CMD_VIEW_MAP:
     case CMD_VIEW_LIST:
@@ -301,6 +332,15 @@ static void run(U cmd, U arg) {
     case CMD_RESCAN:
         refreshNow();
         break;
+    case CMD_RESCAN_ALL:
+        if (refreshing) {
+            forceNext = again = 1;
+            stopRefresh();
+        } else if (!busy && db.n) {
+            forceNext = !!(db.key && !db.stopped && !db.limited && !page);
+            refreshNow();
+        }
+        break;
     case CMD_MARKS:
         if (idle && pastCount) {
             marks = !marks;
@@ -335,6 +375,8 @@ static void run(U cmd, U arg) {
     case CMD_KEEP_ON:
     case CMD_KEEP_OFF:
         chooseKeeping(cmd == CMD_KEEP_ON);
+        if (settingsOpen)
+            *(modal() ? &pop.back : &focusKey) = KEY(K_CMD, keepingNow == KEEP_ON ? CMD_KEEP_OFF : CMD_KEEP_ON);
         break;
     case CMD_DELETE_SAVED:
         askToDeleteSaved();
@@ -342,12 +384,14 @@ static void run(U cmd, U arg) {
     case CMD_DELETE_ALL:
         deleteAllSaved();
         break;
-    case CMD_UPDATES:
-        openUpdates();
-        break;
     case CMD_UPDATES_ON:
     case CMD_UPDATES_OFF:
         chooseUpdates(cmd == CMD_UPDATES_ON);
+        if (settingsOpen) {
+            Choice c;
+            readChoice(&c);
+            *(modal() ? &pop.back : &focusKey) = KEY(K_CMD, c.check == KEEP_ON ? CMD_UPDATES_OFF : CMD_UPDATES_ON);
+        }
         break;
     case CMD_UPDATE_CHECK:
         checkForUpdates(0);
@@ -384,11 +428,18 @@ static void run(U cmd, U arg) {
             stopRefresh();
         break;
     case CMD_UNITS:
-        if (idle) {
-            logical = !logical;
+        if (idle || settingsOpen) {
+            int next = settingsOpen ? arg != 0 : !logical;
+            if (logical == next)
+                break;
+            logical = next;
             mapDirty = typesDirty = 1;
-            say(logical ? L"Showing logical file sizes" : L"Showing space used on disk");
-            request(0);
+            if (writeHomeFile(L"\\display.txt", logical ? "logical=1\r\n" : "logical=0\r\n", sizeof "logical=1\r\n" - 1))
+                say(logical ? L"Showing logical file sizes" : L"Showing space used on disk");
+            else
+                notice(L"Size choice could not be stored", L"Luma will use this choice until you close this window. The settings file could not be written.");
+            if (!busy && db.n)
+                request(0);
         }
         break;
     case CMD_CLEAR:
@@ -705,13 +756,13 @@ static void tabTo(int back) {
                 i = k;
     // The search box is a stop between the title row and the view switch.
     int gate_ = -1;
-    for (int k = 0; !page && k < n; k++)
+    for (int k = 0; !settingsOpen && !page && k < n; k++)
         if (zones[k].key == KEY(K_CMD, CMD_RESCAN))
             gate_ = k;
     if (inEdit)
         i = back ? gate_ + 1 : gate_;
     for (int step = 0; step < n; step++) {
-        if (!inEdit && !page && !modal() && ((!back && i == gate_) || (back && i == gate_ + 1))) {
+        if (!inEdit && !settingsOpen && !page && !modal() && ((!back && i == gate_) || (back && i == gate_ + 1))) {
             SetFocus(edit);
             SendMessageW(edit, EM_SETSEL, 0, -1);
             return;
@@ -808,8 +859,22 @@ static int pressKey(int vk, int mods, int repeat) {
     }
     if (pop.kind && popupKey(vk, mods))
         return 1;
+    if (ctrl && vk == VK_OEM_COMMA) {
+        run(settingsOpen ? CMD_SETTINGS_BACK : CMD_SETTINGS, 0);
+        return 1;
+    }
     if (vk == VK_TAB && !ctrl) {
         tabTo(mods & SHIFT);
+        return 1;
+    }
+    if (settingsOpen) {
+        if (vk == VK_ESCAPE)
+            run(CMD_SETTINGS_BACK, 0);
+        else if ((vk == VK_RETURN || vk == VK_SPACE) && KIND(focusKey) == K_CMD) {
+            Zone *z = findZone(focusKey);
+            if (z && !z->off)
+                activate(focusKey);
+        }
         return 1;
     }
     if (ctrl && vk == 'F') {
@@ -1256,6 +1321,8 @@ static void rightClick(POINT p) {
         cancelPopup();
         return;
     }
+    if (settingsOpen)
+        return;
     keyboardUsed = 0;
     if (findActive) {
         U key = under(p);
@@ -1326,7 +1393,7 @@ static void wheel(POINT p, int delta) {
         redraw();
         return;
     }
-    if (modal())
+    if (modal() || settingsOpen)
         return;
     if (findActive) {
         if (findResults)

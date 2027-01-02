@@ -1,4 +1,4 @@
-# Luma for Windows x64 - 0.12.0
+# Luma for Windows x64 - 0.13.0
 
 See what fills a disk, find files at once, see what changed, and clean up what can be made again and Git worktrees that are no longer needed. Luma is one portable program: no installer, no service. It uses the network for one thing only: to look for a new version of itself on GitHub, and only if you allow it or ask for it.
 
@@ -15,13 +15,7 @@ From 0.9.0 on Luma can update itself, see [Updates](#updates). Version 0.8.0 and
 (Get-FileHash .\Luma.exe -Algorithm SHA256).Hash
 ```
 
-![Cleanup: what may be worth removing, why, and how to get it back](docs/images/cleanup.png)
-
-![Worktrees: which can go, why, and what would be lost](docs/images/worktrees.png)
-
-![What changed since last week, as a list and on the map](docs/images/changes.png)
-
-![Folder tree and map](docs/images/tree.png)
+![Luma 0.13.0 showing the Sample Library folder tree, map, visible version and Settings gear](docs/images/tree.png)
 
 On the first launch choose a drive and press Scan drive, or choose Browse folder for a quicker look. Nothing is scanned until you ask, and nothing is saved until you agree. After that Luma opens your last saved scan at once and refreshes it in the background. A folder given on the command line is scanned at once.
 
@@ -39,6 +33,8 @@ Selection and focus carry over between browsing views. The sun marks the current
 
 **Map.** Folders are frames and files are tiles, sized by the space they use and colored by kind: video, images, audio, documents, archives, code, apps, data and other. Click to select, double-click or scroll to zoom, and use the path above the map to go back. Rest the pointer on a tile for its size, share, date and path. Items too small to draw share one gray "smaller items" tile with their true share of the area.
 
+![Full-window map sizing fictional media, project files, archives and documents by space used](docs/images/map.png)
+
 **Tree.** Click a chevron, double-click or press Enter to open a folder. Right opens or enters, Left closes or goes to the parent, Backspace goes up. Each level is sorted on its own. Share is relative to the parent folder. If you leave the scan alone, Luma opens up to two folders that each hold over 60% of their parent.
 
 **Types.** Hover over a type to find it on the map. Click a type or a kind to filter by it. The chart covers the whole scan.
@@ -47,8 +43,12 @@ Selection and focus carry over between browsing views. The sun marks the current
 
 **History.** The chart has one bar for each saved scan and one for now. The bars are evenly spaced, so look at the dates, not the distance. Choose a bar, or use Left and Right on the keyboard, to compare that scan with today. Select something in the list or on the map to see its own history; Show whole location goes back. When a change is small next to the total, the chart shows the differences instead. A striped bar means that a folder could not be read in one of the scans. "small" means that the item was too small for that summary or not there, "none" that it was empty or not there. When an earlier size is not known, Luma says so and does not count it as zero. A file with several names has its history at the name that carries the space. Luma follows a path, so a renamed or moved folder starts a new history. It never scans in the background: more scans make a better history. In a low window only a strip of bars is left.
 
+![Changes view comparing two Sample Library scans and highlighting a newly added video](docs/images/changes.png)
+
 ## Cleanup
 Cleanup looks through the finished scan for things that programs can make again or that were left behind. It lists them by category, largest first. When you open it, everything that **can be recreated** is already selected, and nothing that needs a closer look. Clean up... shows the full list first and removes nothing before you confirm. Clear takes the selection away, Select safe brings it back, and after your first change Luma leaves the selection to you. Each suggestion shows what it is, why it is listed, its size on disk, when it last changed, and one of two labels: **can be recreated**, with the way to do it such as `npm install`, or **needs a closer look**. When Luma is not sure, it says the second.
+
+![Cleanup suggestions for fictional projects, with reasons, selected recreatable folders and colored map tiles](docs/images/cleanup.png)
 
 | Category | Examples | What Luma looks for |
 | --- | --- | --- |
@@ -71,6 +71,8 @@ The check compares sizes and dates to the minute, not file contents. A change th
 
 ## Worktrees
 Programs such as Orca, Codex, Claude and Cursor make a linked Git worktree for each task and often leave it behind. This view finds the worktrees of every repository on the scanned location, whichever tool made them, and shows which of them can go. It asks Git itself, so it also finds worktrees on another drive and entries whose folder is gone. It needs Git for Windows. Nothing is written to a repository while Luma looks.
+
+![Worktrees view showing safe, modified and locked checkouts in the fictional Northstar Studio project](docs/images/worktrees.png)
 
 | Group | Means |
 | --- | --- |
@@ -103,6 +105,10 @@ Type in the search box to open a flat list across local fixed drives. The drive 
 
 The **Everything** picker filters by file type and works with an empty search box. The choice lasts until you close Luma. Use the clear button next to the picker to reset it. Size and Date filters write editable terms into the box.
 
+![Search results for fictional invoices showing PDF, archive, spreadsheet and document icons beside the open file type picker](docs/images/search.png)
+
+![Short animation of Luma updating its results as the word invoice is typed](docs/images/search-typing.gif)
+
 - `invoice ext:pdf >1mb -draft`
 - `"annual report" type:file`
 - `kind:video >1gb`
@@ -126,7 +132,7 @@ The **Everything** picker filters by file type and works with an empty search bo
 
 Search folds case using Windows Unicode rules. Enter opens the selected result, Ctrl+Enter shows it in Explorer, and Ctrl+C copies its path. The menu also lets you recycle an item after confirmation.
 
-The first search builds a separate local cache in `%LOCALAPPDATA%\Luma\file-search-v1`. This cache holds names and metadata, and works independently of the option to save browsing scans. Later searches can use the cache while drives catch up. Open the drive menu to check coverage. Fixed local NTFS, ReFS and exFAT drives use the same reader. Search skips protected folders, junctions, cloud placeholders and names Windows cannot convert to Unicode. Removable and network drives are excluded. Press F5 in search to recheck the current scope if permissions changed or a file is missing. Restart Luma after attaching a new drive.
+The first search builds a separate local cache in `%LOCALAPPDATA%\Luma\file-search-v2`. This cache holds names and metadata, and works independently of the option to save browsing scans. Later searches can use the cache while drives catch up. Close Luma before deleting the search cache. Luma rebuilds it the next time you search. Open the drive menu to check coverage. Fixed local NTFS, ReFS and exFAT drives use the same reader. Search skips protected folders, junctions, cloud placeholders and names Windows cannot convert to Unicode. Removable and network drives are excluded. Press F5 in search to recheck the current scope if permissions changed or a file is missing. Restart Luma after attaching a new drive.
 
 ## Keyboard
 Ctrl+K opens the command palette. It runs every view, filter and tool by name, except permanent delete.
@@ -134,6 +140,7 @@ Ctrl+K opens the command palette. It runs every view, filter and tool by name, e
 | Key | Action |
 | --- | --- |
 | Ctrl+F, Ctrl+L | Search, choose a location |
+| Ctrl+, | Open Settings |
 | Up, Down, Enter in search | Select or open a result |
 | Tab, Shift+Tab, arrows | Reach and use every control, including the map |
 | Shift or Ctrl with arrows or clicks, Ctrl+A | Select several items |
@@ -156,9 +163,9 @@ The sun rises with the share of discovered folders that have been read. The bar 
 The Size on disk button changes the measure for sorting, size filters, shares and the map. The details show both. Removing one of several names frees nothing. Luma says so before you confirm, and moves the space to the next name. Space you recover may still differ because of resident data, file system metadata, compression and shared blocks. Values use binary units.
 
 ## Updates
-Press **Check for updates** on the start screen, or press Ctrl+K and type "updates". Luma can also check by itself, at most once a day after a start. It asks before the first time, once, and separately from the question about saved scans. Until you say yes, it does not check by itself.
+Select the version beside **Luma** to open Updates in Settings. **Check for updates** shows the result there. The start screen and Ctrl+K also offer the check. Luma can check by itself at most once a day after a start. It asks before the first time, once, and separately from the question about saved scans. Until you say yes, it does not check by itself.
 
-![A new version: its size, its notes, and three choices](docs/images/update.png)
+![Example update offer showing download size, sample release notes and Update now, Later and Skip choices](docs/images/update.png)
 
 When there is a newer version, a button at the top says so. It opens the size and the release notes with three choices: Update now, Later, and Skip this version. Nothing is downloaded or installed without your click. Update now downloads the file, checks it, starts the new version in the same place and view, and then closes the old window. If a scan, a save, a deletion or a cleanup is running, or another Luma window is open, it says what it waits for. Settings and saved scans stay.
 
@@ -167,7 +174,7 @@ When there is a newer version, a button at the top says so. It opens the size an
 | Who is contacted | Only GitHub: `api.github.com` for the latest release, and, after Update now, `github.com` and GitHub's download servers under `githubusercontent.com`. Always over HTTPS, with the certificate check and proxy settings of Windows |
 | What GitHub learns | Your IP address, as with any download, and that a program called "Luma" asks. Not your version, no identifier, nothing about your files or your PC |
 | If you say no | Luma contacts nobody, unless you press Check for updates. Closing the question counts as no |
-| Change it later | Ctrl+K, "Updates: turn the daily check on or off". The answer is in `update.txt` in `%LOCALAPPDATA%\Luma`. If it cannot be read or saved, the daily check is off |
+| Change it later | Open Settings and choose Updates. The answer is in `update.txt` in `%LOCALAPPDATA%\Luma`. If it cannot be read or saved, the daily check is off |
 
 **What is checked.** The SHA-256 of the download must match both the checksum file of the release and the value GitHub itself gives for the file. The file must be a 64-bit Windows program that calls itself Luma and has the promised version. Drafts, test releases, and equal or older versions are never offered. This proves that you have the file from the GitHub release. It does not prove who built it: somebody who could change the release could change both checksums too. Luma is not code signed yet.
 
@@ -176,16 +183,20 @@ When there is a newer version, a button at the top says so. It opens the size an
 **If the folder is protected,** such as Program Files, Luma does not ask for admin rights. It says so and offers the download page. A renamed Luma.exe keeps its name.
 
 ## Saved scans and privacy
-Luma asks before it saves anything. Until you choose Keep scans, and whenever saving is off, it writes nothing about your files. The first question can be answered later; the "Saved scans" button on the start screen and in the command palette turns saving on or off and deletes what is stored. Your answer is kept in a small settings file.
+Luma asks before saving browsing scans. You can answer later or change your answer under **Saved scans** on the start screen or in the command palette. Turning saving off keeps existing scans and stops new browsing saves. Your answer is kept in a small settings file. [File Search](#search) uses its own cache.
 
 | | |
 | --- | --- |
 | What | Names, sizes, dates and folder structure of each complete scan, the location and its volume, and smaller summaries of earlier scans. Never file contents, searches or selections |
-| Where | `%LOCALAPPDATA%\Luma`. The folder is open to your Windows account, administrators and Windows itself. The files are packed, not encrypted. Luma never sends any of it anywhere |
+| Where | `%LOCALAPPDATA%\Luma\Scans`. The folder is open to your Windows account, administrators and Windows itself. The files are packed, not encrypted. Luma never sends any of it anywhere |
 | How much | Full scans of the 8 newest locations, up to 1 GiB together. Up to 12 summaries per location with its 20,000 largest items each, up to 64 MiB together. The oldest full scans are deleted first. Summaries are thinned out with age, so a few of them reach back months. A scan of 1 million items takes about 9 MB, its summary up to a few hundred KB |
-| How to remove it | Saved scans, Delete saved scans. Or close Luma and delete the folder. Turning saving off keeps what is stored until you delete it |
+| How to remove it | Choose **Delete saved scans** under **Saved scans**, or close Luma and delete the `Scans` folder |
 
 A saved scan shows its age and "Refreshing" until the new scan is ready. Then the results change in one step, and your selection, open folders, zoom, scroll position and search stay. Until then treat the list as possibly out of date. Deleting checks the real item first and refuses if it is no longer the one listed.
+
+For NTFS, Luma saves the change journal position from before the scan started and the file references it needs to read later changes. On refresh it re-lists the affected folders, retries folders it could not read before and adds the results back into the tree. The journal read works without administrator rights. An older save needs one full scan to record its position. If the journal is unavailable, has been replaced or has lost older records, or too much has changed, Luma scans everything and shows the reason in the footer. **Scan everything again** in Ctrl+K forces a full scan.
+
+Luma checks for journal activity again after reading changed folders. It keeps the position from before it started reading, so the next refresh picks up newer changes anywhere in the tree. If a folder disappears before it can be read or appears under two parents during a move, Luma retries and runs a full scan if it still cannot build a consistent tree. Windows may record repeated writes to an open file only when it closes. Luma does not follow the browsing scan live.
 
 Luma recognises a location by its volume, so a saved scan is found again under a new drive letter, and a different drive with the old letter is not mistaken for it. If the last location is not connected, Luma says so and waits. Files are written next to their place and swapped in, so a crash or a second Luma window cannot leave half a file. A damaged, cut off, older or altered file is refused, and Luma scans as usual. The checksums find damage; they do not prove who wrote a file, so its structure is checked in full as well and its totals are added up again.
 
@@ -197,6 +208,10 @@ When several items are selected, the footer shows how many and their real total,
 **Deleting.** Move to Recycle Bin is in the footer, the menu and on Delete. Delete permanently is only in the last, red section of the menu and on Shift+Delete. Each asks once for the whole selection, lists what it will touch, and has No selected. The scan root is protected. Links and unsupported paths are refused, and recycling needs a local fixed drive. Deleting a folder includes everything in it now, even items that are filtered out, were skipped by the scan or are newer than it. Recycle what is inside keeps the folder and recycles its direct children. Windows does the work and may ask again. It can finish a batch only in part; Luma then refreshes.
 
 ## Display and accessibility
+
+The gear at the top of the window opens Settings from any view. Settings brings together Updates, Saved scans, the size measure, Search list drive status and storage, and Worktrees rules.
+
+![Settings showing installed Luma 0.13.0, the latest example update check, the daily switch and release links](docs/images/settings.png)
 The window follows the scaling of each monitor and works from 820 x 535 logical pixels. Animations are short, never block input, and are off when Windows animations are off. Windows high contrast colors are used when that mode is on. Every control has a name, role and state for screen readers through one accessibility tree, and visible focus on the keyboard.
 
 Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `Luma.exe C:\Some\folder` scans that folder at once; both can be combined. When a Luma window is already open, starting Luma again brings it to the front, and with `--list` it changes to the list. For checks without changing Windows settings, `--scale 200` sets a scale in percent, `--contrast` uses the high contrast drawing with the current system colors, and `--still` turns motion off.
@@ -205,11 +220,11 @@ Luma opens on the tree. `Luma.exe --list` starts in the flat list instead, and `
 - Uses standard Windows directory APIs. No admin rights, raw disk access, background service, telemetry or live monitoring. The only network use is the [update check](#updates). Large, remote and cold drives can take much longer than the benchmark. Stop waits for an outstanding Windows call.
 - Allocation comes from Windows directory metadata. For sparse and compressed files the scanner also asks for the compressed size. If that fails it keeps the metadata value and counts an error. File contents are not read, with one exception: Cleanup reads the first 43 bytes of a file called `CACHEDIR.TAG`, because only its signature makes it one. Worktrees reads the files you preview, and Git reads what it needs to compare.
 - Hard links are found with file identities from the folder listing, so no file is opened for it. On NTFS this costs no measurable time. File systems that give no identity count each name on its own. Cloud placeholders, junctions and other reparse points are skipped.
-- The index holds up to 64 million entries and just under 4 GiB of names. It uses about 37 bytes per item plus the name: 5 bytes more than 0.5.1, for the date and kind. The live tree adds 40 bytes per folder during a scan. A refresh keeps the old index until the new one is complete, so it briefly needs about twice the memory. The window adds roughly one copy of its own pixels, about 5 MiB at 1440 x 900 and more on larger or high-DPI windows.
+- The index holds up to 64 million entries and just under 4 GiB of names. It uses about 37 bytes per item plus the name, with 8 more bytes for a file reference when NTFS journal refresh is available. The live tree adds 40 bytes per folder during a full scan. A refresh keeps the old index until the new one is complete, so it briefly needs about twice the memory. The window adds roughly one copy of its own pixels, about 5 MiB at 1440 x 900 and more on larger or high-DPI windows.
 - The program is not code signed. It loads DLLs from System32 only and needs none that Windows does not have. Luma is independent of WizFile and WizTree.
 
 ## Implementation
-Blood 0.0.22 implements the folder traversal, aggregation, scan filters, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`), comparisons (`change.blood`), the cleanup rules (`clean.blood`) and the rules for worktrees (`worktrees.blood`). C owns the window, Win32 enumeration, memory and shell actions. The search cache uses the SQLite library that comes with Windows. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
+Blood 0.0.22 implements the folder traversal, aggregation, scan filters, ranking and map layout (`main.blood`), hard link groups (`links.blood`), the checks on saved files (`saved.blood`), comparisons (`change.blood`), the cleanup rules (`clean.blood`) and the rules for worktrees (`worktrees.blood`). C owns the window, Win32 enumeration, memory and shell actions. The search cache uses packed snapshots and small change logs. The SQLite library that comes with Windows reads the older 0.12 search cache during migration. `win.c` includes one header per part and lists them at the top. `gfx.cpp` draws text with DirectWrite and shapes with a small rasterizer. There is no web runtime. The design notes are in [docs/design.md](docs/design.md).
 
 ## Building and checking
 Use PowerShell 7, Blood 0.0.22 Windows x64, Clang 21, Visual Studio C++ tools with the Windows SDK, and Python 3, with blood, clang, clang++, lld-link and python on PATH.

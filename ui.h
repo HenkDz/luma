@@ -113,8 +113,8 @@ static void button(U key, Box b, const WCHAR *icon, const WCHAR *label, int styl
     if (down)
         back = blend(back, ink.night, .25f);
     if (style == GHOST && active <= 0 && !contrast) {
-        if (heat > 0)
-            gfxRound(b, radius, fade(ink.violet, .18f * heat));
+        if (heat > 0 || down)
+            gfxRound(b, radius, fade(ink.violet, down ? .32f : .18f * heat));
     } else
         gfxRound(b, radius, back);
     if (contrast)

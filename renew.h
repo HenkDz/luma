@@ -6,7 +6,22 @@
 enum { NO_SCAN, SCAN_NOW, OPEN_SAVED, OPEN_LAST };
 enum { RENEW_OK, RENEW_STOPPED, RENEW_GONE, RENEW_FULL };
 static int again;                      // Refresh once more when this one ends.
-static Q *oldKeys, *newKeys;           // Path numbers for the change of index.
+static int forceNext, forceRefresh;
+static const WCHAR *refreshReason(int method) {
+    switch (method) {
+    case QUICK_FORCED: return L"Scan everything again requested.";
+    case QUICK_NOT_NTFS: return L"This drive does not use NTFS.";
+    case QUICK_NO_JOURNAL: return L"The NTFS change journal is unavailable.";
+    case QUICK_NO_CHECKPOINT: return L"The earlier scan has no usable change journal position.";
+    case QUICK_NEW_JOURNAL: return L"Windows replaced the NTFS change journal.";
+    case QUICK_WRAPPED: return L"The journal no longer holds all changes since the earlier scan.";
+    case QUICK_MANY: return L"Too many changes to check a few folders.";
+    case QUICK_CHANGED: return L"Folders moved or disappeared while Luma read them.";
+    case QUICK_READ_FAILED: return L"Luma could not verify the journal changes.";
+    default: return L"";
+    }
+}
+static Q *newKeys;                     // Path numbers for matching the state of the window.
 static HANDLE saver;
 static volatile LONG saveStop;
 static struct {
@@ -46,18 +61,23 @@ static int rootUnread(const Index *x) {
 }
 static DWORD WINAPI renew(void *unused) {
     Q before = identify(fresh.root);
-    scan(&fresh);
+    U listed;
+    int method = forceRefresh ? QUICK_FORCED : quickScan(&fresh, &db, &listed);
+    InterlockedExchange(&refreshMethod, method);
+    if (!quickAccepted(method) && !stop) {
+        reset(&fresh);
+        wcscpy(fresh.root, db.root);
+        scan(&fresh);
+    }
     fresh.key = identify(fresh.root);
-    int result = fresh.stopped ? RENEW_STOPPED : fresh.limited ? RENEW_FULL
+    int result = stop || fresh.stopped ? RENEW_STOPPED : fresh.limited ? RENEW_FULL
                  : !fresh.key || fresh.key != before || (db.key && fresh.key != db.key) || rootUnread(&fresh) ? RENEW_GONE : RENEW_OK;
     forgetTree();
     if (result == RENEW_OK) {
-        oldKeys = room(db.n * 8ull);
         newKeys = room(fresh.n * 8ull);
-        if (!oldKeys || !newKeys || !indexSpans(&fresh))
+        if (!newKeys || !indexSpans(&fresh))
             result = RENEW_FULL;
         else {
-            lens_paths(db.par, db.n, db.off, db.n + 1, db.pool, db.used, oldKeys, db.n);
             lens_paths(fresh.par, fresh.n, fresh.off, fresh.n + 1, fresh.pool, fresh.used, newKeys, fresh.n);
             findKinds(&fresh);
             saveIndex(&fresh, NULL, &stop);
@@ -68,9 +88,8 @@ static DWORD WINAPI renew(void *unused) {
 }
 static void dropFresh(void) {
     reset(&fresh);
-    release(oldKeys);
     release(newKeys);
-    oldKeys = newKeys = NULL;
+    newKeys = NULL;
     waiting = 0;
 }
 static void startRefresh(void) {
@@ -80,6 +99,9 @@ static void startRefresh(void) {
     dropFresh();
     wcscpy(fresh.root, db.root);
     InterlockedExchange(&stop, 0);
+    forceRefresh = forceNext;
+    forceNext = 0;
+    InterlockedExchange(&refreshMethod, -1);
     startedAt = now();
     refreshing = 1;
     HANDLE h = CreateThread(NULL, 0, renew, NULL, 0, NULL);
@@ -147,12 +169,26 @@ static int adopt(void) {
     Q *keys = room(count * 8ull);
     BYTE *opens = calloc(next, 1), *folds = calloc(next, 1), *picks = calloc(next, 1);
     int ok = ids && hit && slots && keys && opens && folds && picks;
+    Q *allKeys = NULL;
     if (ok) {
         for (U i = 0, k = 0; i < db.n; i++)
             if (bit(want, i)) {
                 ids[k] = i;
-                keys[k++] = oldKeys[i];
+                // Most windows retain a few paths. Use the full column only for very large selections or deep paths.
+                Q key = allKeys || count > 512 ? 0 : pathKey(&db, i);
+                if (!key && !allKeys) {
+                    allKeys = room(db.n * 8ull);
+                    if (!allKeys) {
+                        ok = 0;
+                        break;
+                    }
+                    lens_paths(db.par, db.n, db.off, db.n + 1, db.pool, db.used, allKeys, db.n);
+                }
+                keys[k++] = allKeys ? allKeys[i] : key;
             }
+    }
+    release(allKeys);
+    if (ok) {
         lens_match(fresh.par, fresh.n, fresh.disk, fresh.n, NULL, 0, newKeys, fresh.n, keys, count, slots, size, hit, count, &none, 1, ~0ull);
         copyBits(opened, opens, ids, hit, count);
         copyBits(foldsOld, folds, ids, hit, count);
@@ -233,10 +269,14 @@ static void tryAdopt(void) {
     planChange();
     WCHAR s[160], a[40];
     bytes(size64((long long)(db.disk[0] - disk)), a);
-    if (db.files[0] == files && db.disk[0] == disk)
-        wcscpy(s, L"Up to date. Nothing changed.");
+    if (refreshMethod == QUICK_PENDING)
+        wcscpy(s, L"Checked changed folders. Newer changes will be checked next time.");
+    else if (refreshMethod > QUICK_OK)
+        swprintf(s, len(s), L"Full scan complete. %ls", refreshReason(refreshMethod));
+    else if (db.disk[0] == disk)
+        wcscpy(s, db.files[0] == files ? L"Checked changed folders. The total is unchanged." : L"Checked changed folders.");
     else
-        swprintf(s, len(s), db.disk[0] == disk ? L"Up to date." : L"Up to date. %ls %ls than before.", a, db.disk[0] > disk ? L"more" : L"less");
+        swprintf(s, len(s), L"Checked changed folders. %ls %ls than before.", a, db.disk[0] > disk ? L"more" : L"less");
     say(s);
     request(0);
 }
@@ -395,10 +435,11 @@ static void chooseKeeping(int on_) {
         notice(L"This choice could not be stored", on_ ? L"The settings file cannot be written, so saving stays as it was."
                : L"This window saves no more scans. But the settings file cannot be written, so Luma may save scans again after a restart, "
                  L"and other Luma windows may still save now. Try again later.");
-    else if (!on_ && files)
+    else if (!on_ && files && !settingsOpen)
         openSavedInfo(); // Turning it off keeps what is there. Say so and offer to delete it.
     else
-        say(on_ ? L"Scans are saved on this PC from now on." : L"Luma will not save scans.");
+        say(on_ ? L"Scans are saved on this PC from now on." :
+            files ? L"Saving is off. Existing scans are still on this PC." : L"Luma will not save scans.");
     resetTrend();
     listPasts();
     wantChange();

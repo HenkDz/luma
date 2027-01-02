@@ -234,7 +234,7 @@ static unsigned answerTest(const WCHAR *folder) {
             printf("choice %d gave %d\n", i, c.check);
         check(c.check == files[i].want, 114);
     }
-    c = (Choice){KEEP_ON, 77, {{4, 5, 6}}};
+    c = (Choice){.check = KEEP_ON, .last = 77, .skip = {{4, 5, 6}}, .checked = 88, .result = CHECK_CURRENT};
     check(writeChoice(&c), 115);
     readChoice(&back);
     check(!memcmp(&c, &back, sizeof c), 116);

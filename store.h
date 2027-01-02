@@ -20,6 +20,9 @@ typedef struct {
     U first, end;
 } Span;
 typedef struct {
+    U folder, links, errors;
+} FolderIssue;
+typedef struct {
     U *par, *off, *ids;
     U *files;  // Folders: files below. Files: the next name of the same file, or 0. See links.blood.
     Q *size, *disk;
@@ -28,6 +31,11 @@ typedef struct {
     char *pool;
     Span *spans;
     U *bad;    // Folders that could not be read.
+    Q *refs;   // NTFS references, present only with a journal checkpoint.
+    FolderIssue *issues;
+    U issueCount, issueCapacity;
+    Q journal;
+    USN journalNext;
     U n, used, capacity, committed, hits, errors, links, nspans, bads, folders;
     U shared;  // Names whose space is counted at another name of the same file.
     int limited, stopped;
@@ -65,9 +73,11 @@ static void reset(Index *x) {
     release(x->disk);
     release(x->pool);
     release(x->when);
+    release(x->refs);
     free(x->kin);
     free(x->spans);
     free(x->bad);
+    free(x->issues);
     ZeroMemory(x, sizeof *x);
 }
 static void *reserve(size_t n) { return VirtualAlloc(NULL, n, MEM_RESERVE, PAGE_READWRITE); }
@@ -88,10 +98,13 @@ static int grow(Index *x, U bytes) {
             x->when = reserve(MAXN * 4ull);
             x->off = reserve(MAXN * 4ull + 65536);
             x->pool = reserve(1ull << 32);
+            if (x->journal && !(x->refs = reserve(MAXN * 8ull)))
+                x->journal = 0;
         }
         if (!commit(x->par, a * 4, b * 4) || !commit(x->files, a * 4, b * 4) ||
             !commit(x->disk, a * 8, b * 8) || !commit(x->size, a * 8, b * 8) ||
-            !commit(x->when, a * 4, b * 4) || !commit(x->off, a * 4, b * 4 + 4))
+            !commit(x->when, a * 4, b * 4) || !commit(x->off, a * 4, b * 4 + 4) ||
+            (x->refs && !commit(x->refs, a * 8, b * 8)))
             return 0;
         x->capacity = (U)b;
     }
@@ -102,6 +115,26 @@ static int grow(Index *x, U bytes) {
         x->committed = b;
     }
     return 1;
+}
+static void recordIssue(Index *x, U folder, U links, U errors) {
+    x->links += links;
+    x->errors += errors;
+    if (!x->journal || (!links && !errors))
+        return;
+    if (x->issueCount == x->issueCapacity) {
+        U capacity = x->issueCapacity ? x->issueCapacity * 2 : 64;
+        FolderIssue *more = realloc(x->issues, capacity * sizeof(*more));
+        if (!more) {
+            x->journal = 0;
+            return;
+        }
+        x->issues = more;
+        x->issueCapacity = capacity;
+    }
+    x->issues[x->issueCount++] = (FolderIssue){folder, links, errors};
+}
+static int byIssue(const void *a, const void *b) {
+    return (int)((const FolderIssue *)a)->folder - (int)((const FolderIssue *)b)->folder;
 }
 static int add(Index *x, const char *s, U bytes, U par, Q size) {
     if (!grow(x, bytes)) {

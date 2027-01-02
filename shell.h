@@ -6,7 +6,10 @@ static struct {
 } at;
 static Scene bandScene;
 static float renewedPart(void);
+static const WCHAR *refreshReason(int method);
+static volatile LONG refreshMethod;
 static float drawOffer(Box win);
+static void drawSettings(Box win);
 static double tipAt;
 static POINT mouse;
 
@@ -58,7 +61,7 @@ static void layout(void) {
             at.types = (Box){left, bottom - types, w - m, bottom};
     }
     UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
-    int show = (!page || (!testing && (findActive || page == 1))) && !modal();
+    int show = !settingsOpen && (!page || (!testing && (findActive || page == 1))) && !modal();
     SetWindowPos(edit, NULL, (int)(at.search.l + F(42)), (int)(at.search.t + F(11)),
                  (int)max(20, wide(at.search) - F(80)), D(21), flags | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     if (pop.kind == P_PLACE || pop.kind == P_PALETTE) {
@@ -85,7 +88,7 @@ static void showPage(int to) {
     else if (!page)
         dropScene(&liveScene);
     layout();
-    if (!testing) {
+    if (!testing && !settingsOpen) {
         SetFocus(page && !findActive ? app : edit);
         focusKey = page == 1 ? KEY(K_LIST, 1) : page == 2 ? KEY(K_CMD, CMD_STOP) : !page && view == V_DIFF ? KEY(K_LIST, 3) : !page && view == V_CLEAN ? KEY(K_LIST, 4) : !page && view == V_TREES ? KEY(K_LIST, 6) : 0;
     }
@@ -114,9 +117,9 @@ static void drawAge(Box b) {
     agoText(db.born, ago);
     int part = refreshing ? (int)(renewedPart() * 100) : waiting ? 100 : 0, old = db.stale && !refreshing && !waiting;
     if (db.stale)
-        swprintf(s, len(s), refreshing ? L"Saved scan, %ls. Refreshing %d%%" : waiting ? L"Saved scan, %ls. Refresh ready" : L"Saved scan, %ls. Not refreshed", ago, part);
+        swprintf(s, len(s), refreshing ? L"Saved scan, %ls. Refreshing" : waiting ? L"Saved scan, %ls. Refresh ready" : L"Saved scan, %ls. Not refreshed", ago);
     else if (refreshing)
-        swprintf(s, len(s), L"Refreshing %d%%", part);
+        swprintf(s, len(s), refreshMethod > 0 && !quickAccepted(refreshMethod) ? L"Full scan %d%%" : L"Refreshing", part);
     else
         swprintf(s, len(s), L"Scanned %ls", ago);
     zone(KEY(K_FACT, 5), b, keep(s), AS_TEXT);
@@ -129,16 +132,33 @@ static void drawAge(Box b) {
         meter((Box){plate.l + F(12), plate.b - F(5), plate.r - F(12), plate.b - F(2)}, part / 100.f, ink.sun);
 }
 static void drawTop(Box win) {
-    if (!page)
+    if (!page || settingsOpen)
         scene(&bandScene, (Box){0, 0, win.r, at.head}, .60f, 1, .34f);
     emblem(F(28), F(24), F(13));
     text((Box){F(48), F(4), F(130), F(42)}, L"Luma", type.mark, ink.text, TEXT_LEFT);
+    WCHAR v[24], shownVersion[28], spokenVersion[80];
+    swprintf(shownVersion, len(shownVersion), L"v%ls", versionText(up.own, v));
+    swprintf(spokenVersion, len(spokenVersion), L"Luma version %ls, open Updates settings", v);
+    U versionKey = KEY(K_CMD, CMD_UPDATES);
+    Box versionBox = {F(110), F(8), F(110) + gfxWidth(shownVersion, -1, type.fineStrong) + F(18), F(40)};
+    zone(versionKey, versionBox, keep(spokenVersion), AS_BUTTON);
+    float heat = warmth(versionKey);
+    if (heat > 0 || pressed == versionKey)
+        gfxRound(versionBox, F(8), contrast ? ink.select : fade(ink.violet, pressed == versionKey ? .32f : .18f * heat));
+    text(versionBox, shownVersion, type.fineStrong, contrast && heat > 0 ? sys(COLOR_HIGHLIGHTTEXT) : ink.soft, TEXT_CENTER);
+    if (focused(versionKey))
+        ring(grow4(versionBox, F(2), F(2)), F(10));
+    button(KEY(K_CMD, CMD_SETTINGS), (Box){win.r - F(186), F(1), win.r - F(152), F(33)},
+           L"\xe713", L"Settings (Ctrl+,)", SOLID, -1, 0);
     float free_ = drawOffer(win);
-    if (page)
+    if (page || settingsOpen)
         return;
     // Where the results come from. Opens drives, earlier folders and a path box.
-    float w = min(gfxWidth(db.root, -1, type.body) + F(66), max(F(120), win.r - F(560)));
-    Box place = {F(116), F(8), F(116) + w, F(40)};
+    float x = versionBox.r + F(10);
+    // A long path must leave room for the age of the results next to it, see drawAge.
+    float room_ = free_ - x - F(54);
+    float w = min(gfxWidth(db.root, -1, type.body) + F(66), max(room_ - F(240), min(F(120), room_ - F(92))));
+    Box place = {x, F(8), x + w, F(40)};
     U key = KEY(K_CMD, CMD_PLACE);
     WCHAR shown[300], spoken[340];
     if (!PathCompactPathExW(shown, db.root, (UINT)max(12, min(290, (w - F(60)) / F(7))), 0))
@@ -336,6 +356,15 @@ static void drawFoot(Box win) {
     button(KEY(K_CMD, CMD_HEALTH), (Box){right - w, b.t + F(8), right, b.b - F(8)}, partial ? L"\xe7ba" : L"\xe73e",
            keep(s), partial ? PLAIN : GHOST, -1, 0);
     right -= w + F(8);
+    if (refreshing) {
+        if (refreshMethod > 0 && !quickAccepted(refreshMethod))
+            swprintf(s, len(s), L"Scanning everything. %ls", refreshReason(refreshMethod));
+        else
+            wcscpy(s, L"Checking the NTFS journal for changed folders.");
+        zone(KEY(K_FACT, 2), (Box){x, b.t, right, b.b}, keep(s), AS_TEXT);
+        text((Box){x, b.t, right, b.b}, s, type.strong, ink.sun, TEXT_LEFT);
+        return;
+    }
     if (frameTime - saidAt < 5000 && *said) {
         zone(KEY(K_FACT, 2), (Box){x, b.t, right, b.b}, said, AS_TEXT);
         text((Box){x, b.t, right, b.b}, said, type.strong, ink.sun, TEXT_LEFT);
@@ -568,7 +597,11 @@ static void paint(HDC dc, const RECT *dirty) {
     zoneCount = popupZone = wordsUsed = 0;
     moving = 0;
     Box win = {0, 0, (float)c.right, (float)c.bottom};
-    if (findActive) {
+    if (settingsOpen) {
+        gfxFill(win, ink.night);
+        drawTop(win);
+        drawSettings(win);
+    } else if (findActive) {
         gfxFill(win, ink.night);
         drawTop(win);
         drawSearch();
@@ -588,7 +621,7 @@ static void paint(HDC dc, const RECT *dirty) {
         drawOpening(win);
     else
         drawResults(win);
-    if (page && !findActive)
+    if (page && !findActive && !settingsOpen)
         drawTop(win);
     drawTip(win);
     drawCaption(win);
