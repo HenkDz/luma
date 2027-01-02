@@ -21,13 +21,14 @@ function Start-Test($test,$part){
   # Cleanup never suggests project folders inside AppData, where the temp folder is, so its tests run beside the program.
   $bed=if($test -in 'clean','sweep'){"$PSScriptRoot/out/$(Split-Path $fixture -Leaf)-$test"}else{"$fixture-$test$part"}
   [void][IO.Directory]::CreateDirectory($bed)
-  $p=Start-Process -FilePath "$PWD/LumaBench.exe" -ArgumentList "--$test ""$bed"" $part" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$bed.log"
+  $p=Start-Process -FilePath "$PWD/LumaBench.exe" -ArgumentList "--$test ""$bed"" $part" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$bed.log" -RedirectStandardError "$bed.err"
   [void]$p.Handle # Without this the exit code is lost when the process ends early.
-  @{name="$test $part";process=$p;log="$bed.log";bed=$bed}
+  @{name="$test $part";process=$p;log="$bed.log";errors="$bed.err";bed=$bed}
 }
 function Wait-Test($t){
   $done=$t.process.WaitForExit(120000)
   Get-Content $t.log
+  Get-Content $t.errors # A crash says here what went wrong.
   if(!$done -or $t.process.ExitCode -ne 0){throw "Failed --$($t.name) $($t.process.ExitCode)"}
   # Left behind, these made-up worktrees would show up in Luma. Links in them are removed as links.
   if($t.name -match '^(grove|trees) '){Remove-Item -LiteralPath $t.bed -Recurse -Force}
@@ -41,11 +42,13 @@ foreach($part in 1..3){
 }
 # Keep the log outside the fixture, or the scan counts it as an extra file.
 $log="$fixture.log"
+$errors="$fixture.err"
 foreach($view in '',' --list'){
   foreach($arg in @("--smoke ""$fixture""","--million-ui")){
-    $p=Start-Process -FilePath "$PWD/Luma.exe" -ArgumentList "$arg$view" -WindowStyle Hidden -PassThru -RedirectStandardOutput $log
-    if(!$p.WaitForExit(30000) -or $p.ExitCode -ne 0){throw "Failed Luma $arg$view $($p.ExitCode)"}
-    Get-Content $log
-    Remove-Item -LiteralPath $log
+    $p=Start-Process -FilePath "$PWD/Luma.exe" -ArgumentList "$arg$view" -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errors
+    $done=$p.WaitForExit(30000)
+    Get-Content $log,$errors
+    if(!$done -or $p.ExitCode -ne 0){throw "Failed Luma $arg$view $($p.ExitCode)"}
+    Remove-Item -LiteralPath $log,$errors
   }
 }
