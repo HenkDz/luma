@@ -330,9 +330,9 @@ static void historySmoke(void) {
         MUST(historyNow() && historyBase == 5 && lost.depth && trendGone && !pickedCount && trendId(trendAt) == ALL);
         told(L"Old Windows is gone, 19.4 MiB less");
         drawNow();
-        speak(findZone(KEY(K_BAR, 5)), s, CAP);
+        speak(shown(KEY(K_BAR, 5)), s, CAP);
         MUST(wcsstr(s, L"19.4 MiB, compared with now") != NULL);
-        MUST(stateOf(findZone(KEY(K_BAR, 5))) & STATE_SYSTEM_SELECTED);
+        MUST(stateOf(shown(KEY(K_BAR, 5))) & STATE_SYSTEM_SELECTED);
         MUST(wcsstr(told(L"All of it went away between")->more, L" and today") != NULL);
         clickOn(KEY(K_CMD, CMD_WHOLE));
         return;

@@ -8,6 +8,14 @@ static void check(int ok, int code) {
         ExitProcess(code);
     }
 }
+// Something that has to be on screen. Without this, a missing control would end the test in a crash that names nothing.
+static const Zone *shown(U key) {
+    const Zone *z = findZone(key);
+    if (!z)
+        printf("not on screen: %u/%u\n", KIND(key), ARG(key));
+    check(z != NULL, 99);
+    return z;
+}
 static void drawNow(void) {
     RECT r;
     GetClientRect(app, &r);
@@ -87,6 +95,25 @@ static void resizeSmoke(void) {
                 n++;
             }
         }
+        // However long the path and narrow the window, the age of the results stays on screen.
+        WCHAR root[CAP];
+        wcscpy(root, db.root);
+        wcscpy(db.root, L"C:\\");
+        for (int k = 0; k < 20; k++)
+            wcscat(db.root, L"A long folder\\");
+        for (int k = 0; k < len(widths); k++)
+            for (int fresh_ = 0; fresh_ < 2; fresh_++) {
+                SetWindowPos(app, NULL, 0, 0, D(widths[k]), D(860), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                up.state = fresh_ ? UP_OFFER : UP_IDLE;
+                drawNow();
+                checkZones();
+                const Zone *age = shown(KEY(K_FACT, 5));
+                if (k == 7)
+                    printf("age: %.0f wide with offer %d at scale %d\n", wide(age->box) * 96 / dpi, fresh_, dpi);
+                check(grip() >= 80, 98);
+            }
+        wcscpy(db.root, root);
+        up.state = UP_OFFER;
         for (int k = 0; k < len(widths); k++) // The start screen, with and without something new.
             for (int fresh_ = 0; fresh_ < 2; fresh_++) {
                 SetWindowPos(app, NULL, 0, 0, D(widths[k]), D(k & 1 ? 540 : 860), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -116,7 +143,7 @@ static void dialogSmoke(void) {
     check(yes->danger == (batch.command == ERASE_ITEMS || pop.danger), 91);
     drawNow();
     checkZones();
-    speak(findZone(KEY(K_POPUP, 0)), name, len(name));
+    speak(shown(KEY(K_POPUP, 0)), name, len(name));
     check(wcsstr(name, L"item") != NULL, 92);
     cancelPopup();
     check(!pop.kind && !batch.ids, 93);

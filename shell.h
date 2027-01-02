@@ -155,7 +155,9 @@ static void drawTop(Box win) {
         return;
     // Where the results come from. Opens drives, earlier folders and a path box.
     float x = versionBox.r + F(10);
-    float w = min(gfxWidth(db.root, -1, type.body) + F(66), max(F(120), free_ - x - F(54)));
+    // A long path must leave room for the age of the results next to it, see drawAge.
+    float room_ = free_ - x - F(54);
+    float w = min(gfxWidth(db.root, -1, type.body) + F(66), max(room_ - F(240), min(F(120), room_ - F(92))));
     Box place = {x, F(8), x + w, F(40)};
     U key = KEY(K_CMD, CMD_PLACE);
     WCHAR shown[300], spoken[340];

@@ -728,7 +728,7 @@ static void renewSmoke(void) {
     case 1: // The saved scan is on screen, and says so.
         MUST(!page && db.stale && db.n == 1 + 80 * 7 && entry(L"aaa new") == ALL && !refreshing);
         drawNow();
-        speak(findZone(KEY(K_FACT, 5)), topPath, CAP);
+        speak(shown(KEY(K_FACT, 5)), topPath, CAP);
         MUST(wcsstr(topPath, L"Saved scan") != NULL);
         setView(V_TREE);
         mark(opened, idAt(L"dir-40"));
